@@ -18,6 +18,24 @@ struct Segments {
     count: usize,
 }
 
+#[cfg(target_os = "linux")]
+fn send_group_with_fallback(
+    bytes: &[u8],
+    size: usize,
+    count: usize,
+    send_segmented: impl FnOnce() -> bool,
+    mut send_individual: impl FnMut(&[u8]) -> Result<bool>,
+) -> Result<(usize, bool)> {
+    if count > 1 && send_segmented() {
+        return Ok((count, true));
+    }
+    let mut sent = 0;
+    for packet in bytes.chunks(size) {
+        sent += usize::from(send_individual(packet)?);
+    }
+    Ok((sent, false))
+}
+
 impl<'a> DatagramBatch<'a> {
     pub(super) fn new(handle: &'a TransportHandle, addr: SocketAddr, packet_count: usize) -> Self {
         #[cfg(not(target_os = "linux"))]
@@ -78,41 +96,35 @@ impl<'a> DatagramBatch<'a> {
         if group.count == 0 {
             return Ok(());
         }
-        let mut sent_group = false;
-        if group.count > 1 {
-            let socket = self.handle.synchronous_sender.as_ref().unwrap();
-            let size = group.size as u16;
-            let addr = SockaddrStorage::from(self.addr);
-            sent_group = sendmsg(
-                socket.as_raw_fd(),
-                &[IoSlice::new(&group.bytes)],
-                &[ControlMessage::UdpGsoSegments(&size)],
-                MsgFlags::MSG_DONTWAIT,
-                Some(&addr),
-            )
-            .is_ok();
-        }
-        if sent_group {
-            self.sent += group.count;
-            if self.handle.statistics_enabled() {
-                self.handle
-                    .stats
-                    .raw_packets_sent
-                    .fetch_add(group.count as u64, Ordering::Relaxed);
-                self.handle
-                    .stats
-                    .raw_bytes_sent
-                    .fetch_add(group.bytes.len() as u64, Ordering::Relaxed);
-            }
-        } else {
-            // A failed UDP send is atomic. Retry individually for unsupported routes,
-            // socket pressure and errors, preserving per-datagram accounting.
-            for packet in group.bytes.chunks(group.size) {
-                self.sent += usize::from(
-                    self.handle
-                        .try_send_non_reliable_raw_to(packet, self.addr)?,
-                );
-            }
+        let size = group.size as u16;
+        let addr = SockaddrStorage::from(self.addr);
+        let socket = self.handle.synchronous_sender.as_ref().unwrap();
+        let (sent, sent_group) = send_group_with_fallback(
+            &group.bytes,
+            group.size,
+            group.count,
+            || {
+                sendmsg(
+                    socket.as_raw_fd(),
+                    &[IoSlice::new(&group.bytes)],
+                    &[ControlMessage::UdpGsoSegments(&size)],
+                    MsgFlags::MSG_DONTWAIT,
+                    Some(&addr),
+                )
+                .is_ok()
+            },
+            |packet| self.handle.try_send_non_reliable_raw_to(packet, self.addr),
+        )?;
+        self.sent += sent;
+        if sent_group && self.handle.statistics_enabled() {
+            self.handle
+                .stats
+                .raw_packets_sent
+                .fetch_add(sent as u64, Ordering::Relaxed);
+            self.handle
+                .stats
+                .raw_bytes_sent
+                .fetch_add(group.bytes.len() as u64, Ordering::Relaxed);
         }
         group.bytes.clear();
         group.count = 0;
@@ -138,6 +150,51 @@ mod tests {
         net::UdpSocket,
         time::{timeout, Duration},
     };
+
+    #[test]
+    fn segmented_success_and_fallback_partial_progress_are_independent() {
+        let bytes = [1, 1, 2, 2, 3, 3];
+        let gso_calls = std::cell::Cell::new(0);
+        let individual_calls = std::cell::Cell::new(0);
+        let (sent, used_gso) = send_group_with_fallback(
+            &bytes,
+            2,
+            3,
+            || {
+                gso_calls.set(gso_calls.get() + 1);
+                true
+            },
+            |_| {
+                individual_calls.set(individual_calls.get() + 1);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!((sent, used_gso), (3, true));
+        assert_eq!(gso_calls.get(), 1);
+        assert_eq!(individual_calls.get(), 0);
+
+        let gso_calls = std::cell::Cell::new(0);
+        let attempted = std::cell::RefCell::new(Vec::new());
+        let mut outcomes = [true, false, true].into_iter(); // false models WouldBlock.
+        let (sent, used_gso) = send_group_with_fallback(
+            &bytes,
+            2,
+            3,
+            || {
+                gso_calls.set(gso_calls.get() + 1);
+                false
+            },
+            |packet| {
+                attempted.borrow_mut().push(packet[0]);
+                Ok(outcomes.next().unwrap())
+            },
+        )
+        .unwrap();
+        assert_eq!((sent, used_gso), (2, false));
+        assert_eq!(gso_calls.get(), 1);
+        assert_eq!(*attempted.borrow(), [1, 2, 3]);
+    }
 
     #[tokio::test]
     async fn segmented_sends_keep_boundaries_order_and_blocked_send_counts() {

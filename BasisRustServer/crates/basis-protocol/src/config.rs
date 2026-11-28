@@ -381,6 +381,20 @@ impl ServerConfig {
             self.mtu_override == 0 || (21..=1432).contains(&self.mtu_override),
             "MtuOverride must be zero (automatic) or between 21 and 1432 bytes"
         );
+        // Storage values may be 65,535 bytes and the successful GET reply adds a
+        // 14-byte protocol envelope. Reliable fragmentation reserves ten bytes
+        // per fragment and the receiver accepts at most 128 fragments.
+        const MAX_STORAGE_GET_REPLY: usize = 65_535 + 14;
+        const RELIABLE_FRAGMENT_HEADER: usize = 10;
+        const MAX_RELIABLE_FRAGMENTS: usize = 128;
+        if self.storage_enabled && self.mtu_override != 0 {
+            let mtu = self.mtu_override as usize;
+            anyhow::ensure!(
+                (mtu - RELIABLE_FRAGMENT_HEADER) * MAX_RELIABLE_FRAGMENTS >= MAX_STORAGE_GET_REPLY,
+                "MtuOverride is too small for maximum-size storage replies; use at least {} bytes or disable StorageEnabled",
+                MAX_STORAGE_GET_REPLY.div_ceil(MAX_RELIABLE_FRAGMENTS) + RELIABLE_FRAGMENT_HEADER
+            );
+        }
         Ok(())
     }
 
@@ -974,6 +988,22 @@ fn resolve_config_path(path: &Path) -> std::io::Result<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fixed_mtu_supports_maximum_storage_get_reply() {
+        let mut config = super::ServerConfig {
+            mtu_override: 512,
+            ..super::ServerConfig::default()
+        };
+        assert!(config.validate_transport().is_err());
+        config.mtu_override = 522;
+        assert!(config.validate_transport().is_err());
+        config.mtu_override = 523;
+        assert!(config.validate_transport().is_ok());
+        config.storage_enabled = false;
+        config.mtu_override = 21;
+        assert!(config.validate_transport().is_ok());
+    }
+
     #[test]
     fn benchmark_fixtures_load_without_rewriting_frozen_config() {
         let fixtures = [

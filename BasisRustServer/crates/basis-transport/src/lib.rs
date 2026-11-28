@@ -282,6 +282,18 @@ pub trait UnreliablePacket {
     fn interval_patch(&self) -> Option<(usize, u8)>;
 }
 
+impl<T: UnreliablePacket + ?Sized> UnreliablePacket for &T {
+    fn channel(&self) -> u8 {
+        (**self).channel()
+    }
+    fn payload(&self) -> &[u8] {
+        (**self).payload()
+    }
+    fn interval_patch(&self) -> Option<(usize, u8)> {
+        (**self).interval_patch()
+    }
+}
+
 impl<P: AsRef<[u8]>> UnreliablePacket for (u8, P, Option<(usize, u8)>) {
     #[inline]
     fn channel(&self) -> u8 {
@@ -613,7 +625,6 @@ struct PeerState {
     last_seen: parking_lot::Mutex<Instant>,
     read_gate: SessionReadGate,
     inbound_seal: parking_lot::Mutex<sealed_inbound::InboundSeal>,
-    last_ping_sent: parking_lot::Mutex<Instant>,
     next_ping_sequence: AtomicU16,
     next_reliable_sequence: parking_lot::Mutex<HashMap<u8, u16>>,
     next_sequenced_sequence: parking_lot::Mutex<HashMap<u8, u16>>,
@@ -2001,6 +2012,11 @@ impl TransportHandle {
             .unwrap_or(self.initial_mtu)
     }
 
+    /// Maximum unreliable payload accepted under a fixed MTU override.
+    pub fn fixed_unreliable_payload_limit(&self) -> Option<usize> {
+        self.fixed_mtu.then(|| self.initial_mtu.saturating_sub(2))
+    }
+
     pub fn shutdown(&self) {
         self.set_realtime_handler(None);
         self.shutdown.store(true, Ordering::SeqCst);
@@ -2347,7 +2363,6 @@ impl TransportHandle {
                 } else {
                     sealed_inbound::InboundSeal::Plain
                 }),
-                last_ping_sent: parking_lot::Mutex::new(Instant::now()),
                 next_ping_sequence: AtomicU16::new(0),
                 next_reliable_sequence: parking_lot::Mutex::new(HashMap::new()),
                 next_sequenced_sequence: parking_lot::Mutex::new(HashMap::new()),
@@ -2499,12 +2514,29 @@ impl TransportHandle {
 
     fn validate_fixed_mtu(&self, delivery: DeliveryMethod, payload_len: usize) -> Result<()> {
         let header = match delivery {
-            DeliveryMethod::ReliableOrdered | DeliveryMethod::ReliableUnordered => return Ok(()),
+            DeliveryMethod::ReliableOrdered | DeliveryMethod::ReliableUnordered => {
+                let fixed_limit = self
+                    .initial_mtu
+                    .saturating_sub(LITENETLIB_FRAGMENTED_HEADER_SIZE)
+                    .saturating_mul(MAX_INCOMING_FRAGMENT_PARTS);
+                let max_payload = if self.fixed_mtu {
+                    MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES.min(fixed_limit)
+                } else {
+                    MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES
+                };
+                if payload_len > max_payload {
+                    return Err(TransportError::PacketTooLarge);
+                }
+                return Ok(());
+            }
             DeliveryMethod::Unreliable => 2,
             DeliveryMethod::Sequenced | DeliveryMethod::ReliableSequenced => {
                 LITENETLIB_CHANNELED_HEADER_SIZE
             }
         };
+        if !self.fixed_mtu {
+            return Ok(());
+        }
         if payload_len > self.initial_mtu - header {
             return Err(TransportError::PacketTooLarge);
         }
@@ -2521,9 +2553,7 @@ impl TransportHandle {
         let Some(state) = self.peers.get(&peer).map(|p| p.clone()) else {
             return Ok(());
         };
-        if self.fixed_mtu {
-            self.validate_fixed_mtu(delivery, payload.len())?;
-        }
+        self.validate_fixed_mtu(delivery, payload.len())?;
         if is_reliable_delivery(delivery) {
             return enqueue_reliable_payload(&state, channel, delivery, payload)
                 .then_some(())
@@ -2552,9 +2582,7 @@ impl TransportHandle {
             return Ok(());
         }
         let state = &session.state;
-        if self.fixed_mtu {
-            self.validate_fixed_mtu(delivery, payload.len())?;
-        }
+        self.validate_fixed_mtu(delivery, payload.len())?;
         if is_reliable_delivery(delivery) {
             return enqueue_reliable_payload(state, channel, delivery, payload)
                 .then_some(())
@@ -2602,10 +2630,8 @@ impl TransportHandle {
             return Ok(0);
         };
 
-        if self.fixed_mtu {
-            for (_, delivery, payload) in packets {
-                self.validate_fixed_mtu(*delivery, payload.len())?;
-            }
+        for (_, delivery, payload) in packets {
+            self.validate_fixed_mtu(*delivery, payload.len())?;
         }
         let reliable_batch = packets
             .iter()
@@ -2672,34 +2698,55 @@ impl TransportHandle {
             return Ok(0);
         }
         let state = &session.state;
-        if self.fixed_mtu {
-            for packet in packets {
-                self.validate_fixed_mtu(DeliveryMethod::Unreliable, packet.payload().len())?;
-            }
+        let all_fit = self.fixed_mtu
+            && packets.iter().all(|packet| {
+                self.validate_fixed_mtu(DeliveryMethod::Unreliable, packet.payload().len())
+                    .is_ok()
+            });
+        let filtered = (self.fixed_mtu && !all_fit).then(|| {
+            packets
+                .iter()
+                .filter(|packet| {
+                    self.validate_fixed_mtu(DeliveryMethod::Unreliable, packet.payload().len())
+                        .is_ok()
+                })
+                .collect::<Vec<_>>()
+        });
+        let packet_count = filtered.as_ref().map_or(packets.len(), Vec::len);
+        if packet_count == 0 {
+            return Ok(0);
         }
+        if !self.compact_merge_send() {
+            return match filtered.as_ref() {
+                Some(valid) => self.try_send_many_unreliable_merged_packets(state, valid),
+                None => self.try_send_many_unreliable_merged_packets(state, packets),
+            };
+        }
+        let packet_at = |index: usize| -> &T {
+            filtered
+                .as_ref()
+                .map_or(&packets[index], |valid| valid[index])
+        };
 
-        if packets.len() == 1 {
-            let payload = packets[0].payload();
+        if packet_count == 1 {
+            let payload = packet_at(0).payload();
             let mut packet = Vec::with_capacity(payload.len() + 2);
             packet.push(PacketProperty::Unreliable as u8 | (state.connection_number << 5));
-            packet.push(packets[0].channel());
-            extend_payload_with_patch(&mut packet, payload, packets[0].interval_patch());
+            packet.push(packet_at(0).channel());
+            extend_payload_with_patch(&mut packet, payload, packet_at(0).interval_patch());
             return self
                 .try_send_non_reliable_raw_to(&packet, state.addr)
                 .map(usize::from);
         }
 
-        if !self.compact_merge_send() {
-            return self.try_send_many_unreliable_merged_packets(state, packets);
-        }
-
-        let mut batch = datagram_batch::DatagramBatch::new(self, state.addr, packets.len());
+        let mut batch = datagram_batch::DatagramBatch::new(self, state.addr, packet_count);
         let mtu = state.confirmed_mtu.load(Ordering::Relaxed);
         let mut current = Vec::with_capacity(mtu);
         current.push(PacketProperty::CompactMerged as u8 | (state.connection_number << 5));
         let mut current_count = 0usize;
 
-        for packet in packets {
+        for index in 0..packet_count {
+            let packet = packet_at(index);
             let payload = packet.payload();
             let channel = packet.channel();
             // The compact tag carries a 6-bit channel. Anything outside that range
@@ -2841,10 +2888,8 @@ impl TransportHandle {
             return Ok(());
         };
 
-        if self.fixed_mtu {
-            for (_, delivery, payload) in packets {
-                self.validate_fixed_mtu(*delivery, payload.len())?;
-            }
+        for (_, delivery, payload) in packets {
+            self.validate_fixed_mtu(*delivery, payload.len())?;
         }
         let reliable_batch = packets
             .iter()
@@ -5991,11 +6036,23 @@ fn snapshot_active_peers(
 /// nature (150 ms and 1500 ms), so keeping them out of the dispatch loop is what allows that
 /// loop to run at 2 ms without also re-walking every in-flight packet 500 times a second.
 async fn reliable_maintenance_loop(handle: TransportHandle) {
-    let mut tick = time::interval(RELIABLE_MAINTENANCE_INTERVAL.min(handle.ping_interval));
-    tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut retransmit_tick = time::interval(RELIABLE_MAINTENANCE_INTERVAL);
+    retransmit_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut ping_tick = time::interval(handle.ping_interval);
+    ping_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut builder = MergedDatagramBuilder::new();
     while !handle.shutdown.load(Ordering::Relaxed) {
-        tick.tick().await;
+        let ping_due = tokio::select! {
+            _ = ping_tick.tick() => true,
+            _ = retransmit_tick.tick() => false,
+        };
+        if handle.shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        if ping_due {
+            send_keepalive_pings(&handle, &mut builder);
+            continue;
+        }
         let now = Instant::now();
 
         for peer in handle.peers.iter() {
@@ -6020,16 +6077,6 @@ async fn reliable_maintenance_loop(handle: TransportHandle) {
             };
             if !retry_peer_datagrams(&peer, &handle, addr) {
                 continue;
-            }
-
-            {
-                let mut last_ping = peer.last_ping_sent.lock();
-                if now.duration_since(*last_ping) >= handle.ping_interval {
-                    *last_ping = now;
-                    let sequence = peer.next_ping_sequence.fetch_add(1, Ordering::Relaxed);
-                    let packet = build_ping_packet(connection_number, sequence);
-                    builder.push(&packet);
-                }
             }
 
             if peer.reliable_active.load(Ordering::Acquire) {
@@ -6059,6 +6106,26 @@ async fn reliable_maintenance_loop(handle: TransportHandle) {
 
             builder.flush_for_peer(&peer, &handle, addr);
         }
+    }
+}
+
+fn send_keepalive_pings(handle: &TransportHandle, builder: &mut MergedDatagramBuilder) {
+    for peer in handle.peers.iter() {
+        let addr = peer.addr;
+        let Some(_send_turn) = try_peer_send_turn(&peer) else {
+            continue;
+        };
+        if !retry_peer_datagrams(&peer, handle, addr) {
+            continue;
+        }
+        let sequence = peer.next_ping_sequence.fetch_add(1, Ordering::Relaxed);
+        let packet = build_ping_packet(peer.connection_number, sequence);
+        builder.reset(
+            peer.connection_number,
+            peer.confirmed_mtu.load(Ordering::Relaxed),
+        );
+        builder.push(&packet);
+        builder.flush_for_peer(&peer, handle, addr);
     }
 }
 
@@ -8272,10 +8339,16 @@ mod tests {
         let packet = [PacketProperty::Channeled as u8, 0, 0, channel_id, 0x5a];
         client.send_to(&packet, server_addr).await.unwrap();
 
-        let (len, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
-            .await
-            .expect("idle peer ACK timed out")
-            .unwrap();
+        let (len, _) = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let received = client.recv_from(&mut buf).await.unwrap();
+                if buf[0] & 0x1f == PacketProperty::Ack as u8 {
+                    break received;
+                }
+            }
+        })
+        .await
+        .expect("idle peer ACK timed out");
         assert_eq!(buf[0] & 0x1f, PacketProperty::Ack as u8);
         assert_eq!(
             len,
@@ -9193,7 +9266,6 @@ mod tests {
             last_seen: parking_lot::Mutex::new(Instant::now()),
             read_gate: SessionReadGate::default(),
             inbound_seal: parking_lot::Mutex::new(sealed_inbound::InboundSeal::Plain),
-            last_ping_sent: parking_lot::Mutex::new(Instant::now()),
             next_ping_sequence: AtomicU16::new(0),
             next_reliable_sequence: parking_lot::Mutex::new(HashMap::new()),
             next_sequenced_sequence: parking_lot::Mutex::new(HashMap::new()),
@@ -12740,10 +12812,49 @@ mod tests {
                 fixed_mtu as usize
             };
             assert_eq!(server.peer_mtu(session.peer_id()), mtu);
+            assert!(matches!(
+                server
+                    .send_session(
+                        &session,
+                        1,
+                        DeliveryMethod::ReliableOrdered,
+                        &vec![0; MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES + 1],
+                    )
+                    .await,
+                Err(TransportError::PacketTooLarge)
+            ));
             if fixed_mtu > 0 {
                 assert!(matches!(
                     server
                         .send_session(&session, 1, DeliveryMethod::Unreliable, &vec![0; mtu])
+                        .await,
+                    Err(TransportError::PacketTooLarge)
+                ));
+                let mixed_voice = [(7, vec![0x31; 100], None), (7, vec![0x32; 1_000], None)];
+                assert_eq!(
+                    server
+                        .try_send_session_many_unreliable_packets(&session, &mixed_voice)
+                        .unwrap(),
+                    1,
+                    "an oversized voice frame must not discard a fitting frame"
+                );
+                let mut voice_buf = [0u8; 2048];
+                let len = time::timeout(Duration::from_secs(1), async {
+                    loop {
+                        let len = client.recv(&mut voice_buf).await.unwrap();
+                        if PacketProperty::from_byte(voice_buf[0])
+                            == Some(PacketProperty::Unreliable)
+                        {
+                            break len;
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(len, 102);
+                assert!(matches!(
+                    server
+                        .send_session(&session, 7, DeliveryMethod::Unreliable, &vec![0; 1_000])
                         .await,
                     Err(TransportError::PacketTooLarge)
                 ));
@@ -12784,6 +12895,67 @@ mod tests {
             .unwrap();
             server.shutdown();
         }
+    }
+
+    #[tokio::test]
+    async fn non_multiple_ping_deadline_precedes_disconnect_timeout() {
+        let config = ServerConfig {
+            ping_interval: 151,
+            disconnect_timeout: 190,
+            ..ServerConfig::default()
+        };
+        let (server, mut events) =
+            TransportHandle::bind_with_server_config(loopback_addr(0), &config)
+                .await
+                .unwrap();
+        let client = UdpSocket::bind(loopback_addr(0)).await.unwrap();
+        let _session = server
+            .accept_session_awaiting_seal(&ConnectionRequest {
+                remote_addr: client.local_addr().unwrap(),
+                connection_number: 0,
+                connect_time: 1,
+                local_peer_id: 0,
+                payload: Bytes::new(),
+            })
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let mut buf = [0u8; 64];
+        let len = time::timeout(Duration::from_millis(185), async {
+            loop {
+                let len = client.recv(&mut buf).await.unwrap();
+                if PacketProperty::from_byte(buf[0]) == Some(PacketProperty::Ping) {
+                    break len;
+                }
+            }
+        })
+        .await
+        .expect("keepalive ping should arrive before disconnect timeout");
+        assert_eq!(len, 3, "keepalive framing stays the legacy three-byte Ping");
+        assert_eq!(buf[0] & 0x1f, PacketProperty::Ping as u8);
+        assert_eq!(u16::from_le_bytes([buf[1], buf[2]]), 0);
+        assert_eq!(
+            PacketProperty::from_byte(buf[0]),
+            Some(PacketProperty::Ping)
+        );
+        assert!(started.elapsed() < Duration::from_millis(185));
+        time::timeout(Duration::from_secs(1), async {
+            while let Some(event) = events.recv().await {
+                if matches!(
+                    event,
+                    ServerEvent::PeerDisconnected {
+                        reason: DisconnectReason::Timeout,
+                        ..
+                    }
+                ) {
+                    return;
+                }
+            }
+            panic!("transport event stream closed");
+        })
+        .await
+        .unwrap();
+        server.shutdown();
     }
 
     #[tokio::test]
@@ -12873,7 +13045,6 @@ mod tests {
             last_seen: parking_lot::Mutex::new(Instant::now()),
             read_gate: SessionReadGate::default(),
             inbound_seal: parking_lot::Mutex::new(sealed_inbound::InboundSeal::Plain),
-            last_ping_sent: parking_lot::Mutex::new(Instant::now()),
             next_ping_sequence: AtomicU16::new(0),
             next_reliable_sequence: parking_lot::Mutex::new(HashMap::new()),
             next_sequenced_sequence: parking_lot::Mutex::new(HashMap::new()),
