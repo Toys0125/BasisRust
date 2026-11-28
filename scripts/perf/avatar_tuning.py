@@ -286,7 +286,10 @@ def summarize(path, experiment, entry):
     if seconds <= 0:
         raise ValueError('Empty cumulative counter window')
     start, end = meta['window_start_monotonic'], meta['window_end_monotonic']
-    metrics = {'gap_p50_ms': float(obs['gap_p50_ms']), 'gap_p95_ms': float(obs['gap_p95_ms']),
+    moving_mode = experiment['workload'].get('avatar_motion') == 'random-walk'
+    gap_prefix = 'all_peer_' if moving_mode else ''
+    metrics = {'gap_p50_ms': float(obs[gap_prefix + 'gap_p50_ms']),
+               'gap_p95_ms': float(obs[gap_prefix + 'gap_p95_ms']),
                'observer_applied_items_per_second': (int(obs['applied_full_items']) + int(obs['applied_delta_items'])) / (int(obs['window_ms']) / 1000),
                'built_logical_avatar_work_per_second': delta(a, b, 'outbound_logical_avatar_sends') / seconds,
                'inbound_updates_per_second': delta(a, b, 'inbound_updates') / seconds,
@@ -309,13 +312,15 @@ def summarize(path, experiment, entry):
     metrics.update(server_udp_metrics(samples, meta['window_start_monotonic'], meta['window_end_monotonic'],
                                       window, experiment['workload'].get('network_capacity_mbps', 1000)))
     minimum = min(int(r['socket_sent_full']) + int(r['socket_sent_delta']) for r in senders)
+    coverage = (int(obs['motion_observed_peers']) == clients - 1 if moving_mode else
+                int(obs['near_peers']) == int(obs['expected_near_peers']) == clients - 1)
     checks = {
         'completed': meta['completed'] and meta['error'] is None,
         'fixed_workload_provenance': meta['workload'] == experiment['workload'],
         'client_exit': meta['client_exit_code'] == 0,
         'server_exit': meta['server_exit_code'] in ((0, 3221225786) if experiment['os_name'] == 'nt' else (0, -2)),
         'observer_window': obs['window_started'] == 'true' and abs(int(obs['window_ms']) - window * 1000) <= 100,
-        'coverage': int(obs['near_peers']) == clients - 1 and int(obs['expected_near_peers']) == clients - 1,
+        'coverage': coverage,
         'uninterrupted_observer': int(obs['near_segment']) == 0 and abs(int(obs['near_segment_ms']) - window * 1000) <= 100,
         'continuous_readiness': all(s['players_online'] == s['active_states'] == clients for s in samples),
         'counter_window': abs(seconds - window) <= max(.5, window * .05),
@@ -329,8 +334,9 @@ def summarize(path, experiment, entry):
         'matching_config_copy': sha256(path / 'server-base/config/config.xml') == experiment['frozen']['server_config']['sha256'],
         'zero_tick_errors': 'avatar sync tick failed:' not in (path / 'server.log').read_text(errors='replace'),
     }
-    moving_mode = experiment['workload'].get('avatar_motion') == 'random-walk'
-    for key in ('missing_expected_peers', 'decode_errors', 'unapplied_deltas', 'malformed_items',
+    missing_key = 'all_peer_missing_expected_peers' if moving_mode else 'missing_expected_peers'
+    checks['zero_missing_expected_peers'] = int(obs[missing_key]) == 0
+    for key in ('decode_errors', 'unapplied_deltas', 'malformed_items',
                 'non_newer_sequences', 'discontinuities', 'sequence_ambiguities',
                 'sequence_resyncs', 'sequence_order_unknown_gaps'):
         checks['zero_' + key] = int(obs[key]) == 0
@@ -357,7 +363,7 @@ def summarize(path, experiment, entry):
     scene = None
     if any(key in experiment['workload'] for key in MIXED_DEFAULTS):
         checks['mixed_command_provenance'] = mixed_command_provenance(commands['client'], experiment['workload'], path)
-    if experiment['workload'].get('avatar_motion') == 'random-walk':
+    if moving_mode:
         motion_metrics, motion_checks = moving_avatar_metrics(obs, clients - 1, window)
         metrics.update(motion_metrics)
         checks.update(motion_checks)

@@ -494,16 +494,16 @@ async fn scene_shutdown_does_not_wait_for_long_interval() {
                     && p.bytes[1] == channels::SCENE
             })
             .await;
-            live.child
-                .stdin
-                .as_mut()
-                .unwrap()
-                .write_all(b"report\n")
-                .await
-                .unwrap();
             let report_path = live.dir.path().join("scene.csv");
             timeout(LIMIT, async {
                 loop {
+                    live.child
+                        .stdin
+                        .as_mut()
+                        .unwrap()
+                        .write_all(b"report\n")
+                        .await
+                        .unwrap();
                     if let Ok(csv) = std::fs::read_to_string(&report_path) {
                         if csv.lines().any(|line| line == "sent_messages,1") {
                             break;

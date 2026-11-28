@@ -741,8 +741,10 @@ async fn run_internal(
 }
 
 fn write_avatar_observer_snapshot(path: &std::path::Path, session: &ObserverSession) -> Result<()> {
-    if let Some(state) = session.lock() {
-        let (summary, csv) = state.observer.summary_and_csv(std::time::Instant::now());
+    let snapshot = session
+        .lock()
+        .map(|state| state.observer.summary_and_csv(std::time::Instant::now()));
+    if let Some((summary, csv)) = snapshot {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }

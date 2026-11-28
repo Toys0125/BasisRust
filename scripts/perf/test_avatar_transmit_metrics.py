@@ -97,6 +97,23 @@ class ServerTransmitMetricsTests(unittest.TestCase):
             with patch('avatar_tuning.sha256', return_value='same'):
                 result = __import__('avatar_tuning').summarize(capture, experiment, entry)
 
+            # One moving peer stays outside the observation radius for the whole window.
+            far = dict(obs, near_peers='0', missing_expected_peers='1', gap_p50_ms='0',
+                       gap_p95_ms='0', motion_observed_peers='1', peers_moved_at_least_one_meter='1',
+                       all_peer_missing_expected_peers='0', all_peer_stale_500ms='0',
+                       all_peer_gap_p50_ms='60', all_peer_gap_p95_ms='90', all_peer_applied_gaps='90',
+                       all_peer_max_end_age_ms='20', all_peer_min_observed_span_ms='5900')
+            for band in ('0_5', '5_10', '10_20', '20_40', 'over_40'):
+                far[f'distance_{band}_peers'] = int(band == 'over_40')
+                far[f'distance_{band}_gaps'] = 90 if band == 'over_40' else 0
+            far['distance_over_40_p95_ms'] = '90'
+            with patch('avatar_tuning.sha256', return_value='same'), patch('avatar_tuning.observer_metrics', return_value=far):
+                for mode in ('fixed', 'random-walk'):
+                    scoped = dict(experiment, workload=dict(workload, avatar_motion=mode))
+                    checks = __import__('avatar_tuning').summarize(capture, scoped, entry)['checks']
+                    for check in ('coverage', 'zero_missing_expected_peers', 'positive_metrics'):
+                        self.assertEqual(checks[check], mode == 'random-walk', check)
+
             # Both observers share one marker; scene remains active through the
             # two-second receive grace while CPU/avatar counters stay at 6s.
             workload.update(additional_avatar_bytes=128, scene_data_bytes=128,
