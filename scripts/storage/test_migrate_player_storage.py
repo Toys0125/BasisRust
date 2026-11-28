@@ -24,6 +24,17 @@ def seed(path, table, rows):
 
 
 class ValidationTests(unittest.TestCase):
+    def test_postgres_lock_keys_are_table_local_and_case_insensitive(self):
+        self.assertEqual(
+            migration.table_lock_keys("basis_storage"),
+            migration.table_lock_keys("BASIS_STORAGE"),
+        )
+        self.assertEqual(migration.table_lock_keys("basis_storage"), (1896896394, 838215977))
+        self.assertNotEqual(
+            migration.table_lock_keys("basis_storage"),
+            migration.table_lock_keys("other_storage"),
+        )
+
     def test_accounting_names_match_rust_shared_fixture(self):
         fixture = Path(__file__).resolve().parents[2] / "BasisRustServer/crates/basis-server-storage/tests/fixtures/accounting-names.json"
         for case in json.loads(fixture.read_text()):

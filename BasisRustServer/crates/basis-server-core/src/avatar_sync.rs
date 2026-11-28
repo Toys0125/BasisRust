@@ -1,3 +1,6 @@
+mod bundle_codec;
+
+use self::bundle_codec::{avatar_bundle_codec, AvatarRuntimeConfig, TickBundleCodec};
 use anyhow::Result;
 use basis_protocol::{
     avatar::{
@@ -52,12 +55,16 @@ const AVATAR_BUNDLE_MIN_RATIO: f32 = 0.05;
 const AVATAR_BUNDLE_MAX_RATIO: f32 = 0.95;
 const SMALL_HIGH_DELTA_BYTES: usize = 40;
 const SMALL_DELTA_STREAK_TO_STRETCH: u8 = 4;
+
 // Windows socket flushes cost more than Linux's receive/send path. A larger
 // work budget avoids cutting receiver cadence while the machine has capacity.
 #[cfg(windows)]
 pub(crate) const DEFAULT_AVATAR_TICK_BUDGET_MS: f64 = 6.0;
 #[cfg(not(windows))]
 pub(crate) const DEFAULT_AVATAR_TICK_BUDGET_MS: f64 = 3.0;
+#[cfg(target_os = "linux")]
+pub(crate) const DEFAULT_AVATAR_RECEIVER_CYCLE_BUDGET_MS: f64 = 35.0;
+#[cfg(not(target_os = "linux"))]
 pub(crate) const DEFAULT_AVATAR_RECEIVER_CYCLE_BUDGET_MS: f64 = 180.0;
 
 #[derive(Default)]
@@ -439,9 +446,84 @@ struct ReceiverTracking {
     baseline_quality: u8,
 }
 
+/// Transport normally assigns IDs from zero upward. Index those senders directly;
+/// keep isolated high IDs in the map so one such ID cannot allocate a 64K row.
+#[derive(Debug, Default)]
+struct SenderTracking {
+    dense: Vec<Option<ReceiverTracking>>,
+    sparse: PeerIdMap<ReceiverTracking>,
+}
+
+impl SenderTracking {
+    fn get(&self, id: &PeerId) -> Option<&ReceiverTracking> {
+        match self.dense.get(usize::from(*id)) {
+            Some(slot) => slot.as_ref(),
+            None => self.sparse.get(id),
+        }
+    }
+
+    fn get_mut(&mut self, id: &PeerId) -> Option<&mut ReceiverTracking> {
+        match self.dense.get_mut(usize::from(*id)) {
+            Some(slot) => slot.as_mut(),
+            None => self.sparse.get_mut(id),
+        }
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        id: PeerId,
+        population: usize,
+        init: impl FnOnce() -> ReceiverTracking,
+    ) -> &mut ReceiverTracking {
+        let index = usize::from(id);
+        if index >= self.dense.len() {
+            if index >= population.saturating_mul(2) {
+                return self.sparse.entry(id).or_insert_with(init);
+            }
+            self.grow_dense((index + 1).next_power_of_two());
+        }
+        self.dense[index].get_or_insert_with(init)
+    }
+
+    #[cold]
+    fn grow_dense(&mut self, len: usize) {
+        self.dense.resize_with(len, || None);
+        for (id, tracking) in self.sparse.extract_if(|id, _| usize::from(*id) < len) {
+            self.dense[usize::from(id)] = Some(tracking);
+        }
+    }
+
+    fn remove(&mut self, id: &PeerId) {
+        if let Some(slot) = self.dense.get_mut(usize::from(*id)) {
+            *slot = None;
+        } else {
+            self.sparse.remove(id);
+        }
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut ReceiverTracking> {
+        self.dense
+            .iter_mut()
+            .flatten()
+            .chain(self.sparse.values_mut())
+    }
+
+    fn shrink_to_fit(&mut self) {
+        let live = self.dense.iter().flatten().count();
+        let keep = live.saturating_mul(2).min(self.dense.len());
+        for (i, slot) in self.dense.drain(keep..).enumerate() {
+            if let Some(tracking) = slot {
+                self.sparse.insert((keep + i) as PeerId, tracking);
+            }
+        }
+        self.dense.shrink_to_fit();
+        self.sparse.shrink_to_fit();
+    }
+}
+
 #[derive(Debug, Default)]
 struct ReceiverTrackingState {
-    senders: PeerIdMap<ReceiverTracking>,
+    senders: SenderTracking,
     last_distance_update_ms: Option<u64>,
     last_gpu_epoch: Option<u64>,
     last_reduction_policy: Option<ReductionPolicy>,
@@ -511,6 +593,7 @@ struct ReceiverCycle {
     roster: Vec<(PeerId, u64)>,
     cursor: usize,
     slice_count: usize,
+    started_at: Instant,
 }
 
 struct ReceiverSlicePlan {
@@ -526,7 +609,7 @@ struct SliceState {
     smoothed_tick_micros: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum OutboundAvatarSend<'a> {
     Borrowed {
         channel: u8,
@@ -569,6 +652,186 @@ struct OutboundAvatarBatch<'a> {
     receiver: PeerId,
     sends: Vec<OutboundAvatarSend<'a>>,
     diagnostic_items: Vec<(PeerId, u8, bool)>,
+    plan: Option<CohortPlan>,
+}
+
+#[derive(Debug)]
+struct CohortPlan {
+    entries: Vec<PacketToken>,
+    wire_budget: usize,
+    ratio: f32,
+    membership_generation: u64,
+    incarnation: u64,
+    row: Arc<parking_lot::Mutex<ReceiverTrackingState>>,
+    count: u64,
+}
+
+// Token identity is local to one sender in one immutable tick snapshot. The
+// high byte names its quality and frame kind; the low byte is the interval.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+struct PacketToken(u16);
+
+impl PacketToken {
+    fn new(template: u8, interval: u8) -> Self {
+        Self((u16::from(template + 1) << 8) | u16::from(interval))
+    }
+    fn present(self) -> bool {
+        self.0 != 0
+    }
+    fn template(self) -> usize {
+        ((self.0 >> 8) - 1) as usize
+    }
+    fn interval(self) -> u8 {
+        self.0 as u8
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PacketTemplate<'a> {
+    channel: u8,
+    bytes: &'a Bytes,
+    offset: usize,
+}
+
+impl<'a> PacketTemplate<'a> {
+    fn full(packet: &'a PreSerializedQuality, small: bool) -> Self {
+        if small {
+            Self {
+                channel: packet.channel_small,
+                bytes: &packet.bytes_small,
+                offset: 1,
+            }
+        } else {
+            Self {
+                channel: packet.channel_large,
+                bytes: &packet.bytes_large,
+                offset: 2,
+            }
+        }
+    }
+    fn delta(packet: &'a PreSerializedDelta, small: bool) -> Self {
+        if small {
+            Self {
+                channel: channels::DELTA_AVATAR,
+                bytes: &packet.bytes_small,
+                offset: 2,
+            }
+        } else {
+            Self {
+                channel: channels::DELTA_AVATAR,
+                bytes: &packet.bytes_large,
+                offset: 3,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TemplateChoice {
+    template: Option<u8>,
+    valid_current: bool,
+    baseline_after: Option<u64>,
+    delta: bool,
+}
+
+#[derive(Default)]
+struct SenderTemplates<'a> {
+    packets: [OnceLock<PacketTemplate<'a>>; 12],
+    // Each mode requests either current full (bypass/deltas disabled),
+    // baseline-establishing full, or delta-if-eligible. Cache the final choice,
+    // including failed/absent packets, to avoid per-receiver materialization.
+    choices: [[OnceLock<TemplateChoice>; 3]; 4],
+}
+
+impl<'a> SenderTemplates<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn select(
+        &self,
+        sender: &'a PlayerAvatarState,
+        quality: BitQuality,
+        mode: usize,
+        pool: &BytePool,
+        profiler: &BsrProfiler,
+        prefer_full: impl FnOnce(bool) -> bool,
+    ) -> TemplateChoice {
+        let q = quality as usize;
+        *self.choices[q][mode].get_or_init(|| {
+            let current = match sender.lazy_current.as_ref() {
+                Some(frame) => frame.quality(pool, profiler, quality).ok().flatten(),
+                None => sender.qualities[q].as_ref(),
+            };
+            let mut choice = TemplateChoice {
+                template: None,
+                valid_current: current.is_some(),
+                baseline_after: None,
+                delta: false,
+            };
+            let Some(current) = current else {
+                return choice;
+            };
+            let (kind, packet) = if mode == 2 && !prefer_full(!current.additional_data.is_empty()) {
+                let delta = match sender.lazy_deltas.as_ref() {
+                    Some(frame) => frame.quality(pool, profiler, quality).ok().flatten(),
+                    None => sender.deltas[q].as_ref(),
+                };
+                if let Some(delta) = delta {
+                    choice.delta = true;
+                    (2, Some(PacketTemplate::delta(delta, sender.small_id)))
+                } else {
+                    (0, None)
+                }
+            } else {
+                (0, None)
+            };
+            let (kind, packet) = if let Some(packet) = packet {
+                (kind, packet)
+            } else {
+                let newer =
+                    !sender.current_is_keyframe && sender.generation != sender.keyframe_generation;
+                if mode != 0 {
+                    choice.baseline_after = Some(if newer {
+                        NO_RECEIVER_BASELINE
+                    } else {
+                        sender.keyframe_generation
+                    });
+                }
+                if mode == 0 || newer {
+                    (0, PacketTemplate::full(current, sender.small_id))
+                } else {
+                    let key = match sender.lazy_keyframe.as_ref() {
+                        Some(frame) => frame.quality(pool, profiler, quality).ok().flatten(),
+                        None => sender.keyframe_qualities[q].as_ref(),
+                    };
+                    let Some(key) = key else {
+                        choice.baseline_after = None;
+                        return choice;
+                    };
+                    let packet = PacketTemplate::full(key, sender.small_id);
+                    let current_packet = PacketTemplate::full(current, sender.small_id);
+                    let identical = packet.bytes.as_ptr() == current_packet.bytes.as_ptr()
+                        && packet.bytes.len() == current_packet.bytes.len()
+                        && packet.channel == current_packet.channel
+                        && packet.offset == current_packet.offset;
+                    (if identical { 0 } else { 1 }, packet)
+                }
+            };
+            let slot = q * 3 + kind;
+            self.packets[slot].get_or_init(|| packet);
+            choice.template = Some(slot as u8);
+            choice
+        })
+    }
+    fn resolve(&self, token: PacketToken) -> BundleAvatarSend<'a> {
+        let packet = self.packets[token.template()]
+            .get()
+            .expect("published sender template");
+        BundleAvatarSend {
+            original_channel: packet.channel,
+            payload: packet.bytes,
+            interval_offset: packet.offset,
+            interval_byte: token.interval(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -584,6 +847,7 @@ struct ReceiverBuildScratch<'a> {
     live_senders: Vec<bool>,
     sent_senders: Vec<(PeerId, u64)>,
     bundle: Vec<BundleAvatarSend<'a>>,
+    windows: Vec<(usize, usize)>,
 }
 
 struct LiveSenderSnapshot<'a> {
@@ -748,7 +1012,100 @@ impl BundleCacheCell {
     }
 }
 
+const SENDER_WINDOW: usize = 64;
+const RECEIVER_COHORT_SIZE: usize = 16;
+
+fn order_receiver_cohorts(
+    peers: &[(PeerId, Arc<PlayerAvatarState>)],
+    selected: &mut [(PeerId, Arc<PlayerAvatarState>)],
+    high_distance_sq: f32,
+) -> bool {
+    let mut low = [f32::INFINITY; 3];
+    let mut high = [f32::NEG_INFINITY; 3];
+    for (_, state) in peers.iter() {
+        for axis in 0..3 {
+            let value = state.position[axis];
+            if !value.is_finite() {
+                return false;
+            }
+            low[axis] = low[axis].min(value);
+            high[axis] = high[axis].max(value);
+        }
+    }
+    let span: [f32; 3] = std::array::from_fn(|i| high[i] - low[i]);
+    if span.iter().map(|v| v * v).sum::<f32>() <= high_distance_sq {
+        return false;
+    }
+    let scale = 1023.0 / span.into_iter().fold(0.0f32, f32::max);
+    // Interleave the coordinate bits so that receivers in a cohort tend to
+    // request the same quality for a given sender. Use the whole tick's bounds
+    // to keep the ordering stable across receiver slices.
+    fn spread(value: u32) -> u32 {
+        let value = (value | value << 16) & 0x0300_00ff;
+        let value = (value | value << 8) & 0x0300_f00f;
+        let value = (value | value << 4) & 0x030c_30c3;
+        (value | value << 2) & 0x0924_9249
+    }
+    selected.sort_by_cached_key(|(id, state)| {
+        let coordinates: [u32; 3] = std::array::from_fn(|i| {
+            spread(((state.position[i] - low[i]) * scale).clamp(0.0, 1023.0) as u32)
+        });
+        (
+            coordinates[0] | coordinates[1] << 1 | coordinates[2] << 2,
+            *id,
+        )
+    });
+    true
+}
+
+struct EncodedWindow {
+    inputs: Vec<(Bytes, u8, usize, u8)>,
+    packets: Vec<CachedWindowPacket>,
+    mtu_budget: usize,
+    ratio: f32,
+}
+
+#[derive(Clone)]
+struct CachedWindowPacket {
+    channel: u8,
+    payload: Bytes,
+    patch: Option<(usize, u8)>,
+}
+
+impl EncodedWindow {
+    fn matches(&self, items: &[BundleAvatarSend<'_>], mtu_budget: usize) -> bool {
+        self.mtu_budget == mtu_budget
+            && self.inputs.len() == items.len()
+            && items
+                .iter()
+                .zip(&self.inputs)
+                .all(|(item, (bytes, channel, offset, value))| {
+                    bytes.as_ptr() == item.payload.as_ptr()
+                        && bytes.len() == item.payload.len()
+                        && *channel == item.original_channel
+                        && *offset == item.interval_offset
+                        && *value == item.interval_byte
+                })
+    }
+
+    fn admission_charge(items: &[BundleAvatarSend<'_>]) -> usize {
+        // Inputs remain owned by the entry; encoded bundles can approach raw size,
+        // while fallback packets share the input allocations. Include per-packet
+        // and map overhead so concurrent window entries stay inside the tick cap.
+        items.iter().fold(512usize, |charge, item| {
+            charge
+                .saturating_add(item.payload.len().saturating_mul(2))
+                .saturating_add(std::mem::size_of::<(Bytes, u8, usize, u8)>())
+                .saturating_add(std::mem::size_of::<CachedWindowPacket>())
+        })
+    }
+}
+
 struct AvatarBundleCache {
+    windows: Vec<OnceLock<Option<EncodedWindow>>>,
+    cohort: bool,
+    codec: TickBundleCodec,
+    prefer_full: [[OnceLock<bool>; 2]; 4],
     entries: DashMap<BundleCacheKey, Arc<BundleCacheCell>>,
     reserved_entries: AtomicUsize,
     reserved_bytes: AtomicUsize,
@@ -759,6 +1116,10 @@ struct AvatarBundleCache {
 impl Default for AvatarBundleCache {
     fn default() -> Self {
         Self {
+            windows: Vec::new(),
+            cohort: false,
+            codec: TickBundleCodec::default(),
+            prefer_full: Default::default(),
             entries: DashMap::new(),
             reserved_entries: AtomicUsize::new(0),
             reserved_bytes: AtomicUsize::new(0),
@@ -769,22 +1130,17 @@ impl Default for AvatarBundleCache {
 }
 
 impl AvatarBundleCache {
-    fn cell_for(
-        &self,
-        items: &[BundleAvatarSend<'_>],
-        compression: AvatarBundleCompression,
-    ) -> Option<Arc<BundleCacheCell>> {
-        let lookup = BundleCacheLookup::new(items, compression);
-        if let Some(cell) = self.entries.get(&lookup) {
-            return Some(Arc::clone(cell.value()));
-        }
-        let charge = lookup.admission_charge();
-        self.reserved_bytes
+    fn reserve(&self, charge: usize) -> bool {
+        if self
+            .reserved_bytes
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(charge)
                     .filter(|total| *total <= self.byte_limit)
             })
-            .ok()?;
+            .is_err()
+        {
+            return false;
+        }
         if self
             .reserved_entries
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
@@ -793,6 +1149,114 @@ impl AvatarBundleCache {
             .is_err()
         {
             self.reserved_bytes.fetch_sub(charge, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_window<'a>(
+        &self,
+        direct: &mut Vec<OutboundAvatarSend<'a>>,
+        items: &[BundleAvatarSend<'a>],
+        slot: &OnceLock<Option<EncodedWindow>>,
+        ratio: &mut f32,
+        profiler: &BsrProfiler,
+        config: &AvatarSyncConfig,
+        wire_budget: usize,
+    ) {
+        let cached = slot.get_or_init(|| {
+            let charge = EncodedWindow::admission_charge(items);
+            if !self.reserve(charge) {
+                return None;
+            }
+
+            let mut sends = Vec::new();
+            let mut final_ratio = *ratio;
+            emit_greedy_avatar_bundles(
+                &mut sends,
+                items,
+                &mut final_ratio,
+                profiler,
+                config,
+                self,
+                wire_budget,
+            );
+            Some(EncodedWindow {
+                inputs: items
+                    .iter()
+                    .map(|item| {
+                        (
+                            item.payload.clone(),
+                            item.original_channel,
+                            item.interval_offset,
+                            item.interval_byte,
+                        )
+                    })
+                    .collect(),
+                packets: sends
+                    .into_iter()
+                    .map(|send| match send {
+                        OutboundAvatarSend::Borrowed {
+                            channel,
+                            payload,
+                            patch,
+                        } => CachedWindowPacket {
+                            channel,
+                            payload: payload.clone(),
+                            patch,
+                        },
+                        OutboundAvatarSend::Owned {
+                            channel,
+                            payload,
+                            patch,
+                        } => CachedWindowPacket {
+                            channel,
+                            payload,
+                            patch,
+                        },
+                    })
+                    .collect(),
+                mtu_budget: wire_budget,
+                ratio: final_ratio,
+            })
+        });
+
+        if let Some(cached) = cached
+            .as_ref()
+            .filter(|cached| cached.matches(items, wire_budget))
+        {
+            direct.extend(
+                cached
+                    .packets
+                    .iter()
+                    .map(|packet| OutboundAvatarSend::Owned {
+                        channel: packet.channel,
+                        payload: packet.payload.clone(),
+                        patch: packet.patch,
+                    }),
+            );
+            *ratio = cached.ratio;
+        } else {
+            emit_greedy_avatar_bundles(direct, items, ratio, profiler, config, self, wire_budget);
+        }
+    }
+
+    fn cell_for(
+        &self,
+        items: &[BundleAvatarSend<'_>],
+        compression: AvatarBundleCompression,
+    ) -> Option<Arc<BundleCacheCell>> {
+        // One cohort encode already serves every recipient of the shared list.
+        if self.cohort {
+            return None;
+        }
+        let lookup = BundleCacheLookup::new(items, compression);
+        if let Some(cell) = self.entries.get(&lookup) {
+            return Some(Arc::clone(cell.value()));
+        }
+        let charge = lookup.admission_charge();
+        if !self.reserve(charge) {
             return None;
         }
         let key = BundleCacheKey {
@@ -1403,7 +1867,7 @@ impl BytePool {
 pub struct AvatarSyncSystem {
     memory_reclaim: Arc<parking_lot::RwLock<Option<crate::memory_reclaim::MemoryReclaimEpoch>>>,
     distance_offload: Arc<parking_lot::Mutex<DistanceOffload>>,
-    config: Arc<parking_lot::RwLock<AvatarSyncConfig>>,
+    config: Arc<parking_lot::RwLock<AvatarRuntimeConfig>>,
     // Read guards cover admission/state commits and tracking row attachment.
     // Receiver locks serialize sender teardown without holding this gate.
     // Tokens reject work drained or snapshotted before a peer ID is reused.
@@ -1437,7 +1901,7 @@ impl AvatarSyncSystem {
         Self {
             memory_reclaim: Arc::new(parking_lot::RwLock::new(None)),
             distance_offload: Arc::new(parking_lot::Mutex::new(DistanceOffload::default())),
-            config: Arc::new(parking_lot::RwLock::new(config)),
+            config: Arc::new(parking_lot::RwLock::new(AvatarRuntimeConfig::new(config))),
             live_players: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             membership_generation: Arc::new(AtomicU64::new(0)),
             states: Arc::new(DashMap::new()),
@@ -1500,7 +1964,7 @@ impl AvatarSyncSystem {
         self.profiler.set_enabled(config.enable_bsr_profiling);
         self.collect_extended_metrics
             .store(config.collect_extended_metrics, Ordering::Relaxed);
-        *self.config.write() = config;
+        self.config.write().replace(config);
     }
 
     fn extended_metrics_enabled(&self) -> bool {
@@ -1710,7 +2174,8 @@ impl AvatarSyncSystem {
 
     pub fn stats(&self) -> AvatarSyncStats {
         let state = self.slice_state.lock();
-        let config = self.config.read();
+        let runtime = self.config.read();
+        let config = &runtime.settings;
         let tick_count = self.counters.tick_count.load(Ordering::Relaxed);
         let avg_tick_micros = self
             .counters
@@ -1759,6 +2224,7 @@ impl AvatarSyncSystem {
     where
         F: Fn() -> Vec<PeerId> + Send + Sync + 'static,
     {
+        let transport = transport.dedicated_unreliable_sender()?;
         let system = self.clone();
         let runtime = Handle::current();
         thread::Builder::new()
@@ -1795,11 +2261,12 @@ impl AvatarSyncSystem {
     where
         F: Fn() -> Vec<PeerId>,
     {
-        let config = self.config.read().clone();
+        let runtime_config = self.config.read().clone();
+        let config = &runtime_config.settings;
         let collect_extended_metrics = self.extended_metrics_enabled();
         let tick_start = Instant::now();
         let now_ms = self.monotonic_millis();
-        let messages_processed = self.process_pending_updates(&config);
+        let messages_processed = self.process_pending_updates(config);
         let peers = peer_snapshot();
         let mut peer_states = Vec::with_capacity(peers.len());
         for peer in &peers {
@@ -1807,6 +2274,20 @@ impl AvatarSyncSystem {
                 peer_states.push((*peer, Arc::clone(state.value())));
             }
         }
+        // Match the direct-index sender tracking rows and keep peers using the
+        // same wire ID width together in compressed groups.
+        peer_states.sort_unstable_by_key(|(id, _)| *id);
+        let mut receiver_plan = self.advance_slice_state(&peer_states, config);
+        let use_windows = config.enable_bundle_compression
+            && !config.spatial_cull_enabled
+            && !self.profiler.enabled()
+            && (128..=4096).contains(&peer_states.len());
+        let use_cohorts = use_windows
+            && order_receiver_cohorts(
+                &peer_states,
+                &mut receiver_plan.receivers,
+                config.high_distance_sq,
+            );
         let distance_start = Instant::now();
         let distance_peers = if cfg!(feature = "gpu") && config.enable_compute_offload {
             peer_states
@@ -1825,7 +2306,7 @@ impl AvatarSyncSystem {
                 enabled: config.enable_compute_offload,
                 device: config.compute_device.clone(),
                 interval_ticks: config.compute_distance_update_interval_ticks,
-                policy: reduction_policy(&config),
+                policy: reduction_policy(config),
             },
             &distance_peers,
         );
@@ -1837,7 +2318,6 @@ impl AvatarSyncSystem {
             BsrPhase::Distance,
             distance_start.elapsed().as_micros() as u64,
         );
-        let receiver_plan = self.advance_slice_state(&peer_states, &config);
         if receiver_plan.receivers.is_empty() {
             let tick_micros = tick_start.elapsed().as_micros() as u64;
             if collect_extended_metrics {
@@ -1847,7 +2327,7 @@ impl AvatarSyncSystem {
                 self.counters.tick_count.fetch_add(1, Ordering::Relaxed);
                 update_max_atomic(&self.counters.max_tick_micros, tick_micros);
             }
-            self.adapt_slice_count(tick_micros, &config);
+            self.adapt_slice_count(tick_micros, config);
             return Ok(());
         }
         let spatial_grid = if config.spatial_cull_enabled {
@@ -1862,59 +2342,108 @@ impl AvatarSyncSystem {
         let live_sender_snapshot = self.live_sender_snapshot(&peer_states);
         // A tick owns one immutable sender snapshot, so identical bundle chunks can
         // share their encoded bytes across all receiver builds in this tick.
-        let bundle_cache = AvatarBundleCache::default();
+        let bundle_cache = AvatarBundleCache {
+            codec: runtime_config.codec_for_tick(use_cohorts),
+            cohort: use_cohorts,
+            windows: if use_windows && !use_cohorts {
+                (0..peer_states.len().div_ceil(SENDER_WINDOW))
+                    .map(|_| OnceLock::new())
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            ..AvatarBundleCache::default()
+        };
         // Avoid cloning states for receiver_states: par_iter over slice directly.
         // build_sends_for_receiver only needs position from receiver state.
         let offloaded_empty = self.offloaded_pairs.is_empty();
         let bypass_empty = self.bypass_reduction_ids.is_empty();
+        let templates = use_cohorts.then(|| {
+            (0..peer_states.len())
+                .map(|_| SenderTemplates::default())
+                .collect::<Vec<_>>()
+        });
         let receiver_groups = receiver_plan
             .receivers
-            .par_iter()
-            .with_min_len(RECEIVER_BUILD_MIN_BATCH)
-            .map_init(
-                ReceiverBuildScratch::default,
-                |scratch, (receiver_id, receiver_state)| {
-                    let mtu = transport.peer_mtu(*receiver_id);
-                    self.build_sends_for_receiver(
-                        *receiver_id,
-                        receiver_state.position,
-                        if mtu > AVATAR_BUNDLE_UNCONFIRMED_MTU_BYTES {
-                            mtu - AVATAR_BUNDLE_MTU_HEADROOM_BYTES
-                        } else {
-                            AVATAR_BUNDLE_WIRE_BUDGET_BYTES
-                        },
-                        &peer_states,
-                        spatial_grid.as_ref(),
-                        distance_bucket.as_ref().and_then(|bucket| {
-                            bucket.row(
-                                &DistancePeer {
-                                    id: *receiver_id,
-                                    incarnation: receiver_state.incarnation,
-                                    position: [0.0; 4],
-                                },
-                                &gpu_sender_indices,
-                            )
-                        }),
-                        &config,
-                        now_ms,
-                        receiver_plan.receiver_cycle,
-                        receiver_plan.effective_tick_interval_ms,
-                        offloaded_empty,
-                        bypass_empty,
+            .par_chunks(if use_cohorts {
+                RECEIVER_COHORT_SIZE
+            } else {
+                RECEIVER_BUILD_MIN_BATCH
+            })
+            .map_init(ReceiverBuildScratch::default, |scratch, receivers| {
+                let (sessions, mut rows): (Vec<_>, Vec<_>) = receivers
+                    .iter()
+                    .filter_map(|(receiver_id, receiver_state)| {
+                        let session = transport.peer_session(*receiver_id)?;
+                        let mtu = session.mtu();
+                        let batch = self.build_sends_for_receiver_with_incarnation(
+                            *receiver_id,
+                            receiver_state.incarnation,
+                            receiver_state.position,
+                            if mtu > AVATAR_BUNDLE_UNCONFIRMED_MTU_BYTES {
+                                mtu - AVATAR_BUNDLE_MTU_HEADROOM_BYTES
+                            } else {
+                                AVATAR_BUNDLE_WIRE_BUDGET_BYTES
+                                    .min(mtu.saturating_sub(AVATAR_BUNDLE_MTU_HEADROOM_BYTES))
+                            },
+                            &peer_states,
+                            spatial_grid.as_ref(),
+                            distance_bucket.as_ref().and_then(|bucket| {
+                                bucket.row(
+                                    &DistancePeer {
+                                        id: *receiver_id,
+                                        incarnation: receiver_state.incarnation,
+                                        position: [0.0; 4],
+                                    },
+                                    &gpu_sender_indices,
+                                )
+                            }),
+                            config,
+                            now_ms,
+                            receiver_plan.receiver_cycle,
+                            receiver_plan.effective_tick_interval_ms,
+                            offloaded_empty,
+                            bypass_empty,
+                            &bundle_cache,
+                            scratch,
+                            Some(&live_sender_snapshot),
+                            templates.as_deref(),
+                        )?;
+                        Some((session, batch))
+                    })
+                    .unzip();
+                if use_cohorts && !rows.is_empty() {
+                    let all = (0..peer_states.len()).collect::<Vec<_>>();
+                    packetize_cohort(
+                        &mut rows,
+                        &all,
+                        &self.profiler,
+                        config,
                         &bundle_cache,
-                        scratch,
-                        Some(&live_sender_snapshot),
-                    )
-                },
-            )
-            .filter_map(|batch| batch)
+                        templates.as_ref().unwrap(),
+                    );
+                }
+                sessions
+                    .into_iter()
+                    .zip(rows)
+                    .filter_map(|(session, mut batch)| {
+                        if let Some(plan) = batch.plan.take() {
+                            if !self.finish_cohort_plan(batch.receiver, &plan, &peer_states) {
+                                return None;
+                            }
+                        }
+                        Some((session, batch))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .flatten()
             .collect::<Vec<_>>();
         let build_micros = build_start.elapsed().as_micros() as u64;
         if collect_extended_metrics {
             self.counters
                 .build_micros
                 .fetch_add(build_micros, Ordering::Relaxed);
-            for batch in &receiver_groups {
+            for (_, batch) in &receiver_groups {
                 self.counters
                     .outbound_messages
                     .fetch_add(batch.sends.len() as u64, Ordering::Relaxed);
@@ -1954,7 +2483,7 @@ impl AvatarSyncSystem {
             update_max_atomic(&self.counters.max_tick_micros, tick_micros);
         }
         self.profiler.add_tick(messages_processed as u64);
-        self.adapt_slice_count(tick_micros, &config);
+        self.adapt_slice_count(tick_micros, config);
         self.profiler.try_capture_window();
         Ok(())
     }
@@ -1982,12 +2511,14 @@ impl AvatarSyncSystem {
         }
 
         let process_start = Instant::now();
-        let processed = updates
+        // Draining the pending map yields at most one update for each sender.
+        // Sequence validation and frame publication remain under that sender's guard.
+        updates
             .into_par_iter()
-            .map(|(peer_id, update)| process_pending_update(peer_id, update))
-            .collect::<Vec<_>>();
-
-        self.commit_processed_updates(processed, config);
+            .with_min_len(32)
+            .for_each(|(peer_id, update)| {
+                self.commit_processed_update(process_pending_update(peer_id, update), config);
+            });
         self.profiler.add_phase_micros(
             BsrPhase::Process,
             process_start.elapsed().as_micros() as u64,
@@ -1995,101 +2526,95 @@ impl AvatarSyncSystem {
         update_count
     }
 
-    fn commit_processed_updates(
-        &self,
-        processed: Vec<ProcessedAvatarUpdate>,
-        config: &AvatarSyncConfig,
-    ) {
-        for update in processed {
-            let live = self.live_players.read();
-            if live.get(&update.peer_id) != Some(&update.incarnation) {
-                self.payload_pool.put(update.payload);
-                continue;
-            }
-            let generation = self.generation.fetch_add(1, Ordering::Relaxed);
-            let avatar_payload = &update.payload[1..1 + update.payload_len];
-            let additional_data = &update.payload[1 + update.payload_len..];
-            if let Some(mut current) = self.states.get_mut(&update.peer_id) {
-                if current.has_received_first {
-                    let delta = update
-                        .inbound_sequence
-                        .wrapping_sub(current.last_inbound_sequence);
-                    if delta == 0 || delta >= 128 {
-                        self.payload_pool.put(update.payload);
-                        continue;
-                    }
+    fn commit_processed_update(&self, update: ProcessedAvatarUpdate, config: &AvatarSyncConfig) {
+        let live = self.live_players.read();
+        if live.get(&update.peer_id) != Some(&update.incarnation) {
+            self.payload_pool.put(update.payload);
+            return;
+        }
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed);
+        let avatar_payload = &update.payload[1..1 + update.payload_len];
+        let additional_data = &update.payload[1 + update.payload_len..];
+        if let Some(mut current) = self.states.get_mut(&update.peer_id) {
+            if current.has_received_first {
+                let delta = update
+                    .inbound_sequence
+                    .wrapping_sub(current.last_inbound_sequence);
+                if delta == 0 || delta >= 128 {
+                    self.payload_pool.put(update.payload);
+                    return;
                 }
-                let current = Arc::make_mut(&mut current);
-                current.last_inbound_sequence = update.inbound_sequence;
-                current.outbound_sequence = current.outbound_sequence.wrapping_add(1);
-                current.has_received_first = true;
-                current.position = update.position;
-                current.generation = generation;
-                if let Ok(frame) = LazyQualityFrame::new(
-                    &self.profiler,
-                    update.peer_id,
-                    current.outbound_sequence,
-                    update.quality,
-                    avatar_payload,
-                    additional_data,
-                    config.strip_additional_data_at_low_quality,
-                ) {
-                    let _ = update_lazy_outbound_delta_state(
-                        current,
-                        frame,
-                        generation,
-                        config,
-                        Instant::now(),
-                        &self.payload_pool,
-                        &self.profiler,
-                    );
-                }
-                self.payload_pool.put(update.payload);
-                continue;
             }
-
+            let current = Arc::make_mut(&mut current);
+            current.last_inbound_sequence = update.inbound_sequence;
+            current.outbound_sequence = current.outbound_sequence.wrapping_add(1);
+            current.has_received_first = true;
+            current.position = update.position;
+            current.generation = generation;
             if let Ok(frame) = LazyQualityFrame::new(
                 &self.profiler,
                 update.peer_id,
-                0,
+                current.outbound_sequence,
                 update.quality,
                 avatar_payload,
                 additional_data,
                 config.strip_additional_data_at_low_quality,
             ) {
-                let now = Instant::now();
-                let qualities = lazy_frame_eager_view(&frame);
-                let keyframe_payloads = quality_payloads(&qualities);
-                self.states.insert(
-                    update.peer_id,
-                    Arc::new(PlayerAvatarState {
-                        #[cfg(test)]
-                        peer_id: update.peer_id,
-                        incarnation: update.incarnation,
-                        small_id: update.peer_id <= u8::MAX as u16,
-                        position: update.position,
-                        generation,
-                        last_inbound_sequence: update.inbound_sequence,
-                        outbound_sequence: 0,
-                        has_received_first: true,
-                        keyframe_qualities: qualities.clone(),
-                        keyframe_payloads,
-                        deltas: [None, None, None, None],
-                        keyframe_generation: generation,
-                        keyframe_sequence: 0,
-                        last_keyframe: now,
-                        keyframe_stretch_shift: 0,
-                        small_delta_streak: 0,
-                        current_is_keyframe: true,
-                        qualities,
-                        lazy_current: Some(Arc::clone(&frame)),
-                        lazy_keyframe: Some(frame),
-                        lazy_deltas: None,
-                    }),
+                let _ = update_lazy_outbound_delta_state(
+                    current,
+                    frame,
+                    generation,
+                    config,
+                    Instant::now(),
+                    &self.payload_pool,
+                    &self.profiler,
                 );
             }
             self.payload_pool.put(update.payload);
+            return;
         }
+
+        if let Ok(frame) = LazyQualityFrame::new(
+            &self.profiler,
+            update.peer_id,
+            0,
+            update.quality,
+            avatar_payload,
+            additional_data,
+            config.strip_additional_data_at_low_quality,
+        ) {
+            let now = Instant::now();
+            let qualities = lazy_frame_eager_view(&frame);
+            let keyframe_payloads = quality_payloads(&qualities);
+            self.states.insert(
+                update.peer_id,
+                Arc::new(PlayerAvatarState {
+                    #[cfg(test)]
+                    peer_id: update.peer_id,
+                    incarnation: update.incarnation,
+                    small_id: update.peer_id <= u8::MAX as u16,
+                    position: update.position,
+                    generation,
+                    last_inbound_sequence: update.inbound_sequence,
+                    outbound_sequence: 0,
+                    has_received_first: true,
+                    keyframe_qualities: qualities.clone(),
+                    keyframe_payloads,
+                    deltas: [None, None, None, None],
+                    keyframe_generation: generation,
+                    keyframe_sequence: 0,
+                    last_keyframe: now,
+                    keyframe_stretch_shift: 0,
+                    small_delta_streak: 0,
+                    current_is_keyframe: true,
+                    qualities,
+                    lazy_current: Some(Arc::clone(&frame)),
+                    lazy_keyframe: Some(frame),
+                    lazy_deltas: None,
+                }),
+            );
+        }
+        self.payload_pool.put(update.payload);
     }
 
     fn live_sender_snapshot<'a>(
@@ -2107,7 +2632,42 @@ impl AvatarSyncSystem {
         }
     }
 
+    fn finish_cohort_plan(
+        &self,
+        receiver: PeerId,
+        plan: &CohortPlan,
+        peers: &[(PeerId, Arc<PlayerAvatarState>)],
+    ) -> bool {
+        let live = self.live_players.read();
+        if live.get(&receiver) != Some(&plan.incarnation) {
+            return false;
+        }
+        if self.membership_generation.load(Ordering::Relaxed) != plan.membership_generation
+            && plan.entries.iter().zip(peers).any(|(item, (id, sender))| {
+                item.present() && live.get(id) != Some(&sender.incarnation)
+            })
+        {
+            drop(live);
+            for sender in plan.row.lock().senders.values_mut() {
+                sender.last_seen_generation = 0;
+                sender.last_sent_ms = 0;
+                sender.baseline_keyframe_generation = 0;
+                sender.baseline_quality = u8::MAX;
+            }
+            return false;
+        }
+        self.bundle_ratios.insert(receiver, plan.ratio);
+        self.profiler.add_sends(plan.count);
+        if self.extended_metrics_enabled() {
+            self.counters
+                .outbound_logical_avatar_sends
+                .fetch_add(plan.count, Ordering::Relaxed);
+        }
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     fn build_sends_for_receiver<'a>(
         &self,
         receiver_id: PeerId,
@@ -2131,6 +2691,48 @@ impl AvatarSyncSystem {
             .find(|(id, _)| *id == receiver_id)?
             .1
             .incarnation;
+        self.build_sends_for_receiver_with_incarnation(
+            receiver_id,
+            receiver_incarnation,
+            receiver_position,
+            bundle_wire_budget,
+            peer_states,
+            spatial_grid,
+            distance_row,
+            config,
+            now_ms,
+            receiver_cycle,
+            effective_tick_interval_ms,
+            offloaded_empty,
+            bypass_empty,
+            bundle_cache,
+            scratch,
+            live_sender_snapshot,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_sends_for_receiver_with_incarnation<'a>(
+        &self,
+        receiver_id: PeerId,
+        receiver_incarnation: u64,
+        receiver_position: [f32; 3],
+        bundle_wire_budget: usize,
+        peer_states: &'a [(PeerId, Arc<PlayerAvatarState>)],
+        spatial_grid: Option<&SpatialGrid>,
+        distance_row: Option<DistanceRow<'_>>,
+        config: &AvatarSyncConfig,
+        now_ms: u64,
+        receiver_cycle: usize,
+        effective_tick_interval_ms: u64,
+        offloaded_empty: bool,
+        bypass_empty: bool,
+        bundle_cache: &AvatarBundleCache,
+        scratch: &mut ReceiverBuildScratch<'a>,
+        live_sender_snapshot: Option<&LiveSenderSnapshot<'_>>,
+        templates: Option<&[SenderTemplates<'a>]>,
+    ) -> Option<OutboundAvatarBatch<'a>> {
         let row = {
             let live = self.live_players.read();
             if live.get(&receiver_id) != Some(&receiver_incarnation) {
@@ -2182,6 +2784,8 @@ impl AvatarSyncSystem {
         } else {
             Vec::with_capacity(initial_send_capacity)
         };
+        scratch.windows.clear();
+        let mut cohort_entries = templates.map(|_| vec![PacketToken::default(); peer_count]);
         let bundle = &mut scratch.bundle;
         bundle.clear();
         if config.enable_bundle_compression && bundle.capacity() < initial_send_capacity {
@@ -2249,22 +2853,22 @@ impl AvatarSyncSystem {
                         }
                     })
             };
-            let tracking = receiver_tracking
-                .senders
-                .entry(sender_id)
-                .or_insert_with(|| {
-                    let decision = pair_decision();
-                    ReceiverTracking {
-                        incarnation: sender_state.incarnation,
-                        last_seen_generation: 0,
-                        last_sent_ms: 0,
-                        cached_quality_index: decision.quality,
-                        cached_interval_byte: decision.interval_byte,
-                        cached_interval_ms: decision.interval_ms,
-                        baseline_keyframe_generation: 0,
-                        baseline_quality: u8::MAX,
-                    }
-                });
+            let tracking =
+                receiver_tracking
+                    .senders
+                    .get_or_insert_with(sender_id, peer_count, || {
+                        let decision = pair_decision();
+                        ReceiverTracking {
+                            incarnation: sender_state.incarnation,
+                            last_seen_generation: 0,
+                            last_sent_ms: 0,
+                            cached_quality_index: decision.quality,
+                            cached_interval_byte: decision.interval_byte,
+                            cached_interval_ms: decision.interval_ms,
+                            baseline_keyframe_generation: 0,
+                            baseline_quality: u8::MAX,
+                        }
+                    });
             if tracking.incarnation != sender_state.incarnation {
                 let decision = pair_decision();
                 *tracking = ReceiverTracking {
@@ -2300,6 +2904,67 @@ impl AvatarSyncSystem {
                 continue;
             }
             let current_quality = bit_quality_from_index(quality_index);
+            if let (Some(templates), Some(entries)) = (templates, &mut cohort_entries) {
+                let mode = if !config.enable_delta_compression || bypass_reduction {
+                    0
+                } else if !sender_state.current_is_keyframe
+                    && tracking.baseline_keyframe_generation == sender_state.keyframe_generation
+                    && tracking.baseline_quality == quality_index
+                {
+                    2
+                } else {
+                    1
+                };
+                let choice = templates[peer_index].select(
+                    sender_state,
+                    current_quality,
+                    mode,
+                    &self.payload_pool,
+                    &self.profiler,
+                    |has_extras| {
+                        *bundle_cache.prefer_full[quality_index as usize][usize::from(has_extras)]
+                            .get_or_init(|| {
+                                prefer_full_poses(
+                                    peer_states,
+                                    config,
+                                    now_ms,
+                                    current_quality,
+                                    has_extras,
+                                    &self.payload_pool,
+                                    &self.profiler,
+                                )
+                            })
+                    },
+                );
+                if choice.valid_current {
+                    tracking.last_seen_generation = sender_state.generation;
+                    tracking.last_sent_ms = now_ms;
+                }
+                let Some(template) = choice.template else {
+                    continue;
+                };
+                if let Some(baseline) = choice.baseline_after {
+                    tracking.baseline_keyframe_generation = baseline;
+                    tracking.baseline_quality = quality_index;
+                }
+                let interval = if bypass_reduction {
+                    0
+                } else {
+                    advertised_interval_byte(
+                        tracking.cached_interval_byte,
+                        tracking.cached_interval_ms,
+                        receiver_cycle,
+                        effective_tick_interval_ms,
+                        config.default_interval_ms,
+                    )
+                };
+                entries[peer_index] = PacketToken::new(template, interval);
+                logical_sends += 1;
+                if diagnostic_active {
+                    diagnostic_items.push((sender_id, quality_index, choice.delta));
+                }
+                continue;
+            }
             let current_packet = match sender_state.lazy_current.as_ref() {
                 Some(frame) => frame
                     .quality(&self.payload_pool, &self.profiler, current_quality)
@@ -2324,22 +2989,37 @@ impl AvatarSyncSystem {
                 )
             };
 
-            let delta_packet = match sender_state.lazy_deltas.as_ref() {
-                Some(deltas) => deltas
-                    .quality(&self.payload_pool, &self.profiler, current_quality)
-                    .ok()
-                    .flatten(),
-                None => sender_state.deltas[quality_index as usize].as_ref(),
-            };
-            let send_delta = config.enable_delta_compression
+            let delta_packet = if config.enable_delta_compression
                 && !bypass_reduction
                 && !sender_state.current_is_keyframe
                 && tracking.baseline_keyframe_generation == sender_state.keyframe_generation
                 && tracking.baseline_quality == quality_index
-                && delta_packet.is_some();
+                && !*bundle_cache.prefer_full[quality_index as usize]
+                    [usize::from(!current_packet.additional_data.is_empty())]
+                .get_or_init(|| {
+                    prefer_full_poses(
+                        peer_states,
+                        config,
+                        now_ms,
+                        current_quality,
+                        !current_packet.additional_data.is_empty(),
+                        &self.payload_pool,
+                        &self.profiler,
+                    )
+                }) {
+                match sender_state.lazy_deltas.as_ref() {
+                    Some(deltas) => deltas
+                        .quality(&self.payload_pool, &self.profiler, current_quality)
+                        .ok()
+                        .flatten(),
+                    None => sender_state.deltas[quality_index as usize].as_ref(),
+                }
+            } else {
+                None
+            };
+            let send_delta = delta_packet.is_some();
 
-            let (channel, packet_bytes, interval_offset) = if send_delta {
-                let delta = delta_packet.expect("checked above");
+            let (channel, packet_bytes, interval_offset) = if let Some(delta) = delta_packet {
                 if sender_state.small_id {
                     (channels::DELTA_AVATAR, &delta.bytes_small, 2)
                 } else {
@@ -2399,6 +3079,16 @@ impl AvatarSyncSystem {
             }
 
             if config.enable_bundle_compression {
+                if !bundle_cache.windows.is_empty() {
+                    let window = peer_index / SENDER_WINDOW;
+                    if scratch
+                        .windows
+                        .last()
+                        .is_none_or(|&(last, _)| last != window)
+                    {
+                        scratch.windows.push((window, bundle.len()));
+                    }
+                }
                 bundle.push(BundleAvatarSend {
                     original_channel: channel,
                     // The tick's immutable peer snapshot owns these bytes through
@@ -2417,16 +3107,64 @@ impl AvatarSyncSystem {
         }
 
         drop(receiver_tracking);
+        if let Some(entries) = cohort_entries {
+            return (logical_sends > 0).then_some(OutboundAvatarBatch {
+                receiver: receiver_id,
+                sends: direct,
+                diagnostic_items,
+                plan: Some(CohortPlan {
+                    entries,
+                    wire_budget: bundle_wire_budget,
+                    ratio: bundle_ratio,
+                    membership_generation,
+                    incarnation: receiver_incarnation,
+                    row,
+                    count: logical_sends,
+                }),
+            });
+        }
         if config.enable_bundle_compression {
-            emit_greedy_avatar_bundles(
-                &mut direct,
-                bundle,
-                &mut bundle_ratio,
-                &self.profiler,
-                config,
-                bundle_cache,
-                bundle_wire_budget,
-            );
+            if scratch.windows.is_empty() {
+                emit_greedy_avatar_bundles(
+                    &mut direct,
+                    bundle,
+                    &mut bundle_ratio,
+                    &self.profiler,
+                    config,
+                    bundle_cache,
+                    bundle_wire_budget,
+                );
+            } else {
+                for (i, &(window, start)) in scratch.windows.iter().enumerate() {
+                    let end = scratch
+                        .windows
+                        .get(i + 1)
+                        .map_or(bundle.len(), |&(_, start)| start);
+                    let items = &bundle[start..end];
+                    if items.len() == SENDER_WINDOW {
+                        let slot = &bundle_cache.windows[window];
+                        bundle_cache.emit_window(
+                            &mut direct,
+                            items,
+                            slot,
+                            &mut bundle_ratio,
+                            &self.profiler,
+                            config,
+                            bundle_wire_budget,
+                        );
+                    } else {
+                        emit_greedy_avatar_bundles(
+                            &mut direct,
+                            items,
+                            &mut bundle_ratio,
+                            &self.profiler,
+                            config,
+                            bundle_cache,
+                            bundle_wire_budget,
+                        );
+                    }
+                }
+            }
         }
         bundle.clear();
         let live = self.live_players.read();
@@ -2468,6 +3206,7 @@ impl AvatarSyncSystem {
             receiver: receiver_id,
             sends: direct,
             diagnostic_items,
+            plan: None,
         })
     }
 
@@ -2500,6 +3239,7 @@ impl AvatarSyncSystem {
                 roster,
                 cursor: 0,
                 slice_count: state.slice_count,
+                started_at: Instant::now(),
             });
         }
 
@@ -2547,7 +3287,6 @@ impl AvatarSyncSystem {
         // Choose the next geometry only once per completed cycle. This keeps the
         // in-flight roster and its slice width stable while adapting from effective
         // receiver-cycle lengths rather than requested slice counts.
-        let active_count = cycle.roster.len();
         let active_slices = cycle.slice_count;
         let min_slices = config.min_receiver_slices.max(1);
         let max_slices = config
@@ -2557,32 +3296,27 @@ impl AvatarSyncSystem {
         let current_target = state.slice_count.clamp(min_slices, max_slices);
         let tick_budget_micros = (config.tick_budget_ms.max(1.0) * 1000.0) as u64;
         let cycle_budget_micros = (config.receiver_cycle_budget_ms.max(1.0) * 1000.0) as u64;
-        let estimated_cycle_micros = state
-            .smoothed_tick_micros
-            .saturating_mul(receiver_cycle_length(active_count, active_slices) as u64);
-        let projected_larger_cycle_micros = state
-            .smoothed_tick_micros
-            .saturating_mul(receiver_cycle_length(active_count, current_target + 1) as u64);
-
-        let mut next_slice_count = current_target;
-        if estimated_cycle_micros > cycle_budget_micros {
-            if elapsed_micros > tick_budget_micros {
-                if current_target < max_slices {
-                    next_slice_count = current_target + 1;
-                }
-            } else if current_target > min_slices {
-                next_slice_count = current_target - 1;
-            }
-        } else if elapsed_micros < tick_budget_micros.saturating_mul(3) / 4
-            && current_target > min_slices
-        {
-            next_slice_count = current_target - 1;
-        } else if elapsed_micros > tick_budget_micros
-            && projected_larger_cycle_micros <= cycle_budget_micros
-            && current_target < max_slices
-        {
-            next_slice_count = current_target + 1;
-        }
+        let cycle_elapsed_micros = cycle.started_at.elapsed().as_micros() as u64;
+        // Keep a 10% overshoot margin before reacting and require 20% headroom
+        // before relaxing. The measured wall time includes scheduler and send
+        // costs that the old smoothed-tick projection missed.
+        let over_budget = cycle_elapsed_micros > cycle_budget_micros.saturating_mul(110) / 100;
+        let comfortably_under = cycle_elapsed_micros < cycle_budget_micros.saturating_mul(80) / 100;
+        let next_slice_count = if over_budget {
+            let proportional_target = ((active_slices as u128)
+                .saturating_mul(cycle_budget_micros as u128)
+                .div_ceil(cycle_elapsed_micros.max(1) as u128))
+            .min(usize::MAX as u128) as usize;
+            current_target
+                .min(proportional_target.max(min_slices))
+                .clamp(min_slices, max_slices)
+        } else if comfortably_under && current_target > min_slices {
+            current_target - 1
+        } else if elapsed_micros > tick_budget_micros && current_target < max_slices {
+            current_target + 1
+        } else {
+            current_target
+        };
         state.slice_count = next_slice_count;
     }
 }
@@ -2660,17 +3394,93 @@ fn env_bool(name: &str) -> Option<bool> {
     }
 }
 
+// The sender indices partition into entries common to every receiver at this
+// node and residual entries. Passing only the residual down ensures that each
+// eligible sender is emitted once per receiver. Raw fallback frames are shared
+// just like compressed packets, preserving their own interval patches.
+fn packetize_cohort<'a>(
+    rows: &mut [OutboundAvatarBatch<'a>],
+    indices: &[usize],
+    profiler: &BsrProfiler,
+    config: &AvatarSyncConfig,
+    cache: &AvatarBundleCache,
+    templates: &[SenderTemplates<'a>],
+) {
+    if rows.is_empty() || indices.is_empty() {
+        return;
+    }
+    let first = rows[0].plan.as_ref().unwrap();
+    let budget = first.wire_budget;
+    let mut ratio = first.ratio;
+    let split = rows.len() / 2;
+    let equal_mtu = rows
+        .iter()
+        .all(|r| r.plan.as_ref().unwrap().wire_budget == budget);
+    if !equal_mtu {
+        let (left, right) = rows.split_at_mut(split);
+        packetize_cohort(left, indices, profiler, config, cache, templates);
+        packetize_cohort(right, indices, profiler, config, cache, templates);
+        return;
+    }
+
+    let mut common = Vec::with_capacity(indices.len());
+    let mut residual = Vec::new();
+    for &index in indices {
+        let token = first.entries[index];
+        if token.present() {
+            if rows[1..]
+                .iter()
+                .all(|r| r.plan.as_ref().unwrap().entries[index] == token)
+            {
+                common.push(templates[index].resolve(token));
+                continue;
+            }
+            residual.push(index);
+        } else if rows[1..]
+            .iter()
+            .any(|r| r.plan.as_ref().unwrap().entries[index].present())
+        {
+            residual.push(index);
+        }
+    }
+    if !common.is_empty() {
+        let mut packets = Vec::new();
+        emit_greedy_avatar_bundles(
+            &mut packets,
+            &common,
+            &mut ratio,
+            profiler,
+            config,
+            cache,
+            budget,
+        );
+        for row in rows.iter_mut() {
+            row.sends.extend_from_slice(&packets);
+            row.plan.as_mut().unwrap().ratio = ratio;
+        }
+    }
+    if split > 0 && !residual.is_empty() {
+        let (left, right) = rows.split_at_mut(split);
+        packetize_cohort(left, &residual, profiler, config, cache, templates);
+        packetize_cohort(right, &residual, profiler, config, cache, templates);
+    }
+}
+
 fn flush_receiver_groups_parallel<'a>(
     transport: TransportHandle,
-    receiver_groups: Vec<OutboundAvatarBatch<'a>>,
+    receiver_groups: Vec<(basis_transport::PeerSession, OutboundAvatarBatch<'a>)>,
     diagnostics: Option<&AvatarSyncDiagnostics>,
     flush_lanes: usize,
 ) -> Result<()> {
-    let flush_batch = |batch: &OutboundAvatarBatch<'a>| -> Result<()> {
+    let flush_batch = |(session, batch): &(
+        basis_transport::PeerSession,
+        OutboundAvatarBatch<'a>,
+    )|
+     -> Result<()> {
         if let Some(diagnostics) = diagnostics {
             diagnostics.record_batch(batch.receiver, &batch.diagnostic_items, false);
         }
-        transport.try_send_many_unreliable_packets(batch.receiver, &batch.sends)?;
+        transport.try_send_session_many_unreliable_packets(session, &batch.sends)?;
         if let Some(diagnostics) = diagnostics {
             diagnostics.record_batch(batch.receiver, &batch.diagnostic_items, true);
         }
@@ -2700,9 +3510,97 @@ fn try_for_each_receiver_flush<T: Sync>(
     Ok(())
 }
 
+// Full and delta bundles have different wire layouts. In a dense room, transposing
+// variable-length script data can make deltas more expensive even when each
+// uncompressed delta is shorter. Estimate both encodings on the same sender frames.
+fn prefer_full_poses(
+    peers: &[(PeerId, Arc<PlayerAvatarState>)],
+    config: &AvatarSyncConfig,
+    now_ms: u64,
+    quality: BitQuality,
+    has_extras: bool,
+    pool: &BytePool,
+    profiler: &BsrProfiler,
+) -> bool {
+    if peers.len() < 64 || !config.enable_delta_compression || !config.enable_bundle_compression {
+        return false;
+    }
+    let mut full = Vec::with_capacity(16);
+    let mut delta = Vec::with_capacity(16);
+    let start = now_ms as usize % peers.len();
+    for step in 0..64 {
+        let (_, state) = &peers[(start + step * peers.len() / 64) % peers.len()];
+        let Some(deltas) = state.lazy_deltas.as_ref() else {
+            continue;
+        };
+        let Some(frame) = deltas
+            .current
+            .quality(pool, profiler, quality)
+            .ok()
+            .flatten()
+        else {
+            continue;
+        };
+        if frame.additional_data.is_empty() == has_extras {
+            continue;
+        }
+        let Some(change) = deltas.quality(pool, profiler, quality).ok().flatten() else {
+            continue;
+        };
+        let (channel, pose, diff) = if state.small_id {
+            (frame.channel_small, &frame.bytes_small, &change.bytes_small)
+        } else {
+            (frame.channel_large, &frame.bytes_large, &change.bytes_large)
+        };
+        // Oversized samples would measure an encoding that cannot be emitted as
+        // a normal bundle. Keep sampling work bounded independently of script data.
+        if pose.len().max(diff.len()) > AVATAR_BUNDLE_WIRE_BUDGET_BYTES {
+            continue;
+        }
+        full.push(AvatarBundleSlice {
+            original_channel: channel,
+            payload: pose,
+            interval_patch: None,
+        });
+        delta.push(AvatarBundleSlice {
+            original_channel: channels::DELTA_AVATAR,
+            payload: diff,
+            interval_patch: None,
+        });
+        if full.len() == 16 {
+            break;
+        }
+    }
+    if full.len() < config.bundle_min_messages.max(8) {
+        return false;
+    }
+    if full.iter().map(|item| item.payload.len()).sum::<usize>() < config.bundle_min_bytes
+        || delta.iter().map(|item| item.payload.len()).sum::<usize>() < config.bundle_min_bytes
+    {
+        return false;
+    }
+    prefer_encoded_full_bundle(&full, &delta, config)
+}
+
+fn prefer_encoded_full_bundle(
+    full: &[AvatarBundleSlice<'_>],
+    delta: &[AvatarBundleSlice<'_>],
+    config: &AvatarSyncConfig,
+) -> bool {
+    let size = |items: &[AvatarBundleSlice<'_>], compression| {
+        try_encode_avatar_bundle_slices_with_compression(items, compression)
+            .ok()
+            .map(|v| v.bytes.len())
+    };
+    matches!((size(full, avatar_bundle_codec(config, false)), size(delta, avatar_bundle_codec(config, true))),
+        // At similar wire sizes, prefer contiguous full-frame copies to
+        // transposing each receiver's delta bodies byte by byte.
+        (Some(f), Some(d)) if f * 100 <= d * 105)
+}
+
 fn emit_greedy_avatar_bundles<'a>(
     direct: &mut Vec<OutboundAvatarSend<'a>>,
-    bundle: &mut Vec<BundleAvatarSend<'a>>,
+    bundle: &[BundleAvatarSend<'a>],
     bundle_ratio: &mut f32,
     profiler: &BsrProfiler,
     config: &AvatarSyncConfig,
@@ -2715,81 +3613,60 @@ fn emit_greedy_avatar_bundles<'a>(
 
     let mut cursor = 0usize;
     let count = bundle.len();
-    let mut ratio = valid_bundle_ratio(*bundle_ratio);
-
-    while count - cursor >= config.bundle_min_messages {
-        let target_raw = ((wire_budget as f32 * 0.95) / ratio) as usize;
-        let chunk_end = pick_bundle_chunk_end(bundle, cursor, count, target_raw);
-        if chunk_end <= cursor {
-            break;
-        }
-        let raw_len = bundle_range_raw_len(bundle, cursor, chunk_end);
-        if raw_len < config.bundle_min_bytes {
-            break;
-        }
-
-        match try_emit_bundle_range(
-            direct,
-            bundle,
-            cursor..chunk_end,
-            profiler,
-            config,
-            bundle_cache,
-            wire_budget,
-        ) {
-            Ok(BundleEmit::Emitted {
-                raw_len,
-                compressed_len,
-            }) => {
-                update_bundle_ratio(bundle_ratio, compressed_len, raw_len, 0.3);
-                ratio = valid_bundle_ratio(*bundle_ratio);
-                cursor = chunk_end;
-                continue;
-            }
-            Ok(BundleEmit::Overshot {
-                raw_len,
-                compressed_len,
-            }) => {
-                update_bundle_ratio(bundle_ratio, compressed_len, raw_len, 0.7);
-                let observed = (compressed_len as f32 / raw_len.max(1) as f32)
-                    .clamp(AVATAR_BUNDLE_MIN_RATIO, 0.99);
-                let retry_target_raw = ((wire_budget as f32 * 0.92) / observed) as usize;
-                let mut retry_end =
-                    pick_bundle_chunk_end(bundle, cursor, chunk_end, retry_target_raw);
-                if retry_end >= chunk_end {
-                    retry_end = cursor + ((chunk_end - cursor) * 3 / 4).max(1);
-                }
-                if retry_end <= cursor {
-                    break;
-                }
-                let retry_raw_len = bundle_range_raw_len(bundle, cursor, retry_end);
-                if retry_raw_len < config.bundle_min_bytes {
-                    break;
-                }
-                profiler.add_bundle_retry();
-                match try_emit_bundle_range(
-                    direct,
-                    bundle,
-                    cursor..retry_end,
-                    profiler,
-                    config,
-                    bundle_cache,
-                    wire_budget,
-                ) {
-                    Ok(BundleEmit::Emitted {
-                        raw_len,
-                        compressed_len,
-                    }) => {
-                        update_bundle_ratio(bundle_ratio, compressed_len, raw_len, 0.5);
-                        ratio = valid_bundle_ratio(*bundle_ratio);
-                        cursor = retry_end;
-                    }
-                    _ => break,
-                }
-            }
-            Err(_) => {
-                profiler.add_bundle_fallback((count - cursor) as u64);
+    while count - cursor >= config.bundle_min_messages.max(1) {
+        let target_raw = ((wire_budget as f32 * 0.95) / valid_bundle_ratio(*bundle_ratio)) as usize;
+        let mut end = pick_bundle_chunk_end(bundle, cursor, count, target_raw);
+        let mut weight = 0.3;
+        loop {
+            if end - cursor < config.bundle_min_messages.max(1)
+                || bundle_range_raw_len(bundle, cursor, end) < config.bundle_min_bytes
+            {
+                // An individual large or poorly compressible item must not prevent
+                // the remaining senders from being bundled.
+                let item = &bundle[cursor];
+                direct.push(OutboundAvatarSend::Borrowed {
+                    channel: item.original_channel,
+                    payload: item.payload,
+                    patch: Some((item.interval_offset, item.interval_byte)),
+                });
+                profiler.add_bundle_tail_uncompressed(1);
+                cursor += 1;
                 break;
+            }
+            match try_emit_bundle_range(
+                direct,
+                bundle,
+                cursor..end,
+                profiler,
+                config,
+                bundle_cache,
+                wire_budget,
+            ) {
+                Ok(BundleEmit::Emitted {
+                    raw_len,
+                    compressed_len,
+                }) => {
+                    update_bundle_ratio(bundle_ratio, compressed_len, raw_len, weight);
+                    cursor = end;
+                    break;
+                }
+                Ok(BundleEmit::Overshot {
+                    raw_len,
+                    compressed_len,
+                }) => {
+                    update_bundle_ratio(bundle_ratio, compressed_len, raw_len, 0.7);
+                    let observed = compressed_len as f32 / raw_len.max(1) as f32;
+                    let retry_raw = (wire_budget as f32 * 0.92 / observed) as usize;
+                    let retry_end = pick_bundle_chunk_end(bundle, cursor, end, retry_raw);
+                    // Bound failed attempts even when the size estimate barely changes.
+                    end = retry_end.min(cursor + (end - cursor) * 3 / 4);
+                    profiler.add_bundle_retry();
+                    weight = 0.5;
+                }
+                Err(_) => {
+                    profiler.add_bundle_fallback(1);
+                    end = cursor;
+                }
             }
         }
     }
@@ -2798,15 +3675,14 @@ fn emit_greedy_avatar_bundles<'a>(
         profiler.add_bundle_tail_uncompressed((count - cursor) as u64);
     }
     direct.extend(
-        bundle
-            .drain(cursor..)
+        bundle[cursor..]
+            .iter()
             .map(|item| OutboundAvatarSend::Borrowed {
                 channel: item.original_channel,
                 payload: item.payload,
                 patch: Some((item.interval_offset, item.interval_byte)),
             }),
     );
-    bundle.clear();
 }
 
 enum BundleEmit {
@@ -2832,14 +3708,7 @@ fn try_emit_bundle_range<'a>(
     let delta_only = bundle[range.clone()]
         .iter()
         .all(|item| item.original_channel == channels::DELTA_AVATAR);
-    let compression =
-        if config.enable_bundle_zstd && (config.bundle_zstd_delta_bundles || !delta_only) {
-            AvatarBundleCompression::ZstdDictionary {
-                level: config.bundle_zstd_level,
-            }
-        } else {
-            AvatarBundleCompression::Lz4
-        };
+    let compression = bundle_cache.codec.selected_codec(config, delta_only);
     let cell = bundle_cache.cell_for(&bundle[range.clone()], compression);
     let encode = || {
         // Cache hits already own the encoded bytes. Only construct the borrowed
@@ -2852,7 +3721,9 @@ fn try_emit_bundle_range<'a>(
                 interval_patch: Some((item.interval_offset, item.interval_byte)),
             })
             .collect::<Vec<_>>();
-        try_encode_avatar_bundle_slices_with_compression(&slices, compression)
+        bundle_cache
+            .codec
+            .encode(&slices, compression, config, delta_only, range.start == 0)
     };
     let (encoded, deflate_micros);
     let uncached;
@@ -3528,6 +4399,37 @@ mod tests {
     use basis_protocol::avatar::{decode_avatar_bundle, encode_avatar_bundle, AvatarBundleItem};
 
     #[test]
+    fn sender_tracking_preserves_baselines_across_sparse_ids_growth_and_reclaim() {
+        let mut row = SenderTracking::default();
+        let baseline = || ReceiverTracking {
+            incarnation: 9,
+            last_seen_generation: 42,
+            last_sent_ms: 100,
+            cached_quality_index: 0,
+            cached_interval_byte: 1,
+            cached_interval_ms: 20,
+            baseline_keyframe_generation: 41,
+            baseline_quality: 0,
+        };
+        row.get_or_insert_with(100, 2, baseline);
+        row.get_or_insert_with(u16::MAX, 2, baseline);
+        assert!(row.dense.is_empty());
+        row.get_or_insert_with(101, 100, baseline);
+        assert_eq!(
+            row.get_or_insert_with(100, 100, || unreachable!())
+                .last_seen_generation,
+            42
+        );
+        row.remove(&101);
+        row.shrink_to_fit();
+        assert!(row.dense.len() <= 2);
+        assert_eq!(row.get(&100).unwrap().baseline_keyframe_generation, 41);
+        assert_eq!(row.get(&u16::MAX).unwrap().incarnation, 9);
+        row.remove(&100);
+        assert!(row.get(&100).is_none());
+    }
+
+    #[test]
     fn receiver_flush_visits_every_receiver_once_with_bounded_concurrency() {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(8)
@@ -3787,6 +4689,99 @@ mod tests {
     }
 
     #[test]
+    fn encoded_window_matches_identity_and_replays_fallback_output() {
+        let payloads = (0..SENDER_WINDOW)
+            .map(|index| Bytes::from(vec![index as u8; 8]))
+            .collect::<Vec<_>>();
+        let items = payloads
+            .iter()
+            .enumerate()
+            .map(|(index, payload)| BundleAvatarSend {
+                original_channel: channels::PLAYER_AVATAR_HIGH,
+                payload,
+                interval_offset: 2,
+                interval_byte: index as u8,
+            })
+            .collect::<Vec<_>>();
+        let encoded = EncodedWindow {
+            inputs: items
+                .iter()
+                .map(|item| {
+                    (
+                        item.payload.clone(),
+                        item.original_channel,
+                        item.interval_offset,
+                        item.interval_byte,
+                    )
+                })
+                .collect(),
+            packets: Vec::new(),
+            mtu_budget: 4,
+            ratio: AVATAR_BUNDLE_INITIAL_RATIO,
+        };
+        assert!(encoded.matches(&items, 4));
+        assert!(!encoded.matches(&items, 5));
+        let mut changed_interval = items.clone();
+        changed_interval[3].interval_byte ^= 1;
+        assert!(!encoded.matches(&changed_interval, 4));
+        let mut reordered = items.clone();
+        reordered.swap(3, 4);
+        assert!(!encoded.matches(&reordered, 4));
+        let other_backing = Bytes::copy_from_slice(items[0].payload);
+        let mut changed_identity = items.clone();
+        changed_identity[0].payload = &other_backing;
+        assert!(!encoded.matches(&changed_identity, 4));
+
+        let config = receiver_build_test_config();
+        let profiler = BsrProfiler::new(false);
+        let cache = AvatarBundleCache::default();
+        let slot = OnceLock::new();
+        let mut ratio = AVATAR_BUNDLE_INITIAL_RATIO;
+        let mut first = Vec::new();
+        cache.emit_window(&mut first, &items, &slot, &mut ratio, &profiler, &config, 4);
+        assert!(first
+            .iter()
+            .all(|send| send.channel() != channels::COMPRESSED_AVATAR_BUNDLE));
+        assert_eq!(first.len(), SENDER_WINDOW);
+
+        let first_packets = first
+            .iter()
+            .map(|send| {
+                (
+                    send.channel(),
+                    send.payload().to_vec(),
+                    send.interval_patch(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut replay = Vec::new();
+        let mut replay_ratio = AVATAR_BUNDLE_INITIAL_RATIO;
+        cache.emit_window(
+            &mut replay,
+            &items,
+            &slot,
+            &mut replay_ratio,
+            &profiler,
+            &config,
+            4,
+        );
+        let replay_packets = replay
+            .iter()
+            .map(|send| {
+                (
+                    send.channel(),
+                    send.payload().to_vec(),
+                    send.interval_patch(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(replay_packets, first_packets);
+        assert_eq!(replay_ratio, ratio);
+        assert!(cache.reserved_bytes.load(Ordering::Relaxed) <= cache.byte_limit);
+        assert_eq!(cache.reserved_entries.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn failed_bundle_encoding_is_not_cached() {
         let cell = BundleCacheCell::default();
         let mut attempts = 0;
@@ -3936,7 +4931,394 @@ mod tests {
         assert_eq!(cache.reserved_bytes.load(Ordering::Relaxed), charge);
     }
 
-    fn receiver_build_test_config() -> AvatarSyncConfig {
+    #[test]
+    fn oversized_first_avatar_preserves_bundling_for_following_senders() {
+        let mut config = receiver_build_test_config();
+        config.bundle_min_messages = 2;
+        let big = Bytes::from(vec![19; 4096]);
+        let small = Bytes::from(vec![5; 160]);
+        let entry = |payload| BundleAvatarSend {
+            original_channel: channels::DELTA_AVATAR,
+            payload,
+            interval_offset: 2,
+            interval_byte: 20,
+        };
+        let mut items = vec![entry(&big)];
+        items.extend((0..12).map(|_| entry(&small)));
+        let mut emitted = Vec::new();
+        emit_greedy_avatar_bundles(
+            &mut emitted,
+            &items,
+            &mut 0.9,
+            &BsrProfiler::new(false),
+            &config,
+            &AvatarBundleCache::default(),
+            1100,
+        );
+        assert!(matches!(
+            emitted.first(),
+            Some(OutboundAvatarSend::Borrowed { .. })
+        ));
+        let following: usize = emitted[1..]
+            .iter()
+            .map(|packet| match packet {
+                OutboundAvatarSend::Owned { payload, .. } => {
+                    decode_avatar_bundle(payload).unwrap().len()
+                }
+                OutboundAvatarSend::Borrowed { .. } => 1,
+            })
+            .sum();
+        assert_eq!(following, 12);
+        assert!(emitted.len() < 13);
+    }
+
+    #[test]
+    fn cohort_frames_match_individual_build_across_baselines_and_quality_changes() {
+        fn decode_rows(rows: &[OutboundAvatarBatch<'_>]) -> Vec<(u8, Vec<u8>)> {
+            let mut out = Vec::new();
+            for packet in rows.iter().flat_map(|row| &row.sends) {
+                if packet.channel() == channels::COMPRESSED_AVATAR_BUNDLE {
+                    out.extend(
+                        decode_avatar_bundle(packet.payload())
+                            .unwrap()
+                            .into_iter()
+                            .map(|item| (item.original_channel, item.payload)),
+                    );
+                } else {
+                    let mut bytes = packet.payload().to_vec();
+                    if let Some((offset, value)) = packet.interval_patch() {
+                        bytes[offset] = value;
+                    }
+                    out.push((packet.channel(), bytes));
+                }
+            }
+            out.sort_unstable();
+            out
+        }
+        let mut config = receiver_build_test_config();
+        config.enable_delta_compression = true;
+        config.high_distance_sq = 9.0;
+        config.medium_distance_sq = 25.0;
+        config.low_distance_sq = 81.0;
+        let reference = AvatarSyncSystem::new(config.clone());
+        let cohort = AvatarSyncSystem::new(config.clone());
+        let mut peers = receiver_build_test_peers(&[]);
+        for system in [&reference, &cohort] {
+            register_test_peers(system, &peers);
+            system.set_bypass_reduction(6, true);
+            system.offloaded_pairs.insert(pack_pair(1, 2), ());
+        }
+        for step in 1..=3u8 {
+            for (id, state) in &mut peers {
+                let state = Arc::make_mut(state);
+                state.current_is_keyframe = step == 1;
+                state.generation = u64::from(step);
+                state.qualities = delta_test_qualities(*id, step, 0, true);
+                if step == 1 {
+                    state.keyframe_qualities = state.qualities.clone();
+                } else {
+                    state.deltas = reference_build_delta_packets(
+                        *id,
+                        step,
+                        1,
+                        &delta_test_payloads(&state.keyframe_qualities),
+                        &delta_test_payloads(&state.qualities),
+                        &state.qualities,
+                    );
+                }
+            }
+            let reference_cache = AvatarBundleCache::default();
+            let cohort_cache = AvatarBundleCache {
+                cohort: true,
+                ..Default::default()
+            };
+            let templates: Vec<_> = (0..peers.len())
+                .map(|_| SenderTemplates::default())
+                .collect();
+            let position = if step == 3 {
+                [20.0, 0.0, 0.0]
+            } else {
+                [0.0; 3]
+            };
+            let expected = reference
+                .build_sends_for_receiver_with_incarnation(
+                    1,
+                    1,
+                    position,
+                    1024,
+                    &peers,
+                    None,
+                    None,
+                    &config,
+                    u64::from(step) * 1000,
+                    2,
+                    4,
+                    false,
+                    false,
+                    &reference_cache,
+                    &mut ReceiverBuildScratch::default(),
+                    None,
+                    None,
+                )
+                .into_iter()
+                .collect::<Vec<_>>();
+            let mut actual = cohort
+                .build_sends_for_receiver_with_incarnation(
+                    1,
+                    1,
+                    position,
+                    1024,
+                    &peers,
+                    None,
+                    None,
+                    &config,
+                    u64::from(step) * 1000,
+                    2,
+                    4,
+                    false,
+                    false,
+                    &cohort_cache,
+                    &mut ReceiverBuildScratch::default(),
+                    None,
+                    Some(&templates),
+                )
+                .into_iter()
+                .collect::<Vec<_>>();
+            packetize_cohort(
+                &mut actual,
+                &(0..peers.len()).collect::<Vec<_>>(),
+                &cohort.profiler,
+                &config,
+                &cohort_cache,
+                &templates,
+            );
+            for row in &mut actual {
+                assert!(cohort.finish_cohort_plan(row.receiver, &row.plan.take().unwrap(), &peers));
+            }
+            let expected = decode_rows(&expected);
+            assert!(!expected.is_empty());
+            if step == 2 {
+                assert!(expected.iter().any(|(c, _)| *c == channels::DELTA_AVATAR));
+            }
+            assert_eq!(decode_rows(&actual), expected);
+            let state = |system: &AvatarSyncSystem| {
+                let reference = system.tracking.get(&1).unwrap();
+                let row = reference.lock();
+                peers
+                    .iter()
+                    .map(|(id, _)| {
+                        row.senders.get(id).map(|t| {
+                            (
+                                t.last_seen_generation,
+                                t.last_sent_ms,
+                                t.cached_interval_byte,
+                                t.cached_interval_ms,
+                                t.cached_quality_index,
+                                t.baseline_keyframe_generation,
+                                t.baseline_quality,
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(state(&reference), state(&cohort));
+        }
+    }
+
+    #[test]
+    fn equal_cohort_choices_resolve_to_the_same_packet_and_patch() {
+        let peers = receiver_build_test_peers_from_ids([1, 300], &[]);
+        let pool = BytePool::new();
+        let profiler = BsrProfiler::new(false);
+        for (_, sender) in &peers {
+            let templates = SenderTemplates::default();
+            for quality in [BitQuality::VeryLow, BitQuality::Medium, BitQuality::High] {
+                let current = templates.select(sender, quality, 0, &pool, &profiler, |_| false);
+                let key = templates.select(sender, quality, 1, &pool, &profiler, |_| false);
+                // This fixture's keyframe and current frame share the same allocation.
+                assert_eq!(current.template, key.template);
+                assert_eq!(current.baseline_after, None);
+                assert_eq!(key.baseline_after, Some(sender.keyframe_generation));
+                let output = templates.resolve(PacketToken::new(key.template.unwrap(), 73));
+                let packet = sender.qualities[quality as usize].as_ref().unwrap();
+                let actual = PacketTemplate::full(packet, sender.small_id);
+                assert_eq!(output.original_channel, actual.channel);
+                assert_eq!(output.payload.as_ptr(), actual.bytes.as_ptr());
+                assert_eq!(output.payload.len(), actual.bytes.len());
+                assert_eq!(output.interval_offset, actual.offset);
+                assert_eq!(output.interval_byte, 73);
+            }
+        }
+    }
+
+    #[test]
+    fn cohort_token_distinguishes_every_template_and_interval() {
+        let mut seen = std::collections::HashSet::new();
+        for template in 0..12 {
+            for interval in 0..=u8::MAX {
+                let token = PacketToken::new(template, interval);
+                assert!(token.present());
+                assert_eq!(token.template(), usize::from(template));
+                assert_eq!(token.interval(), interval);
+                assert!(seen.insert(token.0));
+            }
+        }
+        assert!(!PacketToken::default().present());
+    }
+
+    #[test]
+    fn receiver_cohort_preserves_selected_payloads_and_patches() {
+        let payloads: Vec<_> = (0..40)
+            .map(|id| {
+                let mut bytes = vec![42; 80];
+                bytes[0] = id;
+                Bytes::from(bytes)
+            })
+            .collect();
+        let config = receiver_build_test_config();
+        let cache = AvatarBundleCache {
+            cohort: true,
+            ..Default::default()
+        };
+        let profiler = BsrProfiler::new(false);
+        let templates: Vec<_> = payloads
+            .iter()
+            .map(|bytes| {
+                let table = SenderTemplates::default();
+                for (i, channel) in [channels::PLAYER_AVATAR_HIGH, channels::PLAYER_AVATAR_MEDIUM]
+                    .into_iter()
+                    .enumerate()
+                {
+                    table.packets[i].get_or_init(|| PacketTemplate {
+                        channel,
+                        bytes,
+                        offset: 1,
+                    });
+                }
+                table
+            })
+            .collect();
+        let mut rows: Vec<_> = (0..9)
+            .map(|r: usize| {
+                let entries = (0..payloads.len())
+                    .map(|i| {
+                        if (i + r).is_multiple_of(5) {
+                            PacketToken::default()
+                        } else {
+                            PacketToken::new(
+                                u8::from(i >= 32 && r >= 3),
+                                if i % 3 == 0 { r as u8 } else { 0 },
+                            )
+                        }
+                    })
+                    .collect();
+                OutboundAvatarBatch {
+                    receiver: r as PeerId,
+                    sends: vec![],
+                    diagnostic_items: vec![],
+                    plan: Some(CohortPlan {
+                        entries,
+                        ratio: 0.6,
+                        wire_budget: if r == 0 { 18 } else { 1024 },
+                        membership_generation: 0,
+                        incarnation: 0,
+                        count: 0,
+                        row: Default::default(),
+                    }),
+                }
+            })
+            .collect();
+        packetize_cohort(
+            &mut rows,
+            &(0..payloads.len()).collect::<Vec<_>>(),
+            &profiler,
+            &config,
+            &cache,
+            &templates,
+        );
+        for row in rows {
+            let plan = row.plan.unwrap();
+            let mut expected = Vec::new();
+            let r = usize::from(row.receiver);
+            for (i, payload) in payloads.iter().enumerate() {
+                if (i + r).is_multiple_of(5) {
+                    continue;
+                }
+                let mut bytes = payload.to_vec();
+                bytes[1] = if i % 3 == 0 { r as u8 } else { 0 };
+                expected.push((
+                    if i < 32 || r < 3 {
+                        channels::PLAYER_AVATAR_HIGH
+                    } else {
+                        channels::PLAYER_AVATAR_MEDIUM
+                    },
+                    bytes,
+                ));
+            }
+            let mut actual = Vec::new();
+            for send in row.sends {
+                if send.channel() == channels::COMPRESSED_AVATAR_BUNDLE {
+                    assert!(send.payload().len() <= plan.wire_budget);
+                    for item in decode_avatar_bundle(send.payload()).unwrap() {
+                        actual.push((item.original_channel, item.payload));
+                    }
+                } else {
+                    let mut bytes = send.payload().to_vec();
+                    if let Some((offset, patch)) = send.interval_patch() {
+                        bytes[offset] = patch;
+                    }
+                    actual.push((send.channel(), bytes));
+                }
+            }
+            actual.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn frame_selection_compares_encoded_bundle_contents() {
+        let mut seed = 314159_u32;
+        let random: Vec<_> = (0..4096)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            })
+            .collect();
+        let repeated = vec![42; 4096];
+        fn items(channel: u8, data: &[u8]) -> Vec<AvatarBundleSlice<'_>> {
+            data.chunks(256)
+                .map(|payload| AvatarBundleSlice {
+                    original_channel: channel,
+                    payload,
+                    interval_patch: None,
+                })
+                .collect()
+        }
+        let mut config = receiver_build_test_config();
+        config.enable_bundle_zstd = true;
+        let full_small = items(channels::PLAYER_AVATAR_HIGH, &repeated);
+        let full_large = items(channels::PLAYER_AVATAR_HIGH, &random);
+        let delta_small = items(channels::DELTA_AVATAR, &repeated);
+        let delta_large = items(channels::DELTA_AVATAR, &random);
+        for zstd_delta in [true, false] {
+            config.bundle_zstd_delta_bundles = zstd_delta;
+            assert!(prefer_encoded_full_bundle(
+                &full_small,
+                &delta_large,
+                &config
+            ));
+            assert!(!prefer_encoded_full_bundle(
+                &full_large,
+                &delta_small,
+                &config
+            ));
+        }
+    }
+
+    pub(super) fn receiver_build_test_config() -> AvatarSyncConfig {
         AvatarSyncConfig {
             default_interval_ms: 1,
             base_multiplier: 1.0,
@@ -4066,7 +5448,7 @@ mod tests {
         system.remove_player(peer);
         system.register_player(peer);
         assert_ne!(system.live_players.read()[&peer], old_incarnation);
-        system.commit_processed_updates(vec![update], &config);
+        system.commit_processed_update(update, &config);
         assert!(!system.states.contains_key(&peer));
         system
             .upsert_from_channel_payload(peer, channels::PLAYER_AVATAR_HIGH, &payload)
@@ -4124,14 +5506,16 @@ mod tests {
             .unwrap()
             .lock()
             .senders
-            .contains_key(&2));
+            .get(&2)
+            .is_some());
         assert!(system
             .tracking
             .get(&1)
             .unwrap()
             .lock()
             .senders
-            .contains_key(&3));
+            .get(&3)
+            .is_some());
     }
 
     fn assert_disconnect_during_blocked_encoding(departing_id: PeerId) {
@@ -4264,7 +5648,8 @@ mod tests {
                 .unwrap()
                 .lock()
                 .senders
-                .contains_key(&departing_id));
+                .get(&departing_id)
+                .is_some());
             // Sender 3 has not changed. It must be retried after cancelling the
             // raced batch instead of being suppressed by an unsent baseline.
             assert!(system
@@ -4352,7 +5737,7 @@ mod tests {
             "teardown held admission while waiting for a receiver"
         );
         assert_eq!(
-            row.lock().senders[&2].incarnation,
+            row.lock().senders.get(&2).unwrap().incarnation,
             system.live_players.read()[&2]
         );
     }
@@ -4395,7 +5780,15 @@ mod tests {
         );
         system.remove_player(2);
         let frame = Arc::clone(system.states.get(&3).unwrap().value());
-        let baseline = system.tracking.get(&1).unwrap().lock().senders[&3].clone();
+        let baseline = system
+            .tracking
+            .get(&1)
+            .unwrap()
+            .lock()
+            .senders
+            .get(&3)
+            .unwrap()
+            .clone();
         let mut newer = payload.clone();
         newer[0] = 1;
         system
@@ -4407,11 +5800,11 @@ mod tests {
         let row_handle = Arc::clone(system.tracking.get(&1).unwrap().value());
         let row = row_handle.lock();
         assert_eq!(
-            row.senders[&3].last_seen_generation,
+            row.senders.get(&3).unwrap().last_seen_generation,
             baseline.last_seen_generation
         );
         assert_eq!(
-            row.senders[&3].baseline_keyframe_generation,
+            row.senders.get(&3).unwrap().baseline_keyframe_generation,
             baseline.baseline_keyframe_generation
         );
         drop(row);
@@ -4668,18 +6061,42 @@ mod tests {
         };
         build(Some(&first), &peers, &roster, 0);
         assert_eq!(
-            system.tracking.get(&1).unwrap().lock().senders[&2].cached_quality_index,
+            system
+                .tracking
+                .get(&1)
+                .unwrap()
+                .lock()
+                .senders
+                .get(&2)
+                .unwrap()
+                .cached_quality_index,
             BitQuality::High as u8
         );
         build(Some(&second), &peers, &roster, 1);
         assert_eq!(
-            system.tracking.get(&1).unwrap().lock().senders[&2].cached_quality_index,
+            system
+                .tracking
+                .get(&1)
+                .unwrap()
+                .lock()
+                .senders
+                .get(&2)
+                .unwrap()
+                .cached_quality_index,
             BitQuality::Medium as u8
         );
         Arc::make_mut(&mut peers[1].1).position[0] = 30.0;
         build(None, &peers, &roster, 2);
         assert_eq!(
-            system.tracking.get(&1).unwrap().lock().senders[&2].cached_quality_index,
+            system
+                .tracking
+                .get(&1)
+                .unwrap()
+                .lock()
+                .senders
+                .get(&2)
+                .unwrap()
+                .cached_quality_index,
             BitQuality::Low as u8
         );
         system.remove_player(2);
@@ -4690,7 +6107,15 @@ mod tests {
         register_test_peers(&system, &peers);
         build(Some(&second), &peers, &reused, 3);
         assert_eq!(
-            system.tracking.get(&1).unwrap().lock().senders[&2].cached_quality_index,
+            system
+                .tracking
+                .get(&1)
+                .unwrap()
+                .lock()
+                .senders
+                .get(&2)
+                .unwrap()
+                .cached_quality_index,
             BitQuality::VeryLow as u8
         );
     }
@@ -4824,7 +6249,15 @@ mod tests {
                 None,
             );
             assert_eq!(
-                system.tracking.get(&1).unwrap().lock().senders[&2].cached_quality_index,
+                system
+                    .tracking
+                    .get(&1)
+                    .unwrap()
+                    .lock()
+                    .senders
+                    .get(&2)
+                    .unwrap()
+                    .cached_quality_index,
                 quality as u8
             );
         }
@@ -6217,7 +7650,7 @@ mod tests {
     }
 
     #[test]
-    fn slicing_remains_load_adaptive() {
+    fn slicing_adapts_from_cycle_wall_time_with_hysteresis() {
         let config = AvatarSyncConfig {
             default_interval_ms: 50,
             base_multiplier: 1.0,
@@ -6238,7 +7671,7 @@ mod tests {
             min_receiver_slices: 1,
             max_receiver_slices: 32,
             tick_budget_ms: 3.0,
-            receiver_cycle_budget_ms: DEFAULT_AVATAR_RECEIVER_CYCLE_BUDGET_MS,
+            receiver_cycle_budget_ms: 180.0,
             spatial_cull_enabled: false,
             enable_compute_offload: false,
             compute_device: String::new(),
@@ -6248,34 +7681,38 @@ mod tests {
         };
         let system = AvatarSyncSystem::new(config.clone());
 
+        system.slice_state.lock().slice_count = 8;
         system.slice_state.lock().cycle = Some(ReceiverCycle {
             roster: (0..4).map(|id| (id, id as u64)).collect(),
             cursor: 4,
-            slice_count: 1,
+            slice_count: 8,
+            started_at: Instant::now() - Duration::from_millis(250),
         });
-        system.adapt_slice_count(1_000, &config);
-        assert_eq!(system.slice_state.lock().slice_count, 1);
+        system.adapt_slice_count(4_000, &config);
+        assert_eq!(system.slice_state.lock().slice_count, 6);
 
         system.slice_state.lock().cycle = Some(ReceiverCycle {
             roster: (0..4).map(|id| (id, id as u64)).collect(),
             cursor: 4,
-            slice_count: 1,
+            slice_count: 6,
+            started_at: Instant::now() - Duration::from_millis(150),
         });
-        system.adapt_slice_count(4_000, &config);
-        assert_eq!(system.slice_state.lock().slice_count, 2);
+        system.adapt_slice_count(1_000, &config);
+        assert_eq!(system.slice_state.lock().slice_count, 6);
     }
 
     #[test]
     fn platform_default_budget_preserves_headroom_and_adapts_to_load() {
-        let config = receiver_build_test_config();
+        let mut config = receiver_build_test_config();
+        config.receiver_cycle_budget_ms = 180.0;
         // Windows keeps a 4-6 ms tick unsliced; the unchanged non-Windows
         // default subdivides it. Both still adapt above budget and recover.
         let intermediate_target = if cfg!(windows) { 1 } else { 2 };
-        for (initial_slices, elapsed_micros, expected_slices) in [
-            (1, 4_000, intermediate_target),
-            (1, 6_000, intermediate_target),
-            (1, 7_000, 2),
-            (2, 1_000, 1),
+        for (initial_slices, elapsed_micros, cycle_elapsed_ms, expected_slices) in [
+            (1, 4_000, 170, intermediate_target),
+            (1, 7_000, 170, 2),
+            (8, 7_000, 250, 6),
+            (2, 1_000, 100, 1),
         ] {
             let system = AvatarSyncSystem::new(config.clone());
             {
@@ -6285,6 +7722,7 @@ mod tests {
                     roster: (0..4).map(|id| (id, id as u64)).collect(),
                     cursor: 4,
                     slice_count: initial_slices,
+                    started_at: Instant::now() - Duration::from_millis(cycle_elapsed_ms),
                 });
             }
             system.adapt_slice_count(elapsed_micros, &config);
@@ -6297,7 +7735,7 @@ mod tests {
     }
 
     #[test]
-    fn overloaded_slice_count_saturates_at_maximum() {
+    fn overloaded_cycle_reduces_slice_count_without_crossing_minimum() {
         let mut config = receiver_build_test_config();
         config.min_receiver_slices = 1;
         config.max_receiver_slices = 32;
@@ -6306,14 +7744,15 @@ mod tests {
         let system = AvatarSyncSystem::new(config.clone());
         system.slice_state.lock().slice_count = 32;
 
-        for _ in 0..8 {
+        for expected in [4, 4, 4] {
             system.slice_state.lock().cycle = Some(ReceiverCycle {
                 roster: (0..1_500).map(|id| (id, id as u64)).collect(),
                 cursor: 1_500,
                 slice_count: 32,
+                started_at: Instant::now() - Duration::from_millis(10),
             });
             system.adapt_slice_count(10_000, &config);
-            assert_eq!(system.slice_state.lock().slice_count, 32);
+            assert_eq!(system.slice_state.lock().slice_count, expected);
         }
     }
 
@@ -6329,6 +7768,7 @@ mod tests {
             roster: (0..17).map(|id| (id, id as u64 + 1)).collect(),
             cursor: 1,
             slice_count: 1,
+            started_at: Instant::now(),
         });
 
         for _ in 0..10 {
@@ -6359,6 +7799,7 @@ mod tests {
                     roster,
                     cursor: 0,
                     slice_count: slices,
+                    started_at: Instant::now(),
                 };
                 let current = generation_map(
                     &(0..receiver_count)
@@ -6382,6 +7823,7 @@ mod tests {
             roster: vec![(10, 1), (20, 2), (30, 3), (40, 4)],
             cursor: 0,
             slice_count: 2,
+            started_at: Instant::now(),
         };
         let first = generation_map(&[(30, 3), (10, 1), (20, 99), (50, 5)]);
         assert_eq!(select_receiver_cycle_indices(&mut cycle, &first), vec![1]);
@@ -6400,6 +7842,7 @@ mod tests {
             roster: vec![(40, 4), (20, 99), (30, 3), (50, 5)],
             cursor: 0,
             slice_count: 3,
+            started_at: Instant::now(),
         };
         assert_eq!(
             receiver_cycle_length(next.roster.len(), next.slice_count),
@@ -6415,6 +7858,7 @@ mod tests {
             roster: vec![(10, 1), (20, 2)],
             cursor: 0,
             slice_count: 1,
+            started_at: Instant::now(),
         };
         // The map index addresses this tick's current snapshot, whose position data
         // changed since roster creation; cycle entries retain identity, never poses.
@@ -6438,6 +7882,7 @@ mod tests {
             roster: (0..=tail).map(|id| (id as PeerId, id as u64 + 1)).collect(),
             cursor: 0,
             slice_count: 32,
+            started_at: Instant::now(),
         };
         let mut selected_tail = false;
         let mut joins = 0_u16;

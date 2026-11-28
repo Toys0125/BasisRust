@@ -29,6 +29,12 @@ def usage_table(table):
     return "basis_storage_usage_" + hashlib.sha256(checked_table(table).encode()).hexdigest()[:32]
 
 
+def table_lock_keys(table):
+    digest = hashlib.sha256(("basis-player-storage:" + checked_table(table)).encode()).digest()
+    return (int.from_bytes(digest[:4], "big", signed=True),
+            int.from_bytes(digest[4:8], "big", signed=True))
+
+
 def unique_object(pairs):
     result = {}
     for key, value in pairs:
@@ -82,11 +88,14 @@ def prepare(source, table, stream):
     """Validate a stable read-only snapshot before starting any remote operation."""
     table = checked_table(table)
     usage = usage_table(table)
+    lock1, lock2 = table_lock_keys(table)
     ledger = usage + "_legacy"
     if not source.is_file():
         raise ValueError("source SQLite database does not exist")
     stream.write(f"""BEGIN;
-SELECT pg_advisory_xact_lock(813411,20261025);
+SET LOCAL lock_timeout='2s';
+SET LOCAL statement_timeout='5min';
+SELECT pg_advisory_xact_lock({lock1},{lock2});
 LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE;
 CREATE TABLE IF NOT EXISTS {ledger} (owner_key TEXT PRIMARY KEY NOT NULL);
 CREATE TEMP TABLE basisrust_migration_input (owner_key TEXT PRIMARY KEY, owner_hex TEXT NOT NULL, payload_hex TEXT NOT NULL) ON COMMIT DROP;

@@ -8,7 +8,7 @@ import pathlib
 import statistics
 import xml.etree.ElementTree as ET
 
-from avatar_benchmark import MIXED_DEFAULTS
+from avatar_benchmark import MIXED_DEFAULTS, avatar_motion_options
 
 
 def sha256(path):
@@ -173,6 +173,17 @@ def mixed_command_provenance(command, workload, path):
             return default
         index = command.index(flag)
         return command[index + 1] if index + 1 < len(command) else None
+    if 'avatar_motion' in workload:
+        # Legacy captures predate this field. New captures attest the complete motion
+        # policy, including the absence of switches which would silently disable drift.
+        motion = avatar_motion_options(workload['avatar_motion'])
+        valued = ('--movement-interval-ms', '--movement-jitter-percent', '--unity-frame-rate',
+                  '--unity-pose-amplitude-degrees', '--spawn-group-size', '--spawn-group-spacing')
+        switches = ('--unity-avatar-policy', '--no-spread', '--fixed-spawn-positions',
+                    '--sync-batching', '--no-movement')
+        if any(option(flag) != (motion[motion.index(flag) + 1] if flag in motion else None)
+               for flag in valued) or any(command.count(flag) != motion.count(flag) for flag in switches):
+            return False
     expected = {k: workload.get(k, v) for k, v in MIXED_DEFAULTS.items()}
     if option('--additional-avatar-bytes', '0') != str(expected['additional_avatar_bytes']):
         return False
@@ -185,6 +196,57 @@ def mixed_command_provenance(command, workload, path):
                 and option('--observe-scene-csv') == str(path / 'scene.csv')
                 and option('--scene-start-file') == option('--observe-avatar-start-file') == str(path / 'observe-start.marker'))
     return not any(flag in command for flag in ('--observe-scene-csv', '--scene-start-file'))
+
+
+def stale_peer_qualification(obs, moving_mode):
+    """Use all-frame staleness for moving runs; keep the near-radius gate for fixed runs."""
+    if moving_mode:
+        return {}
+    return {'zero_stale_peers_500ms': int(obs['stale_peers_500ms']) == 0}
+
+
+def moving_avatar_metrics(obs, expected_peers, window_seconds):
+    """Use all applied frames as the moving workload headline; retain radius-limited metrics."""
+    metrics = {f'near_{name}': float(obs[name]) for name in ('gap_p50_ms', 'gap_p95_ms')}
+    # The old stale count is intentionally retained as a near-radius diagnostic. The moving
+    # qualification uses all applied frames, which can remain healthy after leaving the radius.
+    metrics['near_stale_peers_500ms'] = int(
+        obs.get('near_stale_peers_500ms', obs.get('stale_peers_500ms', '0')))
+    for name in ('motion_observed_peers', 'peers_moved_at_least_one_meter', 'all_peer_applied_gaps',
+                 'all_peer_missing_expected_peers', 'all_peer_stale_500ms'):
+        metrics[name] = int(obs[name])
+    for name in ('gap_p50_ms', 'gap_p95_ms'):
+        metrics[name] = metrics['all_peer_' + name] = float(obs['all_peer_' + name])
+    seen = metrics['motion_observed_peers']
+    if seen:
+        for name in ('all_peer_max_end_age_ms', 'all_peer_min_observed_span_ms'):
+            metrics[name] = float(obs[name])
+    total = 0
+    for band in ('0_5', '5_10', '10_20', '20_40', 'over_40'):
+        prefix = f'distance_{band}_'
+        peers = metrics[prefix + 'peers'] = int(obs[prefix + 'peers'])
+        gaps = metrics[prefix + 'gaps'] = int(obs[prefix + 'gaps'])
+        if not 0 <= peers <= seen or gaps < 0 or (not peers and gaps):
+            raise ValueError('Invalid motion band counts: ' + band)
+        if gaps:
+            metrics[prefix + 'p95_ms'] = float(obs[prefix + 'p95_ms'])
+        elif prefix + 'p95_ms' in obs:
+            raise ValueError('Unexpected percentile for empty motion band: ' + band)
+        total += gaps
+    if any(not math.isfinite(value) or value < 0 for value in metrics.values()):
+        raise ValueError('Invalid motion metric')
+    if (total != metrics['all_peer_applied_gaps'] or metrics['all_peer_stale_500ms'] > seen
+            or metrics['peers_moved_at_least_one_meter'] > seen
+            or metrics['all_peer_missing_expected_peers'] != max(0, expected_peers - seen)):
+        raise ValueError('Inconsistent motion samples or population')
+    checks = {
+        'all_peer_coverage': seen == expected_peers and metrics['all_peer_missing_expected_peers'] == 0,
+        'zero_all_peer_stale_500ms': metrics['all_peer_stale_500ms'] == 0,
+        'all_peers_observed_moving': seen == metrics['peers_moved_at_least_one_meter'] == expected_peers,
+        'measured_motion_gaps': (total > 0 and 0 < metrics['gap_p50_ms'] <= metrics['gap_p95_ms']
+                                 and 0 < metrics.get('all_peer_min_observed_span_ms', 0) <= window_seconds * 1000),
+    }
+    return metrics, checks
 
 
 def mixed_scene_result(path, workload):
@@ -267,10 +329,12 @@ def summarize(path, experiment, entry):
         'matching_config_copy': sha256(path / 'server-base/config/config.xml') == experiment['frozen']['server_config']['sha256'],
         'zero_tick_errors': 'avatar sync tick failed:' not in (path / 'server.log').read_text(errors='replace'),
     }
-    for key in ('missing_expected_peers', 'stale_peers_500ms', 'decode_errors', 'unapplied_deltas',
-                'malformed_items', 'non_newer_sequences', 'discontinuities', 'sequence_ambiguities',
+    moving_mode = experiment['workload'].get('avatar_motion') == 'random-walk'
+    for key in ('missing_expected_peers', 'decode_errors', 'unapplied_deltas', 'malformed_items',
+                'non_newer_sequences', 'discontinuities', 'sequence_ambiguities',
                 'sequence_resyncs', 'sequence_order_unknown_gaps'):
         checks['zero_' + key] = int(obs[key]) == 0
+    checks.update(stale_peer_qualification(obs, moving_mode))
     for group, key in [('appMessages', 'protocolErrors'), ('rawUdp', 'wouldBlock'), ('reliable', 'retransmits')]:
         checks['zero_' + key] = all(s['health']['extended'][group][key] == 0 for s in samples)
     checks['zero_transport_drops'] = all(s['health']['transport']['nonReliableDroppedDatagrams'] == 0 for s in samples)
@@ -293,6 +357,10 @@ def summarize(path, experiment, entry):
     scene = None
     if any(key in experiment['workload'] for key in MIXED_DEFAULTS):
         checks['mixed_command_provenance'] = mixed_command_provenance(commands['client'], experiment['workload'], path)
+    if experiment['workload'].get('avatar_motion') == 'random-walk':
+        motion_metrics, motion_checks = moving_avatar_metrics(obs, clients - 1, window)
+        metrics.update(motion_metrics)
+        checks.update(motion_checks)
     if experiment['workload'].get('scene_data_bytes', 0):
         scene, scene_checks, scene_metrics = mixed_scene_result(path, experiment['workload'])
         checks.update(scene_checks)

@@ -370,9 +370,24 @@ impl ServerConfig {
         Ok(())
     }
 
+    pub fn validate_transport(&self) -> Result<()> {
+        anyhow::ensure!(self.ping_interval > 0, "PingInterval must be positive");
+        anyhow::ensure!(
+            self.disconnect_timeout > 0,
+            "DisconnectTimeout must be positive"
+        );
+        // A window ACK occupies 21 bytes. The C# receive pool tops out at 1432.
+        anyhow::ensure!(
+            self.mtu_override == 0 || (21..=1432).contains(&self.mtu_override),
+            "MtuOverride must be zero (automatic) or between 21 and 1432 bytes"
+        );
+        Ok(())
+    }
+
     /// Validate settings that must be supported before startup can proceed.
     pub fn validate_startup(&self) -> Result<()> {
         self.validate_auth()?;
+        self.validate_transport()?;
         anyhow::ensure!(
             !self.api_enabled,
             "ApiEnabled=true is not supported: this server build does not provide the API service; set ApiEnabled=false"
@@ -793,15 +808,18 @@ impl ServerConfig {
         })
     }
 
-    /// Storage handles are bound at startup; a live edit must not pretend to
-    /// switch databases or enable a backend that was never initialized.
+    /// These settings configure resources created at startup.
     pub fn set_live_field(&mut self, name: &str, value: &str) -> Result<()> {
         anyhow::ensure!(
             ![
                 "StorageEnabled",
                 "StorageBackend",
                 "StorageConnectionString",
-                "StorageSqlTable"
+                "StorageSqlTable",
+                "PingInterval",
+                "DisconnectTimeout",
+                "MtuOverride",
+                "MtuDiscovery",
             ]
             .iter()
             .any(|field| field.eq_ignore_ascii_case(name)),
@@ -982,7 +1000,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_initialization_fields_reject_live_edits_without_mutating_config() {
+    fn startup_only_fields_reject_live_edits_without_mutating_config() {
         let mut config = super::ServerConfig {
             use_auth: false,
             ..super::ServerConfig::default()
@@ -993,6 +1011,10 @@ mod tests {
             ("storagebackend", "sql"),
             ("StorageConnectionString", "postgres://test"),
             ("StorageSqlTable", "other"),
+            ("PingInterval", "50"),
+            ("DisconnectTimeout", "3000"),
+            ("mtuoverride", "900"),
+            ("MtuDiscovery", "false"),
         ] {
             let error = config.set_live_field(field, value).unwrap_err();
             assert!(error.to_string().contains("restart"));

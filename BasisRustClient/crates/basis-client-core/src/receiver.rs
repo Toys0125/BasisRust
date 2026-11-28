@@ -76,11 +76,9 @@ fn enqueue_shared_receive_batch(
 ) -> bool {
     match batches.try_send(batch) {
         Ok(()) => true,
-        Err(mpsc::error::TrySendError::Full(batch))
-            if shared_batch_has_connection_control(&batch) =>
-        {
-            // These packets terminate or establish a connection and have no reliable
-            // retransmission contract. Let the async consumer drain a slot instead of shedding.
+        Err(mpsc::error::TrySendError::Full(batch)) if shared_batch_requires_delivery(&batch) => {
+            // The async consumer owns reliable fragment reassembly and ACK processing.
+            // Keep the channel bounded while waiting for it to drain a slot.
             batches.blocking_send(batch).is_ok()
         }
         Err(mpsc::error::TrySendError::Full(batch)) => {
@@ -98,7 +96,7 @@ fn enqueue_shared_receive_batch(
 }
 
 #[cfg(target_os = "linux")]
-fn shared_batch_has_connection_control(batch: &SharedReceiveBatch) -> bool {
+fn shared_batch_requires_delivery(batch: &SharedReceiveBatch) -> bool {
     batch.packets.iter().any(|packet| {
         packet
             .offset
@@ -108,7 +106,9 @@ fn shared_batch_has_connection_control(batch: &SharedReceiveBatch) -> bool {
             .is_some_and(|byte| {
                 matches!(
                     byte & 0x1f,
-                    value if value == PacketProperty::ConnectAccept as u8
+                    value if value == PacketProperty::Channeled as u8
+                        || value == PacketProperty::Ack as u8
+                        || value == PacketProperty::ConnectAccept as u8
                         || value == PacketProperty::Disconnect as u8
                         || value == PacketProperty::PeerNotFound as u8
                         || value == PacketProperty::InvalidProtocol as u8
@@ -138,17 +138,7 @@ pub(crate) fn shared_receiver_mark_reliable(client: &BasisClient, bytes: &[u8]) 
     }
     let sequence = u16::from_le_bytes([bytes[1], bytes[2]]);
     let channel_id = bytes[3];
-    if !matches!(channel_id % 4, 0 | 2) {
-        return;
-    }
-    let Some(()) = client.reliable_receive_state().map(|mut state| {
-        state.mark_new(channel_id, sequence);
-    }) else {
-        return;
-    };
-    // Duplicates re-arm the same persistent ACK window. Invalid/too-old packets leave no dirty
-    // channel, so the maintenance flush remains a cheap no-op for them.
-    client.ack_pending.store(true, Ordering::Relaxed);
+    client.accept_channeled_sequence(channel_id, sequence, bytes[0] & 0x80 != 0);
 }
 
 #[cfg(target_os = "linux")]
@@ -412,6 +402,12 @@ pub(crate) fn run_shared_epoll_receiver(
     while !shutdown.load(Ordering::Relaxed) {
         while let Ok(registration) = registrations.try_recv() {
             let SharedReceiveRegistration { index, fd, client } = registration;
+            let Some(live_client) = client.upgrade() else {
+                continue;
+            };
+            if !live_client.in_use.load(Ordering::Acquire) || live_client.socket.as_raw_fd() != fd {
+                continue;
+            }
             if let Some((old_fd, old_client)) = registered.get(&index) {
                 if *old_fd == fd && Weak::ptr_eq(old_client, &client) {
                     continue;
@@ -420,8 +416,12 @@ pub(crate) fn run_shared_epoll_receiver(
                     events: libc::EPOLLIN as u32,
                     u64: ((index as u64) << 32) | (*old_fd as u32 as u64),
                 };
-                unsafe {
-                    libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_DEL, *old_fd, &mut old_event);
+                // Closing the old socket already removes its epoll registration.
+                // Hold its incarnation while deleting so a reused descriptor stays intact.
+                if let Some(_old_socket_owner) = old_client.upgrade() {
+                    unsafe {
+                        libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_DEL, *old_fd, &mut old_event);
+                    }
                 }
             }
             let mut event = libc::epoll_event {
@@ -444,6 +444,9 @@ pub(crate) fn run_shared_epoll_receiver(
                 }
             }
             registered.insert(index, (fd, client));
+            // Until epoll owns this socket, the dedicated receiver must keep draining it.
+            live_client.shared_receive.store(true, Ordering::Release);
+            live_client.stop_receive_loop();
         }
 
         let ready =
@@ -509,6 +512,7 @@ pub(crate) fn run_shared_epoll_receiver(
                         _ => None,
                     };
                     if let Some(control) = control {
+                        let mut flushed = false;
                         for packet in control {
                             let offset = batch_data.len();
                             batch_data.extend_from_slice(packet);
@@ -522,8 +526,20 @@ pub(crate) fn run_shared_epoll_receiver(
                             if batch.len() >= SHARED_RECEIVE_BATCH_MAX_PACKETS
                                 || batch_data.len() >= SHARED_RECEIVE_BATCH_MAX_BYTES
                             {
-                                break 'ready_events;
+                                flushed = true;
+                                let full = SharedReceiveBatch {
+                                    data: std::mem::take(&mut batch_data),
+                                    packets: std::mem::take(&mut batch),
+                                };
+                                if !enqueue_shared_receive_batch(&batches, full) {
+                                    unsafe { libc::close(epoll_fd) };
+                                    return;
+                                }
                             }
+                        }
+                        // Finish this datagram, then give the other ready sockets a turn.
+                        if flushed {
+                            break 'ready_events;
                         }
                         continue;
                     }
@@ -637,8 +653,7 @@ pub(crate) async fn shared_receive_loop(
     shutdown: Arc<AtomicBool>,
 ) {
     let (registration_tx, registration_rx) = std_mpsc::channel::<SharedReceiveRegistration>();
-    let (batch_tx, mut batch_rx) =
-        mpsc::channel::<SharedReceiveBatch>(SHARED_RECEIVE_BATCH_CAPACITY);
+    let (batch_tx, batch_rx) = mpsc::channel::<SharedReceiveBatch>(SHARED_RECEIVE_BATCH_CAPACITY);
     let thread_shutdown = shutdown.clone();
     if let Err(err) = std::thread::Builder::new()
         .name("basis-shared-rx".to_string())
@@ -649,6 +664,16 @@ pub(crate) async fn shared_receive_loop(
     }
 
     SHARED_RECEIVE_ACTIVE.store(true, Ordering::Release);
+    coordinate_shared_receive(clients, shutdown, registration_tx, batch_rx).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn coordinate_shared_receive(
+    clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    shutdown: Arc<AtomicBool>,
+    registration_tx: std_mpsc::Sender<SharedReceiveRegistration>,
+    mut batch_rx: mpsc::Receiver<SharedReceiveBatch>,
+) {
     let mut refresh = time::interval(Duration::from_millis(250));
     refresh.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut snapshot = clients.lock().await.clone();
@@ -683,8 +708,6 @@ pub(crate) async fn shared_receive_loop(
                     ) {
                         continue;
                     }
-                    client.shared_receive.store(true, Ordering::Release);
-                    client.stop_receive_loop();
                     if registration_tx
                         .send(SharedReceiveRegistration {
                             index,
@@ -728,68 +751,143 @@ mod shared_handoff_tests {
     use tokio::net::UdpSocket;
 
     #[tokio::test]
-    async fn full_bounded_handoff_counts_drops_and_leaves_reliable_packet_unacked() {
+    async fn dedicated_receive_serves_until_shared_registration_finishes() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let observer = crate::tests::test_client(0, addr).await;
+        let client = crate::tests::test_client(1, addr).await;
+        client
+            .shared_receive_eligible
+            .store(true, Ordering::Release);
+        let dedicated = tokio::spawn(Arc::clone(&client).receive_loop());
+        let clients = Arc::new(Mutex::new(vec![observer, Arc::clone(&client)]));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (requests, registrations) = std_mpsc::channel();
+        let (send_batch, batches) = mpsc::channel(1);
+        let maintenance = tokio::spawn(shared_maintenance_loop(
+            clients.clone(),
+            Arc::new(Notify::new()),
+            shutdown.clone(),
+        ));
+        let coordinator = tokio::spawn(coordinate_shared_receive(
+            clients,
+            shutdown.clone(),
+            requests,
+            batches,
+        ));
+        // Hold the first registration outside the epoll worker, exactly as when it is
+        // waiting for its previous epoll_wait to finish.
+        let (request, registrations) = tokio::task::spawn_blocking(move || {
+            let request = registrations.recv_timeout(Duration::from_secs(2)).unwrap();
+            (request, registrations)
+        })
+        .await
+        .unwrap();
+        let socket_addr = client.socket.local_addr().unwrap();
+        let destination = ("127.0.0.1", socket_addr.port());
+        async fn verify_ack(server: &UdpSocket, destination: (&str, u16), sequence: u8) {
+            let channel = DeliveryMethod::channel_id(
+                channels::CREATE_REMOTE_PLAYER,
+                DeliveryMethod::ReliableOrdered,
+            );
+            let frame = [PacketProperty::Channeled as u8, sequence, 0, channel, 0];
+            server.send_to(&frame, destination).await.unwrap();
+            time::timeout(Duration::from_secs(2), async {
+                let mut packet = [0u8; 64];
+                loop {
+                    let n = server.recv(&mut packet).await.unwrap();
+                    if PacketProperty::from_byte(packet[0]) == Some(PacketProperty::Ack) {
+                        assert_eq!(&packet[..4], &[PacketProperty::Ack as u8, 0, 0, channel]);
+                        assert_eq!(n, 4 + (DEFAULT_WINDOW_SIZE - 1) / 8 + 2);
+                        // Sequence one must preserve the bit recorded by the dedicated receiver.
+                        assert_eq!(packet[4], (1 << (sequence + 1)) - 1);
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("no receiver acknowledged the reliable frame");
+        }
+        verify_ack(&server, destination, 0).await;
+        assert!(!client.shared_receive.load(Ordering::Acquire));
+        let (submit, queued) = std_mpsc::channel();
+        submit.send(request).unwrap();
+        drop(registrations);
+        let thread_shutdown = Arc::clone(&shutdown);
+        let worker = tokio::task::spawn_blocking(move || {
+            run_shared_epoll_receiver(queued, send_batch, thread_shutdown)
+        });
+        time::timeout(Duration::from_secs(2), dedicated)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(client.shared_receive.load(Ordering::Acquire));
+        verify_ack(&server, destination, 1).await;
+        shutdown.store(true, Ordering::Release);
+        worker.await.unwrap();
+        coordinator.await.unwrap();
+        maintenance.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn merged_control_survives_batch_boundary() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = crate::tests::test_client(1, server.local_addr().unwrap()).await;
+        let dest = ("127.0.0.1", client.socket.local_addr().unwrap().port());
+        let channel =
+            DeliveryMethod::channel_id(channels::META_DATA, DeliveryMethod::ReliableOrdered);
+        let count = SHARED_RECEIVE_BATCH_MAX_PACKETS + 21;
+        let seq: Vec<_> = (0..count as u16).collect();
+        for chunk in seq.chunks(95) {
+            let mut packet = vec![PacketProperty::Merged as u8];
+            for id in chunk {
+                packet.extend_from_slice(&[5, 0, PacketProperty::Channeled as u8]);
+                packet.extend_from_slice(&id.to_le_bytes());
+                packet.extend_from_slice(&[channel, 0]);
+            }
+            server.send_to(&packet, dest).await.unwrap();
+        }
+        let (submit, requests) = std_mpsc::channel();
+        submit
+            .send(SharedReceiveRegistration {
+                index: 1,
+                fd: client.socket.as_raw_fd(),
+                client: Arc::downgrade(&client),
+            })
+            .unwrap();
+        let (send, mut batches) = mpsc::channel(2);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let end = shutdown.clone();
+        let worker =
+            tokio::task::spawn_blocking(move || run_shared_epoll_receiver(requests, send, end));
+        let mut got = Vec::new();
+        let result = time::timeout(Duration::from_secs(2), async {
+            while got.len() < count {
+                let batch = batches.recv().await.unwrap();
+                assert!(batch.packets.len() <= SHARED_RECEIVE_BATCH_MAX_PACKETS);
+                for packet in batch.packets {
+                    let i = packet.offset;
+                    got.push(u16::from_le_bytes([batch.data[i + 1], batch.data[i + 2]]));
+                }
+            }
+        })
+        .await;
+        shutdown.store(true, Ordering::Release);
+        drop(batches);
+        worker.await.unwrap();
+        result.unwrap();
+        assert_eq!(got, seq);
+    }
+
+    #[tokio::test]
+    async fn full_bounded_handoff_preserves_reliable_and_terminal_packets() {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client = crate::tests::test_client(1, server.local_addr().unwrap()).await;
         let (sender, mut receiver) = mpsc::channel(1);
-        let reliable_channel =
+        let channel =
             DeliveryMethod::channel_id(channels::AUTH_IDENTITY, DeliveryMethod::ReliableOrdered);
-        let packet = [PacketProperty::Channeled as u8, 0, 0, reliable_channel];
-
-        assert!(shared_receiver_process_raw(&client, &packet));
-        assert!(enqueue_shared_receive_batch(
-            &sender,
-            SharedReceiveBatch {
-                data: packet.to_vec(),
-                packets: vec![SharedReceivePacket {
-                    index: client.index,
-                    fd: client.socket.as_raw_fd(),
-                    client: Arc::downgrade(&client),
-                    offset: 0,
-                    len: packet.len(),
-                }],
-            },
-        ));
-        let queued = receiver.recv().await.unwrap();
-        assert_eq!(queued.data, packet);
-
-        // Refill the one-slot queue before the overflow attempt. The discarded
-        // reliable packet must remain unacknowledged so the server can retransmit it.
-        assert!(enqueue_shared_receive_batch(
-            &sender,
-            SharedReceiveBatch {
-                data: packet.to_vec(),
-                packets: vec![SharedReceivePacket {
-                    index: client.index,
-                    fd: client.socket.as_raw_fd(),
-                    client: Arc::downgrade(&client),
-                    offset: 0,
-                    len: packet.len(),
-                }],
-            },
-        ));
-        assert!(enqueue_shared_receive_batch(
-            &sender,
-            SharedReceiveBatch {
-                data: packet.to_vec(),
-                packets: vec![SharedReceivePacket {
-                    index: client.index,
-                    fd: client.socket.as_raw_fd(),
-                    client: Arc::downgrade(&client),
-                    offset: 0,
-                    len: packet.len(),
-                }],
-            },
-        ));
-        assert_eq!(client.packet_diagnostics.snapshot()[5], 1);
-        assert!(!client.ack_pending.load(Ordering::Relaxed));
-        assert!(client
-            .reliable_receive_state()
-            .unwrap()
-            .ack_window(reliable_channel)
-            .is_none());
-        assert_eq!(receiver.recv().await.unwrap().data, packet);
-
+        let packet = [PacketProperty::Channeled as u8, 0, 0, channel];
         let make_batch = |bytes: &[u8]| SharedReceiveBatch {
             data: bytes.to_vec(),
             packets: vec![SharedReceivePacket {
@@ -801,16 +899,25 @@ mod shared_handoff_tests {
             }],
         };
         assert!(enqueue_shared_receive_batch(&sender, make_batch(&packet)));
+        let reliable_sender = sender.clone();
+        let second = [PacketProperty::Channeled as u8, 1, 0, channel];
+        let reliable_batch = make_batch(&second);
+        let send = tokio::task::spawn_blocking(move || {
+            enqueue_shared_receive_batch(&reliable_sender, reliable_batch)
+        });
+        assert_eq!(receiver.recv().await.unwrap().data, packet);
+        assert!(send.await.unwrap());
+        assert!(!client.ack_pending.load(Ordering::Relaxed));
         let disconnect = [PacketProperty::Disconnect as u8];
         let control_sender = sender.clone();
         let control_batch = make_batch(&disconnect);
         let control_send = tokio::task::spawn_blocking(move || {
             enqueue_shared_receive_batch(&control_sender, control_batch)
         });
-        assert_eq!(receiver.recv().await.unwrap().data, packet);
+        assert_eq!(receiver.recv().await.unwrap().data, second);
         assert!(control_send.await.unwrap());
         assert_eq!(receiver.recv().await.unwrap().data, disconnect);
-        assert_eq!(client.packet_diagnostics.snapshot()[5], 1);
+        assert_eq!(client.packet_diagnostics.snapshot()[5], 0);
     }
 
     #[tokio::test]

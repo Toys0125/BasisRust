@@ -1,4 +1,12 @@
+mod datagram_batch;
 mod pre_auth;
+mod reliable_send;
+#[cfg(test)]
+use reliable_send::record_pending_reliable;
+use reliable_send::{
+    dequeue_reliable_window, enqueue_reliable_batch, enqueue_reliable_payload,
+    is_reliable_delivery, record_pending_reliable_at_generation, reliable_window_capacity,
+};
 mod sealed_inbound;
 
 #[cfg(test)]
@@ -8,6 +16,7 @@ mod nat_tests;
 
 use basis_protocol::{
     channels,
+    config::ServerConfig,
     io::NetWriter,
     server_info::{
         parse_server_info_query_nonce, ServerInfoResponse, SERVER_INFO_MIN_REQUEST_BYTES,
@@ -244,7 +253,6 @@ const RELIABLE_DISPATCH_INTERVAL: Duration = Duration::from_millis(2);
 /// reliable packet is only declared late after 150 ms anyway, and pings go out every 1500 ms.
 const RELIABLE_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(150);
 const RELIABLE_RETRANSMIT_AFTER: Duration = Duration::from_millis(150);
-const PEER_PING_INTERVAL: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Error)]
 pub enum TransportError {
@@ -252,6 +260,8 @@ pub enum TransportError {
     Write(#[from] basis_protocol::io::NetWriteError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("packet exceeds fixed MTU for its delivery method")]
+    PacketTooLarge,
     #[error("event channel closed")]
     EventChannelClosed,
     #[error("peer ID namespace exhausted")]
@@ -629,11 +639,13 @@ struct PeerState {
     /// Both producers share `reliable_send_turn`; a blocked retry skips batch construction, so
     /// this holds at most one batch, bounded by MAX_PENDING_RELIABLE_PER_PEER reliable packets
     /// plus dirty ACKs for at most 256 channel IDs.
-    pending_datagrams: parking_lot::Mutex<VecDeque<Vec<u8>>>,
+    pending_datagrams: parking_lot::Mutex<VecDeque<StagedDatagram>>,
     pending_datagram_bytes: AtomicUsize,
     /// The dispatcher and retransmit loop share one peer send queue. A nonblocking try-lock
     /// gives one loop exclusive ownership for a peer turn without making either loop wait.
     reliable_send_turn: parking_lot::Mutex<()>,
+    /// Serializes reliable admission with completion-fence snapshots.
+    admitted_generation: AtomicU64,
     outgoing_reliable: parking_lot::Mutex<HashMap<u8, VecDeque<OutgoingReliable>>>,
     queued_reliable_bytes: AtomicUsize,
     queued_reliable_packets: AtomicUsize,
@@ -1013,12 +1025,14 @@ impl Drop for OrderedReceiveGuard<'_> {
 #[derive(Debug, Clone)]
 struct PendingReliable {
     sequence: u16,
+    completion_generation: u64,
     bytes: Vec<u8>,
     last_sent: Instant,
 }
 
 #[derive(Debug, Clone)]
 struct OutgoingReliable {
+    completion_generation: u64,
     payload: Vec<u8>,
     fragment: Option<ReliableFragment>,
 }
@@ -1532,6 +1546,11 @@ impl OrderedReceiveState {
 
 #[derive(Clone)]
 pub struct TransportHandle {
+    ping_interval: Duration,
+    disconnect_timeout: Duration,
+    initial_mtu: usize,
+    fixed_mtu: bool,
+    discover_mtu: bool,
     socket: Arc<UdpSocket>,
     synchronous_sender: Option<Arc<std::net::UdpSocket>>,
     peers: Arc<DashMap<PeerId, Arc<PeerState>>>,
@@ -1541,6 +1560,7 @@ pub struct TransportHandle {
     peer_allocation: Arc<parking_lot::Mutex<()>>,
     allocated_peer_ids: Arc<parking_lot::Mutex<HashSet<PeerId>>>,
     next_peer_id: Arc<AtomicU16>,
+    timeout_scan_end: Arc<AtomicUsize>,
     reusable_peer_ids: Arc<parking_lot::Mutex<VecDeque<PeerId>>>,
     retired_peer_ids: Arc<parking_lot::Mutex<HashSet<PeerId>>>,
     shutdown: Arc<AtomicBool>,
@@ -1574,6 +1594,11 @@ pub struct PeerSession {
 }
 
 impl PeerSession {
+    /// Configured or negotiated datagram size for this connection.
+    pub fn mtu(&self) -> usize {
+        self.state.confirmed_mtu.load(Ordering::Relaxed)
+    }
+
     pub fn same_connection(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.state, &other.state)
     }
@@ -1612,27 +1637,88 @@ impl TransportHandle {
         enable_statistics: bool,
         enable_extended_statistics: bool,
     ) -> Result<(Self, mpsc::Receiver<ServerEvent>)> {
-        let (handle, _tx, events) = Self::bind_with_options(
+        Self::bind_configured(
             addr,
+            &ServerConfig::default(),
             enable_statistics,
             enable_extended_statistics,
+        )
+        .await
+    }
+
+    pub async fn bind_with_server_config(
+        addr: SocketAddr,
+        config: &ServerConfig,
+    ) -> Result<(Self, mpsc::Receiver<ServerEvent>)> {
+        Self::bind_configured(
+            addr,
+            config,
+            config.enable_statistics || config.health_include_extended_metrics,
+            config.health_include_extended_metrics,
+        )
+        .await
+    }
+
+    async fn bind_configured(
+        addr: SocketAddr,
+        config: &ServerConfig,
+        statistics: bool,
+        extended: bool,
+    ) -> Result<(Self, mpsc::Receiver<ServerEvent>)> {
+        let (handle, _, events) = Self::bind_configured_options(
+            addr,
+            statistics,
+            extended,
             262_144,
             udp_receive_worker_count(),
+            config,
         )
         .await?;
         Ok((handle, events))
     }
 
+    #[cfg(test)]
     async fn bind_with_options(
+        addr: SocketAddr,
+        statistics: bool,
+        extended: bool,
+        capacity: usize,
+        workers: usize,
+    ) -> Result<(Self, mpsc::Sender<ServerEvent>, mpsc::Receiver<ServerEvent>)> {
+        Self::bind_configured_options(
+            addr,
+            statistics,
+            extended,
+            capacity,
+            workers,
+            &ServerConfig::default(),
+        )
+        .await
+    }
+
+    async fn bind_configured_options(
         addr: SocketAddr,
         enable_statistics: bool,
         enable_extended_statistics: bool,
         event_capacity: usize,
         receive_workers: usize,
+        config: &ServerConfig,
     ) -> Result<(Self, mpsc::Sender<ServerEvent>, mpsc::Receiver<ServerEvent>)> {
+        config
+            .validate_transport()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let socket = Arc::new(bind_udp_socket(addr)?);
         let (tx, rx) = mpsc::channel(event_capacity);
         let handle = Self {
+            ping_interval: Duration::from_millis(config.ping_interval as u64),
+            disconnect_timeout: Duration::from_millis(config.disconnect_timeout as u64),
+            initial_mtu: if config.mtu_override > 0 {
+                config.mtu_override as usize
+            } else {
+                LITENETLIB_INITIAL_MTU
+            },
+            fixed_mtu: config.mtu_override > 0,
+            discover_mtu: config.mtu_discovery && config.mtu_override == 0,
             socket: socket.clone(),
             synchronous_sender: None,
             peers: Arc::new(DashMap::new()),
@@ -1642,6 +1728,7 @@ impl TransportHandle {
             peer_allocation: Arc::new(parking_lot::Mutex::new(())),
             allocated_peer_ids: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             next_peer_id: Arc::new(AtomicU16::new(0)),
+            timeout_scan_end: Arc::new(AtomicUsize::new(0)),
             reusable_peer_ids: Arc::new(parking_lot::Mutex::new(VecDeque::new())),
             retired_peer_ids: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -1906,13 +1993,12 @@ impl TransportHandle {
         self.peers.len()
     }
 
-    /// The outbound datagram size confirmed for this peer. Until an exact MTU probe reply,
-    /// retain the transport's previous 1200-byte packing limit.
+    /// Configured or negotiated outbound datagram size for this peer.
     pub fn peer_mtu(&self, peer: PeerId) -> usize {
         self.peers
             .get(&peer)
             .map(|state| state.confirmed_mtu.load(Ordering::Relaxed))
-            .unwrap_or(MAX_MERGED_PACKET_SIZE)
+            .unwrap_or(self.initial_mtu)
     }
 
     pub fn shutdown(&self) {
@@ -2246,6 +2332,8 @@ impl TransportHandle {
                 return Err(TransportError::StaleAdmission);
             }
             let id = self.allocate_peer_id()?;
+            self.timeout_scan_end
+                .fetch_max(usize::from(id) + 1, Ordering::Relaxed);
             let state = Arc::new(PeerState {
                 id,
                 addr: request.remote_addr,
@@ -2275,12 +2363,13 @@ impl TransportHandle {
                 pending_datagrams: parking_lot::Mutex::new(VecDeque::new()),
                 pending_datagram_bytes: AtomicUsize::new(0),
                 reliable_send_turn: parking_lot::Mutex::new(()),
+                admitted_generation: AtomicU64::new(0),
                 outgoing_reliable: parking_lot::Mutex::new(HashMap::new()),
                 queued_reliable_bytes: AtomicUsize::new(0),
                 queued_reliable_packets: AtomicUsize::new(0),
                 outgoing_acks: parking_lot::Mutex::new(HashMap::new()),
                 reliable_active: AtomicBool::new(false),
-                confirmed_mtu: AtomicUsize::new(MAX_MERGED_PACKET_SIZE),
+                confirmed_mtu: AtomicUsize::new(self.initial_mtu),
                 mtu_probe: parking_lot::Mutex::new(MtuProbeState::new(Instant::now())),
             });
             self.by_addr.insert(request.remote_addr, id);
@@ -2408,6 +2497,20 @@ impl TransportHandle {
         }
     }
 
+    fn validate_fixed_mtu(&self, delivery: DeliveryMethod, payload_len: usize) -> Result<()> {
+        let header = match delivery {
+            DeliveryMethod::ReliableOrdered | DeliveryMethod::ReliableUnordered => return Ok(()),
+            DeliveryMethod::Unreliable => 2,
+            DeliveryMethod::Sequenced | DeliveryMethod::ReliableSequenced => {
+                LITENETLIB_CHANNELED_HEADER_SIZE
+            }
+        };
+        if payload_len > self.initial_mtu - header {
+            return Err(TransportError::PacketTooLarge);
+        }
+        Ok(())
+    }
+
     pub async fn send(
         &self,
         peer: PeerId,
@@ -2418,24 +2521,16 @@ impl TransportHandle {
         let Some(state) = self.peers.get(&peer).map(|p| p.clone()) else {
             return Ok(());
         };
+        if self.fixed_mtu {
+            self.validate_fixed_mtu(delivery, payload.len())?;
+        }
         if is_reliable_delivery(delivery) {
             return enqueue_reliable_payload(&state, channel, delivery, payload)
                 .then_some(())
                 .ok_or(TransportError::ReliableQueueFull);
         }
         let built = build_outbound_packet(&state, channel, delivery, payload);
-        if let Some((channel_id, sequence)) = built.reliable_key {
-            // A retained copy is required for retransmit, so this path still copies once.
-            if !record_pending_reliable(
-                &state,
-                channel_id,
-                sequence,
-                built.bytes.clone(),
-                Some(&self.stats),
-            ) {
-                return Err(TransportError::ReliableQueueFull);
-            }
-        }
+        debug_assert!(built.reliable_key.is_none());
         self.send_raw_to(&built.bytes, state.addr).await?;
         Ok(())
     }
@@ -2457,48 +2552,18 @@ impl TransportHandle {
             return Ok(());
         }
         let state = &session.state;
+        if self.fixed_mtu {
+            self.validate_fixed_mtu(delivery, payload.len())?;
+        }
         if is_reliable_delivery(delivery) {
             return enqueue_reliable_payload(state, channel, delivery, payload)
                 .then_some(())
                 .ok_or(TransportError::ReliableQueueFull);
         }
         let built = build_outbound_packet(state, channel, delivery, payload);
-        if let Some((channel_id, sequence)) = built.reliable_key {
-            if !record_pending_reliable(
-                state,
-                channel_id,
-                sequence,
-                built.bytes.clone(),
-                Some(&self.stats),
-            ) {
-                return Err(TransportError::ReliableQueueFull);
-            }
-        }
+        debug_assert!(built.reliable_key.is_none());
         self.send_raw_to(&built.bytes, state.addr).await?;
         Ok(())
-    }
-
-    /// Queue reliable ordered data synchronously for a captured connection.
-    /// Callers can hold a payload lifetime guard through admission so that a
-    /// concurrent cancellation cannot overtake this send.
-    pub fn queue_reliable_ordered_session(
-        &self,
-        session: &PeerSession,
-        channel: u8,
-        payload: &[u8],
-    ) -> bool {
-        let Some(_lease) = session.try_read_lease() else {
-            return false;
-        };
-        if !self.is_current_session(session) {
-            return false;
-        }
-        enqueue_reliable_payload(
-            &session.state,
-            channel,
-            DeliveryMethod::ReliableOrdered,
-            payload,
-        )
     }
 
     pub async fn send_many(
@@ -2537,6 +2602,11 @@ impl TransportHandle {
             return Ok(0);
         };
 
+        if self.fixed_mtu {
+            for (_, delivery, payload) in packets {
+                self.validate_fixed_mtu(*delivery, payload.len())?;
+            }
+        }
         let reliable_batch = packets
             .iter()
             .filter(|(_, delivery, _)| is_reliable_delivery(*delivery))
@@ -2552,24 +2622,17 @@ impl TransportHandle {
                 continue;
             }
             let built = build_outbound_packet(&state, *channel, *delivery, payload.as_ref());
-            if let Some((channel_id, sequence)) = built.reliable_key {
-                if !record_pending_reliable(
-                    &state,
-                    channel_id,
-                    sequence,
-                    built.bytes.clone(),
-                    Some(&self.stats),
-                ) {
-                    return Err(TransportError::ReliableQueueFull);
-                }
-            }
+            debug_assert!(built.reliable_key.is_none());
             outbound.push(built.bytes);
         }
 
         let mut sent = 0usize;
-        for packet in
-            build_send_datagrams(state.connection_number, self.compact_merge_send(), outbound)
-        {
+        for packet in build_send_datagrams(
+            state.connection_number,
+            state.confirmed_mtu.load(Ordering::Relaxed),
+            self.compact_merge_send(),
+            outbound,
+        ) {
             if self.try_send_non_reliable_raw_to(&packet, state.addr)? {
                 sent += 1;
             }
@@ -2609,6 +2672,11 @@ impl TransportHandle {
             return Ok(0);
         }
         let state = &session.state;
+        if self.fixed_mtu {
+            for packet in packets {
+                self.validate_fixed_mtu(DeliveryMethod::Unreliable, packet.payload().len())?;
+            }
+        }
 
         if packets.len() == 1 {
             let payload = packets[0].payload();
@@ -2625,7 +2693,7 @@ impl TransportHandle {
             return self.try_send_many_unreliable_merged_packets(state, packets);
         }
 
-        let mut sent = 0usize;
+        let mut batch = datagram_batch::DatagramBatch::new(self, state.addr, packets.len());
         let mtu = state.confirmed_mtu.load(Ordering::Relaxed);
         let mut current = Vec::with_capacity(mtu);
         current.push(PacketProperty::CompactMerged as u8 | (state.connection_number << 5));
@@ -2640,25 +2708,19 @@ impl TransportHandle {
             let compact_eligible =
                 channel & !COMPACT_CHANNEL_MASK == 0 && payload.len() <= u16::MAX as usize;
             if !compact_eligible {
-                if self.flush_compact_current(state, &mut current, current_count)? {
-                    sent += 1;
-                }
+                self.flush_compact_current(state, &mut current, current_count, &mut batch)?;
                 current_count = 0;
                 let mut bare = Vec::with_capacity(payload.len() + 2);
                 bare.push(PacketProperty::Unreliable as u8 | (state.connection_number << 5));
                 bare.push(channel);
                 extend_payload_with_patch(&mut bare, payload, packet.interval_patch());
-                if self.try_send_non_reliable_raw_to(&bare, state.addr)? {
-                    sent += 1;
-                }
+                batch.push(&bare)?;
                 continue;
             }
 
             let framed_len = compact_entry_header_len(payload.len()) + payload.len();
             if current_count > 0 && current.len() + framed_len > mtu {
-                if self.flush_compact_current(state, &mut current, current_count)? {
-                    sent += 1;
-                }
+                self.flush_compact_current(state, &mut current, current_count, &mut batch)?;
                 current_count = 0;
             }
 
@@ -2667,9 +2729,7 @@ impl TransportHandle {
                 oversized.push(PacketProperty::Unreliable as u8 | (state.connection_number << 5));
                 oversized.push(channel);
                 extend_payload_with_patch(&mut oversized, payload, packet.interval_patch());
-                if self.try_send_non_reliable_raw_to(&oversized, state.addr)? {
-                    sent += 1;
-                }
+                batch.push(&oversized)?;
                 continue;
             }
 
@@ -2678,10 +2738,8 @@ impl TransportHandle {
             current_count += 1;
         }
 
-        if self.flush_compact_current(state, &mut current, current_count)? {
-            sent += 1;
-        }
-        Ok(sent)
+        self.flush_compact_current(state, &mut current, current_count, &mut batch)?;
+        batch.finish()
     }
 
     /// Classic LiteNetLib Merged variant of the unreliable fast path, used
@@ -2739,29 +2797,36 @@ impl TransportHandle {
     /// A lone entry is rewritten to a bare `Unreliable` packet — mirroring
     /// `build_compact_merged_datagrams` and BasisVR `SendMerged` — since a
     /// single-entry wrapper costs framing bytes and a parse step while
-    /// saving nothing. The interval patch is already baked into the buffered
-    /// bytes, so the existing single-entry decoder reconstructs the packet
-    /// exactly. Returns whether a datagram was sent.
+    /// saving nothing. Both forms borrow the accumulator for the synchronous send.
     fn flush_compact_current(
         &self,
         state: &PeerState,
         current: &mut Vec<u8>,
         current_count: usize,
-    ) -> Result<bool> {
+        batch: &mut datagram_batch::DatagramBatch,
+    ) -> Result<()> {
         if current_count == 0 {
-            return Ok(false);
+            return Ok(());
         }
-        // The hot path never emits RAW entries, so the single-entry decode
-        // below always succeeds; on any surprise it returns the wrapped
-        // bytes, which remain valid wire format.
         let packet = if current_count == 1 {
-            unpack_single_compact_packet(current)
+            // The ordinary two-byte header fits in the framing bytes immediately
+            // before the payload, for either length encoding.
+            let tag = current[1];
+            let start = if tag & COMPACT_LONG_LENGTH_FLAG == 0 {
+                1
+            } else {
+                2
+            };
+            current[start] = PacketProperty::Unreliable as u8 | (state.connection_number << 5);
+            current[start + 1] = tag & COMPACT_CHANNEL_MASK;
+            &current[start..]
         } else {
-            std::mem::replace(current, Vec::with_capacity(current.capacity()))
+            &current[..]
         };
+        batch.push(packet)?;
         current.clear();
         current.push(PacketProperty::CompactMerged as u8 | (state.connection_number << 5));
-        self.try_send_non_reliable_raw_to(&packet, state.addr)
+        Ok(())
     }
 
     pub async fn send_many_slices(
@@ -2776,6 +2841,11 @@ impl TransportHandle {
             return Ok(());
         };
 
+        if self.fixed_mtu {
+            for (_, delivery, payload) in packets {
+                self.validate_fixed_mtu(*delivery, payload.len())?;
+            }
+        }
         let reliable_batch = packets
             .iter()
             .filter(|(_, delivery, _)| is_reliable_delivery(*delivery))
@@ -2791,23 +2861,16 @@ impl TransportHandle {
                 continue;
             }
             let built = build_outbound_packet(&state, *channel, *delivery, payload);
-            if let Some((channel_id, sequence)) = built.reliable_key {
-                if !record_pending_reliable(
-                    &state,
-                    channel_id,
-                    sequence,
-                    built.bytes.clone(),
-                    Some(&self.stats),
-                ) {
-                    return Err(TransportError::ReliableQueueFull);
-                }
-            }
+            debug_assert!(built.reliable_key.is_none());
             outbound.push(built.bytes);
         }
 
-        for packet in
-            build_send_datagrams(state.connection_number, self.compact_merge_send(), outbound)
-        {
+        for packet in build_send_datagrams(
+            state.connection_number,
+            state.confirmed_mtu.load(Ordering::Relaxed),
+            self.compact_merge_send(),
+            outbound,
+        ) {
             self.send_raw_to(&packet, state.addr).await?;
         }
         Ok(())
@@ -2961,185 +3024,6 @@ impl TransportHandle {
     }
 }
 
-/// Record a freshly built reliable packet as in-flight. The built bytes are moved, not cloned:
-/// the merged datagram is assembled from this copy, so cloning here doubled both the
-/// allocation count and the memcpy volume on the reliable path.
-fn record_pending_reliable(
-    state: &PeerState,
-    channel_id: u8,
-    sequence: u16,
-    bytes: Vec<u8>,
-    stats: Option<&TransportStats>,
-) -> bool {
-    let mut pending = state.pending_reliable.lock();
-    if state.pending_total.load(Ordering::Relaxed) >= MAX_PENDING_RELIABLE_PER_PEER {
-        // Never evict an unacknowledged packet to make room. Its sequence anchors the
-        // receiver's send window; silently deleting it can permanently stall that channel.
-        return false;
-    }
-    pending
-        .entry(channel_id)
-        .or_default()
-        .push_back(PendingReliable {
-            sequence,
-            bytes,
-            last_sent: Instant::now(),
-        });
-    state.pending_total.fetch_add(1, Ordering::Relaxed);
-    drop(pending);
-    if let Some(stats) = stats.filter(|stats| stats.extended_enabled.load(Ordering::Relaxed)) {
-        stats.reliable_window_fills.fetch_add(1, Ordering::Relaxed);
-    }
-    state.reliable_active.store(true, Ordering::Release);
-    true
-}
-
-fn is_reliable_delivery(delivery: DeliveryMethod) -> bool {
-    matches!(
-        delivery,
-        DeliveryMethod::ReliableUnordered
-            | DeliveryMethod::ReliableOrdered
-            | DeliveryMethod::ReliableSequenced
-    )
-}
-
-/// Number of new sequence values that fit before the LiteNetLib send-window span reaches 128.
-/// The oldest unacknowledged packet, not the number of outstanding packets, anchors the window:
-/// an ACK for sequence 1 cannot make room for sequence 128 while sequence 0 is still missing.
-fn reliable_window_capacity(next_sequence: u16, oldest_unacked: Option<u16>) -> usize {
-    let window_start = oldest_unacked.unwrap_or(next_sequence);
-    let span = relative_sequence(next_sequence, window_start);
-    if !(0..=DEFAULT_WINDOW_SIZE as i32).contains(&span) {
-        return 0;
-    }
-    DEFAULT_WINDOW_SIZE - span as usize
-}
-
-fn dequeue_reliable_window(
-    next_sequence: u16,
-    pending: &VecDeque<PendingReliable>,
-    outgoing: &mut VecDeque<OutgoingReliable>,
-    max_count: usize,
-) -> Vec<OutgoingReliable> {
-    let capacity =
-        reliable_window_capacity(next_sequence, pending.front().map(|item| item.sequence));
-    let count = capacity.min(outgoing.len()).min(max_count);
-    (0..count).filter_map(|_| outgoing.pop_front()).collect()
-}
-
-/// Payloads beyond the LiteNetLib fragment limit never occur on a healthy peer, so the drop
-/// log stays out of the reliable enqueue path.
-#[cold]
-fn cold_drop_oversized_reliable(total_fragments: usize) {
-    warn!(
-        "dropping reliable payload requiring {total_fragments} fragments; transport limit is {}",
-        MAX_INCOMING_FRAGMENT_PARTS
-    );
-}
-
-fn enqueue_reliable_payload(
-    state: &PeerState,
-    channel: u8,
-    delivery: DeliveryMethod,
-    payload: &[u8],
-) -> bool {
-    enqueue_reliable_batch(state, &[(channel, delivery, payload)])
-}
-
-/// Reserve both queue budgets for an entire same-peer reliable batch before publishing any
-/// payload or fragment. `outgoing_reliable` serializes the check-and-reserve with other
-/// producers, so a rejected batch leaves queue contents, counters, and fragment IDs untouched.
-fn enqueue_reliable_batch(state: &PeerState, packets: &[(u8, DeliveryMethod, &[u8])]) -> bool {
-    if packets.is_empty() {
-        return true;
-    }
-
-    let mut plan = Vec::with_capacity(packets.len());
-    let mut batch_bytes = 0usize;
-    let mut batch_packets = 0usize;
-    for &(channel, delivery, payload) in packets {
-        if !is_reliable_delivery(delivery) || payload.len() > MAX_QUEUED_RELIABLE_BYTES_PER_PEER {
-            return false;
-        }
-        let fragmented = payload.len() + LITENETLIB_CHANNELED_HEADER_SIZE > LITENETLIB_INITIAL_MTU
-            && matches!(
-                delivery,
-                DeliveryMethod::ReliableOrdered | DeliveryMethod::ReliableUnordered
-            );
-        let fragment_count = if fragmented {
-            payload.len().div_ceil(RELIABLE_FRAGMENT_PAYLOAD_SIZE)
-        } else {
-            1
-        };
-        if fragmented
-            && (payload.len() > MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES
-                || fragment_count > MAX_INCOMING_FRAGMENT_PARTS)
-        {
-            cold_drop_oversized_reliable(fragment_count);
-            return false;
-        }
-        batch_bytes = batch_bytes.saturating_add(payload.len());
-        batch_packets = batch_packets.saturating_add(fragment_count);
-        plan.push((
-            DeliveryMethod::channel_id(channel, delivery),
-            payload,
-            fragmented,
-            fragment_count,
-        ));
-    }
-    if batch_bytes > MAX_QUEUED_RELIABLE_BYTES_PER_PEER {
-        return false;
-    }
-
-    let mut outgoing = state.outgoing_reliable.lock();
-    if state
-        .queued_reliable_bytes
-        .load(Ordering::Relaxed)
-        .saturating_add(batch_bytes)
-        > MAX_QUEUED_RELIABLE_BYTES_PER_PEER
-        || state
-            .queued_reliable_packets
-            .load(Ordering::Relaxed)
-            .saturating_add(batch_packets)
-            > MAX_QUEUED_RELIABLE_PACKETS_PER_PEER
-    {
-        return false;
-    }
-
-    for (channel_id, payload, fragmented, fragment_count) in plan {
-        let queue = outgoing.entry(channel_id).or_default();
-        if !fragmented {
-            queue.push_back(OutgoingReliable {
-                payload: payload.to_vec(),
-                fragment: None,
-            });
-            continue;
-        }
-        let fragment_id = state
-            .next_fragment_id
-            .fetch_add(1, Ordering::SeqCst)
-            .wrapping_add(1);
-        for (part, chunk) in payload.chunks(RELIABLE_FRAGMENT_PAYLOAD_SIZE).enumerate() {
-            queue.push_back(OutgoingReliable {
-                payload: chunk.to_vec(),
-                fragment: Some(ReliableFragment {
-                    id: fragment_id,
-                    part: part as u16,
-                    total: fragment_count as u16,
-                }),
-            });
-        }
-    }
-    state
-        .queued_reliable_bytes
-        .fetch_add(batch_bytes, Ordering::Relaxed);
-    state
-        .queued_reliable_packets
-        .fetch_add(batch_packets, Ordering::Relaxed);
-    state.reliable_active.store(true, Ordering::Release);
-    true
-}
-
 fn build_queued_reliable_packet(
     state: &PeerState,
     channel_id: u8,
@@ -3171,42 +3055,47 @@ fn build_queued_reliable_packet(
     writer.put_bytes(&outgoing.payload);
     BuiltPacket {
         bytes: writer.into_vec(),
+        completion_generation: outgoing.completion_generation,
         sequence,
         reliable_key: Some((channel_id, sequence)),
     }
 }
 
-fn build_merged_datagrams(connection_number: u8, packets: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+fn build_merged_datagrams(
+    connection_number: u8,
+    mtu: usize,
+    packets: Vec<Vec<u8>>,
+) -> Vec<Vec<u8>> {
     if packets.len() <= 1 {
         return packets;
     }
 
     let mut datagrams = Vec::new();
-    let mut current = Vec::with_capacity(MAX_MERGED_PACKET_SIZE);
+    let mut current = Vec::with_capacity(mtu);
     let mut current_count = 0usize;
     current.push(PacketProperty::Merged as u8 | (connection_number << 5));
 
     for packet in packets {
         let framed_len = 2 + packet.len();
-        if current_count > 0 && current.len() + framed_len > MAX_MERGED_PACKET_SIZE {
+        if current_count > 0 && current.len() + framed_len > mtu {
             if current_count == 1 {
                 datagrams.push(unpack_single_merged_packet(&current));
             } else {
                 datagrams.push(current);
             }
-            current = Vec::with_capacity(MAX_MERGED_PACKET_SIZE);
+            current = Vec::with_capacity(mtu);
             current.push(PacketProperty::Merged as u8 | (connection_number << 5));
             current_count = 0;
         }
 
-        if framed_len + 1 > MAX_MERGED_PACKET_SIZE {
+        if framed_len + 1 > mtu {
             if current_count > 0 {
                 if current_count == 1 {
                     datagrams.push(unpack_single_merged_packet(&current));
                 } else {
                     datagrams.push(current);
                 }
-                current = Vec::with_capacity(MAX_MERGED_PACKET_SIZE);
+                current = Vec::with_capacity(mtu);
                 current.push(PacketProperty::Merged as u8 | (connection_number << 5));
                 current_count = 0;
             }
@@ -3474,6 +3363,7 @@ fn compact_single_entry(compact: &[u8]) -> Option<Vec<u8>> {
 /// through unwrapped either way.
 fn build_send_datagrams(
     connection_number: u8,
+    mtu: usize,
     compact_send: bool,
     packets: Vec<Vec<u8>>,
 ) -> Vec<Vec<u8>> {
@@ -3485,9 +3375,9 @@ fn build_send_datagrams(
             compact_unreliable_entry(packet).is_some() || compact_raw_entry(packet).is_some()
         });
     if all_compact {
-        build_compact_merged_datagrams(connection_number, MAX_MERGED_PACKET_SIZE, packets)
+        build_compact_merged_datagrams(connection_number, mtu, packets)
     } else {
-        build_merged_datagrams(connection_number, packets)
+        build_merged_datagrams(connection_number, mtu, packets)
     }
 }
 
@@ -3562,16 +3452,67 @@ async fn process_packet(
     remote_addr: SocketAddr,
     bytes: &[u8],
 ) -> Result<()> {
-    process_packet_for_peer(handle, tx, remote_addr, bytes, None).await
+    if dispatch_server_info(handle, tx, remote_addr, bytes).await? {
+        return Ok(());
+    }
+
+    let Some(header) = bytes.first().copied() else {
+        return Ok(());
+    };
+    let connection_number = (header & 0x60) >> 5;
+    let Some(property) = PacketProperty::from_byte(header) else {
+        cold_unknown_property(header);
+        return Ok(());
+    };
+    let active_peer = if requires_connection(property) {
+        let Some(peer_id) = handle.by_addr.get(&remote_addr).map(|peer| *peer) else {
+            return Ok(());
+        };
+        let Some(peer) = handle.peers.get(&peer_id).map(|peer| peer.clone()) else {
+            return Ok(());
+        };
+        if !matches_connection(handle, &peer, connection_number) {
+            return Ok(());
+        }
+        Some(peer)
+    } else {
+        None
+    };
+
+    let opened = match active_peer.as_ref() {
+        Some(peer) => peer.inbound_seal.lock().open(bytes),
+        None => Some(std::borrow::Cow::Borrowed(bytes)),
+    };
+    let Some(bytes) = opened else { return Ok(()) };
+    match (property, active_peer.as_ref()) {
+        (PacketProperty::Merged, Some(peer)) => {
+            process_merged_packet(handle, tx, remote_addr, &bytes, peer).await
+        }
+        (PacketProperty::CompactMerged, Some(peer)) => {
+            process_compact_merged_packet(handle, tx, remote_addr, connection_number, &bytes, peer)
+                .await
+        }
+        _ => {
+            dispatch_wire_frame(
+                handle,
+                tx,
+                remote_addr,
+                &bytes,
+                property,
+                connection_number,
+                active_peer.as_ref(),
+            )
+            .await
+        }
+    }
 }
 
-async fn process_packet_for_peer(
+async fn dispatch_server_info(
     handle: &TransportHandle,
     tx: &mpsc::Sender<ServerEvent>,
     remote_addr: SocketAddr,
     bytes: &[u8],
-    expected_peer: Option<&Arc<PeerState>>,
-) -> Result<()> {
+) -> Result<bool> {
     if let Some(server_info_payload) = server_info_payload(bytes) {
         if server_info_payload.len() >= SERVER_INFO_MIN_REQUEST_BYTES {
             if !handle.pre_auth_limiter.lock().allow(
@@ -3579,7 +3520,7 @@ async fn process_packet_for_peer(
                 pre_auth::Kind::Info,
                 Instant::now(),
             ) {
-                return Ok(());
+                return Ok(true);
             }
             enqueue_pre_auth_event(
                 tx,
@@ -3591,19 +3532,15 @@ async fn process_packet_for_peer(
             )
             .await
             .map_err(|_| TransportError::EventChannelClosed)?;
-            return Ok(());
+            return Ok(true);
         }
     }
 
-    let Some(header) = bytes.first().copied() else {
-        return Ok(());
-    };
-    let connection_number = (header & 0x60) >> 5;
-    let Some(property) = PacketProperty::from_byte(header) else {
-        cold_unknown_property(header);
-        return Ok(());
-    };
-    let active_peer = if matches!(
+    Ok(false)
+}
+
+fn requires_connection(property: PacketProperty) -> bool {
+    matches!(
         property,
         PacketProperty::Ack
             | PacketProperty::Ping
@@ -3615,47 +3552,29 @@ async fn process_packet_for_peer(
             | PacketProperty::CompactMerged
             | PacketProperty::Channeled
             | PacketProperty::Unreliable
-    ) {
-        let Some(peer_id) = handle.by_addr.get(&remote_addr).map(|peer| *peer) else {
-            return Ok(());
-        };
-        let Some(peer) = handle.peers.get(&peer_id).map(|peer| peer.clone()) else {
-            return Ok(());
-        };
-        if expected_peer.is_some_and(|expected| !Arc::ptr_eq(expected, &peer)) {
-            return Ok(());
-        }
-        // LiteNetLib's two-bit connection number rejects delayed datagrams from a
-        // replaced connection before touching its state or dispatching its payload.
-        // A stale number can alias again after four connection allocations; this limit
-        // is inherent in the wire header and cannot distinguish older generations.
-        if peer.connection_number != connection_number {
-            #[cfg(test)]
-            handle
-                .test_stale_connection_count
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(());
-        }
-        Some((peer_id, peer))
-    } else {
-        None
-    };
+    )
+}
 
-    // The per-peer packet layer applies to the whole UDP datagram, not the
-    // logical packets recursively unpacked from Merged / CompactMerged.
-    let opened = if expected_peer.is_none() {
-        match active_peer.as_ref() {
-            Some((_, peer)) => peer.inbound_seal.lock().open(bytes),
-            None => Some(std::borrow::Cow::Borrowed(bytes)),
-        }
-    } else {
-        Some(std::borrow::Cow::Borrowed(bytes))
-    };
-    let Some(opened) = opened else {
-        return Ok(());
-    };
-    let bytes = opened.as_ref();
+fn matches_connection(_handle: &TransportHandle, peer: &PeerState, connection_number: u8) -> bool {
+    if peer.connection_number != connection_number {
+        #[cfg(test)]
+        _handle
+            .test_stale_connection_count
+            .fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
 
+async fn dispatch_wire_frame(
+    handle: &TransportHandle,
+    tx: &mpsc::Sender<ServerEvent>,
+    remote_addr: SocketAddr,
+    bytes: &[u8],
+    property: PacketProperty,
+    connection_number: u8,
+    active_peer: Option<&Arc<PeerState>>,
+) -> Result<()> {
     match property {
         PacketProperty::ConnectRequest => {
             if !handle.pre_auth_limiter.lock().allow(
@@ -3793,9 +3712,10 @@ async fn process_packet_for_peer(
             }
         }
         PacketProperty::Disconnect => {
-            let Some((peer_id, peer)) = active_peer.as_ref() else {
+            let Some(peer) = active_peer else {
                 return Ok(());
             };
+            let peer_id = &peer.id;
             if !disconnect_matches(peer, bytes, connection_number) {
                 return Ok(());
             }
@@ -3813,7 +3733,7 @@ async fn process_packet_for_peer(
                     return Ok(());
                 }
                 Err(mpsc::error::TrySendError::Closed(())) => {
-                    return Err(TransportError::EventChannelClosed)
+                    return Err(TransportError::EventChannelClosed);
                 }
             };
             let session = {
@@ -3844,7 +3764,7 @@ async fn process_packet_for_peer(
             send_simple_property(handle, remote_addr, PacketProperty::ShutdownOk).await?;
         }
         PacketProperty::Ping => {
-            let Some((_, peer)) = active_peer.as_ref() else {
+            let Some(peer) = active_peer else {
                 return Ok(());
             };
             if !is_valid_ping(bytes) {
@@ -3855,7 +3775,7 @@ async fn process_packet_for_peer(
             send_pong(handle, remote_addr, connection_number, sequence).await?;
         }
         PacketProperty::Pong => {
-            let Some((_, peer)) = active_peer.as_ref() else {
+            let Some(peer) = active_peer else {
                 return Ok(());
             };
             if !is_valid_pong(bytes) {
@@ -3863,27 +3783,8 @@ async fn process_packet_for_peer(
             }
             *peer.last_seen.lock() = Instant::now();
         }
-        PacketProperty::Merged => {
-            let Some((_, peer)) = active_peer.as_ref() else {
-                return Ok(());
-            };
-            if !is_well_formed_merged(bytes) {
-                return Ok(());
-            }
-            process_merged_packet(handle, tx, remote_addr, bytes, peer).await?;
-        }
-        PacketProperty::CompactMerged => {
-            let Some((_, peer)) = active_peer.as_ref() else {
-                return Ok(());
-            };
-            if !is_well_formed_compact_merged(bytes) {
-                return Ok(());
-            }
-            process_compact_merged_packet(handle, tx, remote_addr, connection_number, bytes, peer)
-                .await?;
-        }
         PacketProperty::MtuCheck => {
-            let Some((_, peer)) = active_peer.as_ref() else {
+            let Some(peer) = active_peer else {
                 return Ok(());
             };
             if !is_valid_mtu_check(bytes, peer.connection_number) {
@@ -3893,14 +3794,13 @@ async fn process_packet_for_peer(
             send_mtu_ok(handle, remote_addr, bytes).await?;
         }
         PacketProperty::MtuOk => {
-            if let Some((_, peer)) = active_peer.as_ref() {
+            if let Some(peer) = active_peer {
                 if let Some(mtu) = peer
                     .mtu_probe
                     .lock()
                     .accept_response(bytes, peer.connection_number)
                 {
-                    peer.confirmed_mtu
-                        .store(mtu.max(MAX_MERGED_PACKET_SIZE), Ordering::Relaxed);
+                    peer.confirmed_mtu.store(mtu, Ordering::Relaxed);
                     *peer.last_seen.lock() = Instant::now();
                 }
             }
@@ -3927,7 +3827,7 @@ async fn process_packet_for_peer(
             }
         }
         PacketProperty::Ack => {
-            if let Some((_, peer)) = active_peer.as_ref() {
+            if let Some(peer) = active_peer {
                 if !is_valid_ack_packet(bytes) {
                     return Ok(());
                 }
@@ -3936,196 +3836,170 @@ async fn process_packet_for_peer(
             }
         }
         PacketProperty::Channeled | PacketProperty::Unreliable => {
-            if let Some((peer_id, peer)) = active_peer.as_ref() {
-                if let Some((channel, delivery, payload, fragment)) =
-                    parse_message_packet(property, bytes)
-                {
-                    if fragment.as_ref().is_some_and(|fragment| {
-                        !matches!(
-                            delivery,
-                            DeliveryMethod::ReliableOrdered | DeliveryMethod::ReliableUnordered
-                        ) || fragment.total < 2
-                            || fragment.total as usize > MAX_INCOMING_FRAGMENT_PARTS
-                            || fragment.part >= fragment.total
-                            || payload.is_empty()
-                            || payload.len()
-                                > LITENETLIB_MTU_STEPS[LITENETLIB_MTU_STEPS.len() - 1]
-                                    - LITENETLIB_FRAGMENTED_HEADER_SIZE
-                    }) {
-                        let session = PeerSession {
-                            peer: *peer_id,
-                            state: peer.clone(),
-                        };
-                        handle.reject_fragment_session(tx, &session).await?;
-                        return Ok(());
-                    }
-
-                    let reliable = matches!(
-                        delivery,
-                        DeliveryMethod::ReliableOrdered
-                            | DeliveryMethod::ReliableUnordered
-                            | DeliveryMethod::ReliableSequenced
-                    );
-                    if reliable && u16::from_le_bytes([bytes[1], bytes[2]]) >= MAX_SEQUENCE {
-                        return Ok(());
-                    }
-                    *peer.last_seen.lock() = Instant::now();
-                    let event = ServerEvent::Message {
-                        peer: *peer_id,
-                        session: PeerSession {
-                            peer: *peer_id,
-                            state: peer.clone(),
-                        },
-                        channel,
-                        delivery,
-                        payload: Bytes::copy_from_slice(payload),
-                    };
-                    if delivery == DeliveryMethod::ReliableOrdered {
-                        let result = admit_reliable_ordered(
-                            handle,
-                            tx,
-                            *peer_id,
-                            peer,
-                            bytes[3],
-                            u16::from_le_bytes([bytes[1], bytes[2]]),
-                            event,
-                            fragment,
-                        );
-                        if matches!(result, Err(TransportError::InvalidFragment(_))) {
-                            let session = PeerSession {
-                                peer: *peer_id,
-                                state: peer.clone(),
-                            };
-                            handle.reject_fragment_session(tx, &session).await?;
-                        } else {
-                            result?;
-                        }
-                        return Ok(());
-                    }
-                    if delivery == DeliveryMethod::ReliableUnordered {
-                        let result = admit_reliable_unordered(
-                            handle,
-                            tx,
-                            *peer_id,
-                            peer,
-                            bytes[3],
-                            u16::from_le_bytes([bytes[1], bytes[2]]),
-                            event,
-                            fragment,
-                        );
-                        if matches!(result, Err(TransportError::InvalidFragment(_))) {
-                            let session = PeerSession {
-                                peer: *peer_id,
-                                state: peer.clone(),
-                            };
-                            handle.reject_fragment_session(tx, &session).await?;
-                        } else {
-                            result?;
-                        }
-                        return Ok(());
-                    }
-                    // ReliableSequenced must deduplicate before invoking a consuming
-                    // handler. Other realtime deliveries can be offered first because
-                    // their receive path has no dedup cursor to commit.
-                    let sequenced_reliable = delivery == DeliveryMethod::ReliableSequenced;
-                    let realtime_consumed = if sequenced_reliable {
-                        false
-                    } else {
-                        handle.route_realtime(&event, peer)
-                    };
-                    // Reliable receive state and ACKs are committed only after an ordinary
-                    // event slot is reserved. If full, do not ACK: the sender retransmits.
-                    let event_permit = if reliable && !realtime_consumed {
-                        match tx.try_reserve() {
-                            Ok(permit) => Some(permit),
-                            Err(mpsc::error::TrySendError::Full(())) if sequenced_reliable => {
-                                #[cfg(test)]
-                                handle.test_event_full_count.fetch_add(1, Ordering::Relaxed);
-                                if !handle.is_current_peer_state(*peer_id, peer) {
-                                    return Ok(());
-                                }
-                                let peer = peer.clone();
-                                let sequence = u16::from_le_bytes([bytes[1], bytes[2]]);
-                                let ack_sequence = {
-                                    let mut sequences = peer.remote_sequenced_sequence.lock();
-                                    let current =
-                                        sequences.get(&bytes[3]).copied().unwrap_or_default();
-                                    if relative_sequence(sequence, current) <= 0 {
-                                        // Duplicate/old retransmissions re-ACK without a
-                                        // second realtime admission.
-                                        current
-                                    } else if handle.route_realtime(&event, &peer) {
-                                        sequences.insert(bytes[3], sequence);
-                                        sequence
-                                    } else {
-                                        // No state or ACK is committed for an ordinary
-                                        // event while the queue is full; let it retry.
-                                        return Ok(());
-                                    }
-                                };
-                                let ack = build_reliable_sequenced_ack(
-                                    peer.connection_number,
-                                    bytes[3],
-                                    ack_sequence,
-                                );
-                                handle.send_raw_to(&ack, peer.addr).await?;
-                                return Ok(());
-                            }
-                            Err(mpsc::error::TrySendError::Full(())) => {
-                                #[cfg(test)]
-                                handle.test_event_full_count.fetch_add(1, Ordering::Relaxed);
-                                return Ok(());
-                            }
-                            Err(mpsc::error::TrySendError::Closed(())) => {
-                                return Err(TransportError::EventChannelClosed)
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    if !handle.is_current_peer_state(*peer_id, peer) {
-                        return Ok(());
-                    }
-                    let mut deliver_event = true;
-                    if reliable {
-                        let sequence = u16::from_le_bytes([bytes[1], bytes[2]]);
-                        let channel_id = bytes[3];
-                        if delivery == DeliveryMethod::ReliableSequenced {
-                            if let Some((ack_sequence, is_new)) =
-                                queue_reliable_sequenced_ack(peer, channel_id, sequence)
-                            {
-                                deliver_event = is_new;
-                                let ack = build_reliable_sequenced_ack(
-                                    peer.connection_number,
-                                    channel_id,
-                                    ack_sequence,
-                                );
-                                handle.send_raw_to(&ack, peer.addr).await?;
-                            }
-                        } else {
-                            queue_ack(peer, channel_id, sequence);
-                        }
-                    }
-                    if !deliver_event {
-                        return Ok(());
-                    }
-                    let realtime_consumed = if sequenced_reliable {
-                        handle.route_realtime(&event, peer)
-                    } else {
-                        realtime_consumed
-                    };
-                    if realtime_consumed {
-                        return Ok(());
-                    }
-                    if let Some(permit) = event_permit {
-                        permit.send(event);
-                    } else {
-                        enqueue_lossy_event(tx, event).await?;
-                    }
-                }
+            if let (Some(peer), Some(frame)) = (active_peer, parse_message_packet(property, bytes))
+            {
+                dispatch_message(handle, tx, peer, frame).await?;
             }
         }
         _ => cold_ignored_property(remote_addr, property).await,
+    }
+    Ok(())
+}
+
+struct MessageFrame<'a> {
+    channel: u8,
+    delivery: DeliveryMethod,
+    channel_id: u8,
+    sequence: u16,
+    payload: &'a [u8],
+    fragment: Option<IncomingFragment>,
+}
+
+impl<'a> MessageFrame<'a> {
+    fn unreliable(channel: u8, payload: &'a [u8]) -> Self {
+        Self {
+            channel,
+            delivery: DeliveryMethod::Unreliable,
+            channel_id: channel,
+            sequence: 0,
+            payload,
+            fragment: None,
+        }
+    }
+}
+
+async fn dispatch_message(
+    handle: &TransportHandle,
+    tx: &mpsc::Sender<ServerEvent>,
+    peer: &Arc<PeerState>,
+    frame: MessageFrame<'_>,
+) -> Result<()> {
+    let MessageFrame {
+        channel,
+        delivery,
+        sequence,
+        channel_id,
+        payload,
+        fragment,
+    } = frame;
+    if fragment.as_ref().is_some_and(|fragment| {
+        !matches!(
+            delivery,
+            DeliveryMethod::ReliableOrdered | DeliveryMethod::ReliableUnordered
+        ) || fragment.total < 2
+            || fragment.total as usize > MAX_INCOMING_FRAGMENT_PARTS
+            || fragment.part >= fragment.total
+            || payload.is_empty()
+            || payload.len()
+                > LITENETLIB_MTU_STEPS[LITENETLIB_MTU_STEPS.len() - 1]
+                    - LITENETLIB_FRAGMENTED_HEADER_SIZE
+    }) {
+        let session = PeerSession {
+            peer: peer.id,
+            state: peer.clone(),
+        };
+        handle.reject_fragment_session(tx, &session).await?;
+        return Ok(());
+    }
+
+    if is_reliable_delivery(delivery) && sequence >= MAX_SEQUENCE {
+        return Ok(());
+    }
+    *peer.last_seen.lock() = Instant::now();
+    let make_event = || ServerEvent::Message {
+        peer: peer.id,
+        session: PeerSession {
+            peer: peer.id,
+            state: peer.clone(),
+        },
+        channel,
+        delivery,
+        payload: Bytes::copy_from_slice(payload),
+    };
+    let result = match delivery {
+        DeliveryMethod::ReliableOrdered => admit_reliable_ordered(
+            handle, tx, peer.id, peer, channel_id, sequence, make_event, fragment,
+        ),
+        DeliveryMethod::ReliableUnordered => admit_reliable_unordered(
+            handle, tx, peer.id, peer, channel_id, sequence, make_event, fragment,
+        ),
+        DeliveryMethod::ReliableSequenced => {
+            return dispatch_reliable_sequenced(handle, tx, peer, channel_id, sequence, make_event)
+                .await;
+        }
+        DeliveryMethod::Unreliable | DeliveryMethod::Sequenced => {
+            let event = make_event();
+            if !handle.route_realtime(&event, peer) && handle.is_current_peer_state(peer.id, peer) {
+                enqueue_lossy_event(tx, event).await?;
+            }
+            return Ok(());
+        }
+    };
+    if matches!(result, Err(TransportError::InvalidFragment(_))) {
+        let session = PeerSession {
+            peer: peer.id,
+            state: peer.clone(),
+        };
+        handle
+            .reject_fragment_session(tx, &session)
+            .await
+            .map(|_| ())
+    } else {
+        result
+    }
+}
+
+async fn dispatch_reliable_sequenced(
+    handle: &TransportHandle,
+    tx: &mpsc::Sender<ServerEvent>,
+    peer: &Arc<PeerState>,
+    channel_id: u8,
+    sequence: u16,
+    make_event: impl FnOnce() -> ServerEvent,
+) -> Result<()> {
+    if !handle.is_current_peer_state(peer.id, peer) {
+        return Ok(());
+    }
+    match tx.try_reserve() {
+        Ok(permit) => {
+            let Some((ack_sequence, is_new)) =
+                queue_reliable_sequenced_ack(peer, channel_id, sequence)
+            else {
+                return Ok(());
+            };
+            let ack =
+                build_reliable_sequenced_ack(peer.connection_number, channel_id, ack_sequence);
+            handle.send_raw_to(&ack, peer.addr).await?;
+            if is_new && handle.is_current_peer_state(peer.id, peer) {
+                let event = make_event();
+                if !handle.route_realtime(&event, peer) {
+                    permit.send(event);
+                }
+            }
+        }
+        Err(mpsc::error::TrySendError::Full(())) => {
+            #[cfg(test)]
+            handle.test_event_full_count.fetch_add(1, Ordering::Relaxed);
+            let ack_sequence = {
+                let mut sequences = peer.remote_sequenced_sequence.lock();
+                let current = sequences.get(&channel_id).copied().unwrap_or_default();
+                if relative_sequence(sequence, current) <= 0 {
+                    current
+                } else if handle.route_realtime(&make_event(), peer) {
+                    sequences.insert(channel_id, sequence);
+                    sequence
+                } else {
+                    // No ordinary event slot and no realtime consumer. Leave it unACKed.
+                    return Ok(());
+                }
+            };
+            let ack =
+                build_reliable_sequenced_ack(peer.connection_number, channel_id, ack_sequence);
+            handle.send_raw_to(&ack, peer.addr).await?;
+        }
+        Err(mpsc::error::TrySendError::Closed(())) => {
+            return Err(TransportError::EventChannelClosed)
+        }
     }
     Ok(())
 }
@@ -4153,7 +4027,7 @@ fn admit_reliable_ordered(
     peer: &Arc<PeerState>,
     channel_id: u8,
     sequence: u16,
-    event: ServerEvent,
+    make_event: impl FnOnce() -> ServerEvent,
     fragment: Option<IncomingFragment>,
 ) -> Result<()> {
     if peer
@@ -4204,6 +4078,7 @@ fn admit_reliable_ordered(
         relative_sequence(sequence, state.expected)
     };
     if distance == 0 {
+        let event = make_event();
         if let Some(fragment) = fragment {
             let ServerEvent::Message { payload, .. } = event else {
                 return Ok(());
@@ -4403,7 +4278,7 @@ fn admit_reliable_ordered(
             }
             return Ok(());
         }
-        let ServerEvent::Message { payload, .. } = event else {
+        let ServerEvent::Message { payload, .. } = make_event() else {
             return Ok(());
         };
         let Some(budget) = handle
@@ -4533,7 +4408,7 @@ fn deliver_ordered_event_with_realtime(
             Ok(permit) => permit,
             Err(mpsc::error::TrySendError::Full(())) => return Ok(false),
             Err(mpsc::error::TrySendError::Closed(())) => {
-                return Err(TransportError::EventChannelClosed)
+                return Err(TransportError::EventChannelClosed);
             }
         };
         #[cfg(test)]
@@ -4563,7 +4438,7 @@ fn deliver_ordered_event_with_realtime(
             None
         }
         Err(mpsc::error::TrySendError::Closed(())) => {
-            return Err(TransportError::EventChannelClosed)
+            return Err(TransportError::EventChannelClosed);
         }
     };
     if peer.read_gate.is_closed() || !handle.is_current_peer_state(peer_id, peer) {
@@ -4825,7 +4700,7 @@ fn admit_reliable_unordered(
     peer: &Arc<PeerState>,
     channel_id: u8,
     sequence: u16,
-    event: ServerEvent,
+    make_event: impl FnOnce() -> ServerEvent,
     fragment: Option<IncomingFragment>,
 ) -> Result<()> {
     if !handle.is_current_peer_state(peer_id, peer) {
@@ -4864,12 +4739,12 @@ fn admit_reliable_unordered(
             Ok(permit) => permit,
             Err(mpsc::error::TrySendError::Full(())) => return Ok(()),
             Err(mpsc::error::TrySendError::Closed(())) => {
-                return Err(TransportError::EventChannelClosed)
+                return Err(TransportError::EventChannelClosed);
             }
         };
         let ServerEvent::Message {
             channel, payload, ..
-        } = event
+        } = make_event()
         else {
             return Ok(());
         };
@@ -4941,9 +4816,10 @@ fn admit_reliable_unordered(
             None
         }
         Err(mpsc::error::TrySendError::Closed(())) => {
-            return Err(TransportError::EventChannelClosed)
+            return Err(TransportError::EventChannelClosed);
         }
     };
+    let event = make_event();
     let consumed = handle.route_realtime(&event, peer);
     if peer.read_gate.is_closed()
         || !handle.is_current_peer_state(peer_id, peer)
@@ -5122,16 +4998,13 @@ fn disconnect_matches(peer: &PeerState, bytes: &[u8], connection_number: u8) -> 
     ) == peer.connect_time
 }
 
-fn parse_message_packet(
-    property: PacketProperty,
-    bytes: &[u8],
-) -> Option<(u8, DeliveryMethod, &[u8], Option<IncomingFragment>)> {
+fn parse_message_packet(property: PacketProperty, bytes: &[u8]) -> Option<MessageFrame<'_>> {
     match property {
         PacketProperty::Unreliable => {
             if bytes.len() < 2 {
                 return cold_rejected_packet();
             }
-            Some((bytes[1], DeliveryMethod::Unreliable, &bytes[2..], None))
+            Some(MessageFrame::unreliable(bytes[1], &bytes[2..]))
         }
         PacketProperty::Channeled => {
             if bytes.len() < 4 {
@@ -5140,6 +5013,7 @@ fn parse_message_packet(
             let channel_id = bytes[3];
             let channel = channel_id / 4;
             let delivery = DeliveryMethod::from_channel_id(channel_id);
+            let sequence = u16::from_le_bytes([bytes[1], bytes[2]]);
             let fragmented = bytes[0] & 0x80 != 0;
             if fragmented {
                 if bytes.len() < LITENETLIB_FRAGMENTED_HEADER_SIZE {
@@ -5151,9 +5025,23 @@ fn parse_message_packet(
                     total: u16::from_le_bytes([bytes[8], bytes[9]]),
                 };
                 let payload = &bytes[LITENETLIB_FRAGMENTED_HEADER_SIZE..];
-                Some((channel, delivery, payload, Some(fragment)))
+                Some(MessageFrame {
+                    channel,
+                    delivery,
+                    sequence,
+                    channel_id,
+                    payload,
+                    fragment: Some(fragment),
+                })
             } else {
-                Some((channel, delivery, &bytes[4..], None))
+                Some(MessageFrame {
+                    channel,
+                    delivery,
+                    sequence,
+                    channel_id,
+                    payload: &bytes[4..],
+                    fragment: None,
+                })
             }
         }
         _ => cold_rejected_packet(),
@@ -5169,6 +5057,7 @@ fn cold_rejected_packet<T>() -> Option<T> {
 
 struct BuiltPacket {
     bytes: Vec<u8>,
+    completion_generation: u64,
     /// Assigned for reliable deliveries so the caller can record the in-flight entry without
     /// re-deriving it from `reliable_key`.
     sequence: u16,
@@ -5200,6 +5089,7 @@ fn build_outbound_packet(
             writer.put_bytes(payload);
             BuiltPacket {
                 bytes: writer.into_vec(),
+                completion_generation: 0,
                 sequence: 0,
                 reliable_key: None,
             }
@@ -5215,6 +5105,7 @@ fn build_outbound_packet(
             writer.put_bytes(payload);
             BuiltPacket {
                 bytes: writer.into_vec(),
+                completion_generation: 0,
                 sequence: 0,
                 reliable_key: None,
             }
@@ -5229,6 +5120,7 @@ fn build_outbound_packet(
             writer.put_bytes(payload);
             BuiltPacket {
                 bytes: writer.into_vec(),
+                completion_generation: 0,
                 sequence,
                 reliable_key: Some((channel_id, sequence)),
             }
@@ -5616,44 +5508,55 @@ async fn send_mtu_ok(
     Ok(())
 }
 
+// The complete wrapper is checked before any entry can modify connection state.
 async fn process_merged_packet(
     handle: &TransportHandle,
     tx: &mpsc::Sender<ServerEvent>,
     remote_addr: SocketAddr,
     bytes: &[u8],
-    expected_peer: &Arc<PeerState>,
+    peer: &Arc<PeerState>,
 ) -> Result<()> {
-    let mut position = 1;
-    while position < bytes.len() {
-        if position + 2 > bytes.len() {
-            break;
+    if !is_well_formed_merged(bytes) {
+        return Ok(());
+    }
+    let mut entries = &bytes[1..];
+    while !entries.is_empty() && !peer.read_gate.is_closed() {
+        let size = usize::from(u16::from_le_bytes([entries[0], entries[1]]));
+        let packet = &entries[2..2 + size];
+        entries = &entries[2 + size..];
+        if !is_nested_merged_packet(packet)
+            && !dispatch_server_info(handle, tx, remote_addr, packet).await?
+        {
+            dispatch_inner_wire_frame(handle, tx, remote_addr, packet, peer).await?;
         }
-        let size = u16::from_le_bytes([bytes[position], bytes[position + 1]]) as usize;
-        if size == 0 {
-            break;
-        }
-        position += 2;
-        if bytes.len() - position < size {
-            break;
-        }
-        let packet = &bytes[position..position + size];
-        if is_nested_merged_packet(packet) {
-            position += size;
-            continue;
-        }
-        if is_valid_merged_packet(packet) {
-            Box::pin(process_packet_for_peer(
-                handle,
-                tx,
-                remote_addr,
-                packet,
-                Some(expected_peer),
-            ))
-            .await?;
-        }
-        position += size;
     }
     Ok(())
+}
+
+async fn dispatch_inner_wire_frame(
+    handle: &TransportHandle,
+    tx: &mpsc::Sender<ServerEvent>,
+    remote_addr: SocketAddr,
+    packet: &[u8],
+    peer: &Arc<PeerState>,
+) -> Result<()> {
+    let Some(property) = PacketProperty::from_byte(packet[0]) else {
+        return Ok(());
+    };
+    let connection_number = (packet[0] >> 5) & 3;
+    if requires_connection(property) && !matches_connection(handle, peer, connection_number) {
+        return Ok(());
+    }
+    dispatch_wire_frame(
+        handle,
+        tx,
+        remote_addr,
+        packet,
+        property,
+        connection_number,
+        Some(peer),
+    )
+    .await
 }
 
 fn is_nested_merged_packet(bytes: &[u8]) -> bool {
@@ -5689,58 +5592,48 @@ fn is_well_formed_merged(bytes: &[u8]) -> bool {
     valid_packets > 0
 }
 
+enum CompactEntry<'a> {
+    Raw(&'a [u8]),
+    Unreliable(u8, &'a [u8]),
+}
+
+fn next_compact_entry<'a>(entries: &mut &'a [u8]) -> Option<CompactEntry<'a>> {
+    let (&tag, tail) = entries.split_first()?;
+    let (len, rest) = if tag & COMPACT_LONG_LENGTH_FLAG != 0 {
+        let (length, rest) = tail.split_at_checked(2)?;
+        let len = usize::from(u16::from_le_bytes([length[0], length[1]]));
+        if len <= u8::MAX as usize {
+            return None;
+        }
+        (len, rest)
+    } else {
+        let (&len, rest) = tail.split_first()?;
+        (usize::from(len), rest)
+    };
+    let (payload, rest) = rest.split_at_checked(len)?;
+    let channel = tag & COMPACT_CHANNEL_MASK;
+    let entry = if tag & COMPACT_RAW_PACKET_FLAG != 0 {
+        if channel != 0 || compact_raw_entry(payload).is_none() {
+            return None;
+        }
+        CompactEntry::Raw(payload)
+    } else {
+        CompactEntry::Unreliable(channel, payload)
+    };
+    *entries = rest;
+    Some(entry)
+}
+
 fn is_well_formed_compact_merged(bytes: &[u8]) -> bool {
-    const LONG_LENGTH_FLAG: u8 = 0x80;
-    const RAW_PACKET_FLAG: u8 = 0x40;
-    const CHANNEL_MASK: u8 = 0x3f;
-    let mut position = 1usize;
-    let mut entries = 0usize;
-    while position < bytes.len() {
-        if bytes.len() - position < 2 {
+    let Some(mut entries) = bytes.get(1..).filter(|tail| !tail.is_empty()) else {
+        return false;
+    };
+    while !entries.is_empty() {
+        if next_compact_entry(&mut entries).is_none() {
             return false;
         }
-        let tag = bytes[position];
-        position += 1;
-        let raw = tag & RAW_PACKET_FLAG != 0;
-        if raw && tag & CHANNEL_MASK != 0 {
-            return false;
-        }
-        let length = if tag & LONG_LENGTH_FLAG != 0 {
-            if bytes.len() - position < 2 {
-                return false;
-            }
-            let length = u16::from_le_bytes([bytes[position], bytes[position + 1]]) as usize;
-            position += 2;
-            if length <= u8::MAX as usize {
-                return false;
-            }
-            length
-        } else {
-            let length = bytes[position] as usize;
-            position += 1;
-            length
-        };
-        if length > bytes.len() - position {
-            return false;
-        }
-        let payload = &bytes[position..position + length];
-        if raw
-            && (payload.len() < 4
-                || is_nested_merged_packet(payload)
-                || !matches!(
-                    payload
-                        .first()
-                        .and_then(|header| PacketProperty::from_byte(*header)),
-                    Some(PacketProperty::Ack | PacketProperty::Channeled)
-                )
-                || !is_valid_merged_packet(payload))
-        {
-            return false;
-        }
-        position += length;
-        entries += 1;
     }
-    entries > 0
+    true
 }
 
 fn is_valid_ack_packet(bytes: &[u8]) -> bool {
@@ -5784,84 +5677,23 @@ async fn process_compact_merged_packet(
     remote_addr: SocketAddr,
     connection_number: u8,
     bytes: &[u8],
-    expected_peer: &Arc<PeerState>,
+    peer: &Arc<PeerState>,
 ) -> Result<()> {
-    const LONG_LENGTH_FLAG: u8 = 0x80;
-    const RAW_PACKET_FLAG: u8 = 0x40;
-    const CHANNEL_MASK: u8 = 0x3f;
-
-    let mut position = 1usize;
-    while position < bytes.len() {
-        if bytes.len() - position < 2 {
-            break;
-        }
-
-        let tag = bytes[position];
-        position += 1;
-        let is_raw = tag & RAW_PACKET_FLAG != 0;
-        let channel = tag & CHANNEL_MASK;
-        if is_raw && channel != 0 {
-            break;
-        }
-
-        let payload_len = if tag & LONG_LENGTH_FLAG != 0 {
-            if bytes.len() - position < 2 {
-                break;
+    if !matches_connection(handle, peer, connection_number) || !is_well_formed_compact_merged(bytes)
+    {
+        return Ok(());
+    }
+    let mut entries = &bytes[1..];
+    while !peer.read_gate.is_closed() {
+        match next_compact_entry(&mut entries) {
+            Some(CompactEntry::Raw(packet)) => {
+                dispatch_inner_wire_frame(handle, tx, remote_addr, packet, peer).await?
             }
-            let len = u16::from_le_bytes([bytes[position], bytes[position + 1]]) as usize;
-            position += 2;
-            if len <= u8::MAX as usize {
-                break;
+            Some(CompactEntry::Unreliable(channel, payload)) => {
+                dispatch_message(handle, tx, peer, MessageFrame::unreliable(channel, payload))
+                    .await?
             }
-            len
-        } else {
-            let len = bytes[position] as usize;
-            position += 1;
-            len
-        };
-
-        if payload_len > bytes.len() - position {
-            break;
-        }
-        let payload = &bytes[position..position + payload_len];
-        position += payload_len;
-
-        if is_raw {
-            if payload_len < 4 {
-                break;
-            }
-            let Some(property) = payload
-                .first()
-                .and_then(|header| PacketProperty::from_byte(*header))
-            else {
-                break;
-            };
-            if is_nested_merged_packet(payload)
-                || !matches!(property, PacketProperty::Ack | PacketProperty::Channeled)
-            {
-                break;
-            }
-            Box::pin(process_packet_for_peer(
-                handle,
-                tx,
-                remote_addr,
-                payload,
-                Some(expected_peer),
-            ))
-            .await?;
-        } else {
-            let mut packet = Vec::with_capacity(payload_len + 2);
-            packet.push(PacketProperty::Unreliable as u8 | (connection_number << 5));
-            packet.push(channel);
-            packet.extend_from_slice(payload);
-            Box::pin(process_packet_for_peer(
-                handle,
-                tx,
-                remote_addr,
-                &packet,
-                Some(expected_peer),
-            ))
-            .await?;
+            None => break,
         }
     }
     Ok(())
@@ -5888,7 +5720,7 @@ fn is_valid_merged_packet(bytes: &[u8]) -> bool {
 }
 
 async fn timeout_loop(handle: TransportHandle, tx: mpsc::Sender<ServerEvent>) {
-    let mut tick = time::interval(Duration::from_millis(200));
+    let mut tick = time::interval(Duration::from_millis(200).min(handle.disconnect_timeout));
     tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut cursor = 0u32;
     while !handle.shutdown.load(Ordering::Relaxed) {
@@ -5899,11 +5731,15 @@ async fn timeout_loop(handle: TransportHandle, tx: mpsc::Sender<ServerEvent>) {
             .lock()
             .retain(|_, request| request.expires_at > now);
         handle.pre_auth_limiter.lock().cleanup(now);
-        for _ in 0..TIMEOUT_SCAN_BUDGET {
+        let end = handle.timeout_scan_end.load(Ordering::Relaxed) as u32;
+        for _ in 0..TIMEOUT_SCAN_BUDGET.min(end) {
             let peer_id = cursor as PeerId;
-            cursor = (cursor + 1) & u16::MAX as u32;
+            cursor += 1;
+            if cursor == end {
+                cursor = 0;
+            }
             let expired = handle.peers.get(&peer_id).is_some_and(|peer| {
-                now.duration_since(*peer.last_seen.lock()) > Duration::from_secs(30)
+                now.duration_since(*peer.last_seen.lock()) > handle.disconnect_timeout
             });
             if !expired {
                 continue;
@@ -5922,7 +5758,8 @@ async fn timeout_loop(handle: TransportHandle, tx: mpsc::Sender<ServerEvent>) {
                 // Queue backpressure may have delayed this timeout. Recheck liveness
                 // and generation (a recycled ID has a fresh timestamp) before removal.
                 if !handle.peers.get(&peer_id).is_some_and(|peer| {
-                    Instant::now().duration_since(*peer.last_seen.lock()) > Duration::from_secs(30)
+                    Instant::now().duration_since(*peer.last_seen.lock())
+                        > handle.disconnect_timeout
                 }) {
                     continue;
                 }
@@ -6015,7 +5852,10 @@ async fn reliable_dispatch_loop(handle: TransportHandle, tx: mpsc::Sender<Server
             }
             let addr = peer_state.addr;
             let connection_number = peer_state.connection_number;
-            builder.reset(connection_number);
+            builder.reset(
+                connection_number,
+                peer_state.confirmed_mtu.load(Ordering::Relaxed),
+            );
             if !retry_peer_datagrams(peer_state, &handle, addr) {
                 continue;
             }
@@ -6099,20 +5939,16 @@ async fn reliable_dispatch_loop(handle: TransportHandle, tx: mpsc::Sender<Server
                     .fetch_sub(newly_queued.len(), Ordering::Relaxed);
                 for (channel_id, payload) in newly_queued {
                     let built = build_queued_reliable_packet(peer_state, channel_id, payload);
-                    let bytes = built.bytes;
-                    if !record_pending_reliable(
+                    let completion_generation = built.completion_generation;
+                    record_pending_reliable_at_generation(
                         peer_state,
                         channel_id,
                         built.sequence,
-                        bytes.clone(),
+                        built.bytes,
+                        completion_generation,
                         Some(&handle.stats),
-                    ) {
-                        // The admission budget should make this unreachable. If a competing
-                        // producer fills the window, leave the original queued payload gone
-                        // and do not emit an untracked reliable packet.
-                        continue;
-                    }
-                    builder.push(&bytes);
+                        |bytes| builder.push_with_generation(bytes, completion_generation),
+                    );
                 }
             }
 
@@ -6155,7 +5991,7 @@ fn snapshot_active_peers(
 /// nature (150 ms and 1500 ms), so keeping them out of the dispatch loop is what allows that
 /// loop to run at 2 ms without also re-walking every in-flight packet 500 times a second.
 async fn reliable_maintenance_loop(handle: TransportHandle) {
-    let mut tick = time::interval(RELIABLE_MAINTENANCE_INTERVAL);
+    let mut tick = time::interval(RELIABLE_MAINTENANCE_INTERVAL.min(handle.ping_interval));
     tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut builder = MergedDatagramBuilder::new();
     while !handle.shutdown.load(Ordering::Relaxed) {
@@ -6167,13 +6003,18 @@ async fn reliable_maintenance_loop(handle: TransportHandle) {
             let connection_number = peer.connection_number;
             // Hold the state lock through the nonblocking send so a response cannot replace the
             // pending token between preparation and send bookkeeping.
-            let _ = try_send_mtu_probe(
-                &mut peer.mtu_probe.lock(),
-                now,
+            if handle.discover_mtu {
+                let _ = try_send_mtu_probe(
+                    &mut peer.mtu_probe.lock(),
+                    now,
+                    connection_number,
+                    |probe| handle.try_send_raw_to(probe, addr),
+                );
+            }
+            builder.reset(
                 connection_number,
-                |probe| handle.try_send_raw_to(probe, addr),
+                peer.confirmed_mtu.load(Ordering::Relaxed),
             );
-            builder.reset(connection_number);
             let Some(_send_turn) = try_peer_send_turn(&peer) else {
                 continue;
             };
@@ -6183,7 +6024,7 @@ async fn reliable_maintenance_loop(handle: TransportHandle) {
 
             {
                 let mut last_ping = peer.last_ping_sent.lock();
-                if now.duration_since(*last_ping) >= PEER_PING_INTERVAL {
+                if now.duration_since(*last_ping) >= handle.ping_interval {
                     *last_ping = now;
                     let sequence = peer.next_ping_sequence.fetch_add(1, Ordering::Relaxed);
                     let packet = build_ping_packet(connection_number, sequence);
@@ -6198,7 +6039,7 @@ async fn reliable_maintenance_loop(handle: TransportHandle) {
                     for item in queue.iter_mut() {
                         if now.duration_since(item.last_sent) >= RELIABLE_RETRANSMIT_AFTER {
                             item.last_sent = now;
-                            retransmits.push(item.bytes.clone());
+                            retransmits.push((item.bytes.clone(), item.completion_generation));
                         }
                     }
                 }
@@ -6210,8 +6051,8 @@ async fn reliable_maintenance_loop(handle: TransportHandle) {
                             .reliable_retransmits
                             .fetch_add(retransmits.len() as u64, Ordering::Relaxed);
                     }
-                    for bytes in &retransmits {
-                        builder.push(bytes);
+                    for (bytes, generation) in &retransmits {
+                        builder.push_with_generation(bytes, *generation);
                     }
                 }
             }
@@ -6221,19 +6062,76 @@ async fn reliable_maintenance_loop(handle: TransportHandle) {
     }
 }
 
-/// Accumulates one peer's packets into 1200-byte merged datagrams, reusing its buffers across
+#[derive(Debug)]
+struct StagedDatagram {
+    bytes: Vec<u8>,
+    // ACKs and keepalives have no reliable admission to wait for.
+    oldest_generation: u64,
+}
+
+impl StagedDatagram {
+    // A socket refusal retained this datagram across send turns. Its reliable frames
+    // now start a fresh ACK interval. Previously sent frames keep their own deadlines.
+    fn record_socket_recovery(&self, peer: &PeerState) {
+        if self.oldest_generation == u64::MAX {
+            return;
+        }
+        let sent_at = Instant::now();
+        let mut pending = peer.pending_reliable.lock();
+        let mut mark = |frame: &[u8]| {
+            let Some(([tag, lo, hi, channel], _)) = frame.split_first_chunk::<4>() else {
+                return;
+            };
+            if PacketProperty::from_byte(*tag) == Some(PacketProperty::Channeled) {
+                let sequence = u16::from_le_bytes([*lo, *hi]);
+                if let Some(item) = pending
+                    .get_mut(channel)
+                    .and_then(|queue| queue.iter_mut().find(|item| item.sequence == sequence))
+                {
+                    item.last_sent = sent_at;
+                }
+            }
+        };
+        // The local reliable builder emits either one bare packet or classic Merged.
+        if self
+            .bytes
+            .first()
+            .and_then(|b| PacketProperty::from_byte(*b))
+            == Some(PacketProperty::Merged)
+        {
+            let mut entries = &self.bytes[1..];
+            while let Some((size, rest)) = entries.split_first_chunk::<2>() {
+                let Some((frame, tail)) =
+                    rest.split_at_checked(usize::from(u16::from_le_bytes(*size)))
+                else {
+                    break;
+                };
+                mark(frame);
+                entries = tail;
+            }
+        } else {
+            mark(&self.bytes);
+        }
+    }
+}
+
+/// Accumulates one peer's packets into MTU-sized merged datagrams, reusing its buffers across
 /// peers and passes. The previous code allocated a `Vec` per packet, then copied every packet
 /// a second time into a global regroup `HashMap`, then allocated a third time while framing.
 struct MergedDatagramBuilder {
+    oldest_generation: u64,
+    mtu: usize,
     connection_number: u8,
     current: Vec<u8>,
-    datagrams: Vec<Vec<u8>>,
+    datagrams: Vec<StagedDatagram>,
     count: usize,
 }
 
 impl MergedDatagramBuilder {
     fn new() -> Self {
         Self {
+            oldest_generation: u64::MAX,
+            mtu: LITENETLIB_INITIAL_MTU,
             connection_number: 0,
             current: Vec::with_capacity(MAX_MERGED_PACKET_SIZE),
             datagrams: Vec::new(),
@@ -6241,12 +6139,11 @@ impl MergedDatagramBuilder {
         }
     }
 
-    fn reset(&mut self, connection_number: u8) {
+    fn reset(&mut self, connection_number: u8, mtu: usize) {
+        self.oldest_generation = u64::MAX;
+        self.mtu = mtu;
         self.connection_number = connection_number;
         self.current.clear();
-        for datagram in self.datagrams.iter_mut() {
-            datagram.clear();
-        }
         self.datagrams.clear();
         self.count = 0;
     }
@@ -6259,21 +6156,29 @@ impl MergedDatagramBuilder {
     }
 
     fn push(&mut self, packet: &[u8]) {
+        self.push_with_generation(packet, u64::MAX);
+    }
+
+    fn push_with_generation(&mut self, packet: &[u8], generation: u64) {
         let framed_len = 2 + packet.len();
-        if self.count > 0 && self.current.len() + framed_len > MAX_MERGED_PACKET_SIZE {
+        if self.count > 0 && self.current.len() + framed_len > self.mtu {
             self.seal_datagram();
         }
-        if framed_len + 1 > MAX_MERGED_PACKET_SIZE {
+        if framed_len + 1 > self.mtu {
             // A single packet that cannot fit alongside others travels on its own.
             if self.count > 0 {
                 self.seal_datagram();
             }
-            self.datagrams.push(packet.to_vec());
+            self.datagrams.push(StagedDatagram {
+                bytes: packet.to_vec(),
+                oldest_generation: generation,
+            });
             return;
         }
         if self.count == 0 && self.current.is_empty() {
             self.start_datagram();
         }
+        self.oldest_generation = self.oldest_generation.min(generation);
         self.current
             .extend_from_slice(&(packet.len() as u16).to_le_bytes());
         self.current.extend_from_slice(packet);
@@ -6286,14 +6191,18 @@ impl MergedDatagramBuilder {
         if self.count == 0 {
             return;
         }
-        if self.count == 1 {
-            let mut single = Vec::with_capacity(self.current.len());
-            single.extend_from_slice(&unpack_single_merged_packet(&self.current));
-            self.datagrams.push(single);
+        let bytes = if self.count == 1 {
+            let bytes = unpack_single_merged_packet(&self.current);
+            self.current.clear();
+            bytes
         } else {
-            self.datagrams.push(std::mem::take(&mut self.current));
-        }
-        self.current = Vec::with_capacity(MAX_MERGED_PACKET_SIZE);
+            std::mem::replace(&mut self.current, Vec::with_capacity(self.mtu))
+        };
+        self.datagrams.push(StagedDatagram {
+            bytes,
+            oldest_generation: self.oldest_generation,
+        });
+        self.oldest_generation = u64::MAX;
         self.count = 0;
     }
 
@@ -6308,14 +6217,16 @@ impl MergedDatagramBuilder {
             append_pending_datagrams(peer, self.datagrams.drain(..));
             peer.reliable_active.store(true, Ordering::Release);
         }
-        retry_peer_datagrams(peer, handle, addr)
+        peer_send_turn(peer, |datagram| {
+            handle.try_send_raw_to(&datagram.bytes, addr)
+        })
     }
 
     #[cfg(test)]
     fn flush_with(&mut self, peer: &PeerState, mut try_send: impl FnMut(&[u8]) -> bool) -> bool {
         self.seal_datagram();
         append_pending_datagrams(peer, self.datagrams.drain(..));
-        peer_send_turn(peer, |datagram| Ok(try_send(datagram)))
+        peer_send_turn(peer, |datagram| Ok(try_send(&datagram.bytes)))
     }
 }
 
@@ -6323,21 +6234,27 @@ impl MergedDatagramBuilder {
 /// leaves the entire unsent suffix queued for its next fair turn; permanent socket errors retain
 /// the historical drop behavior because UDP cannot be partially sent.
 fn retry_peer_datagrams(peer: &PeerState, handle: &TransportHandle, addr: SocketAddr) -> bool {
-    peer_send_turn(peer, |datagram| handle.try_send_raw_to(datagram, addr))
+    peer_send_turn(peer, |datagram| {
+        let sent = handle.try_send_raw_to(&datagram.bytes, addr)?;
+        if sent {
+            datagram.record_socket_recovery(peer);
+        }
+        Ok(sent)
+    })
 }
 
-fn append_pending_datagrams(peer: &PeerState, datagrams: impl IntoIterator<Item = Vec<u8>>) {
+fn append_pending_datagrams(peer: &PeerState, datagrams: impl IntoIterator<Item = StagedDatagram>) {
     let mut pending = peer.pending_datagrams.lock();
     let mut bytes = peer.pending_datagram_bytes.load(Ordering::Relaxed);
     for datagram in datagrams {
         if pending.len() >= MAX_PENDING_DATAGRAMS_PER_PEER
-            || bytes.saturating_add(datagram.len()) > MAX_PENDING_DATAGRAM_BYTES_PER_PEER
+            || bytes.saturating_add(datagram.bytes.len()) > MAX_PENDING_DATAGRAM_BYTES_PER_PEER
         {
             // Reliable payloads have a retransmit copy in pending_reliable. Preserve the
             // existing FIFO and shed only newly built transmissions under exceptional pressure.
             continue;
         }
-        bytes += datagram.len();
+        bytes += datagram.bytes.len();
         pending.push_back(datagram);
     }
     peer.pending_datagram_bytes.store(bytes, Ordering::Relaxed);
@@ -6347,7 +6264,10 @@ fn try_peer_send_turn(peer: &PeerState) -> Option<parking_lot::MutexGuard<'_, ()
     peer.reliable_send_turn.try_lock()
 }
 
-fn peer_send_turn(peer: &PeerState, mut try_send: impl FnMut(&[u8]) -> Result<bool>) -> bool {
+fn peer_send_turn(
+    peer: &PeerState,
+    mut try_send: impl FnMut(&StagedDatagram) -> Result<bool>,
+) -> bool {
     let mut pending = peer.pending_datagrams.lock();
     while let Some(datagram) = pending.front() {
         match try_send(datagram) {
@@ -6356,7 +6276,7 @@ fn peer_send_turn(peer: &PeerState, mut try_send: impl FnMut(&[u8]) -> Result<bo
                     let _ = peer.pending_datagram_bytes.try_update(
                         Ordering::Relaxed,
                         Ordering::Relaxed,
-                        |bytes| Some(bytes.saturating_sub(datagram.len())),
+                        |bytes| Some(bytes.saturating_sub(datagram.bytes.len())),
                     );
                 }
             }
@@ -6492,7 +6412,10 @@ mod tests {
             None,
         );
         assert!(handle.reliable_idle(&session));
-        peer.pending_datagrams.lock().push_back(vec![0]);
+        peer.pending_datagrams.lock().push_back(StagedDatagram {
+            bytes: vec![0],
+            oldest_generation: u64::MAX,
+        });
         assert!(!handle.reliable_channel_idle(&session, channel, delivery));
         assert!(!handle.reliable_idle(&session));
         assert!(!handle.reliable_channel_idle(&session, channels::CHAT, delivery));
@@ -6510,6 +6433,73 @@ mod tests {
         assert!(handle.reliable_idle(&replacement_session));
     }
 
+    #[tokio::test]
+    async fn reliable_fence_waits_for_prior_packets_but_ignores_later_traffic() {
+        let (handle, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
+        handle.shutdown();
+        let peer = test_peer_state(3);
+        handle.peers.insert(peer.id, peer.clone());
+        let session = handle.peer_session(peer.id).unwrap();
+        let channel = channels::CHAT;
+        let delivery = DeliveryMethod::ReliableOrdered;
+        assert!(handle.queue_reliable_ordered_session(&session, channel, b"before"));
+        let fence = handle.reliable_fence(&session).unwrap();
+        assert!(!handle.reliable_idle_through(&session, fence));
+
+        // Continuous later traffic receives newer generations and cannot hold this fence open.
+        assert!(handle.queue_reliable_ordered_session(&session, channel, b"after-1"));
+        assert!(handle.queue_reliable_ordered_session(&session, channel, b"after-2"));
+        let channel_id = DeliveryMethod::channel_id(channel, delivery);
+        let old = peer
+            .outgoing_reliable
+            .lock()
+            .get_mut(&channel_id)
+            .unwrap()
+            .pop_front()
+            .unwrap();
+        let built = build_queued_reliable_packet(&peer, channel_id, old);
+        let sequence = built.sequence;
+        let generation = built.completion_generation;
+        assert!(record_pending_reliable_at_generation(
+            &peer,
+            channel_id,
+            sequence,
+            built.bytes,
+            generation,
+            None,
+            |_| {},
+        ));
+        let mut builder = MergedDatagramBuilder::new();
+        builder.reset(peer.connection_number, 32);
+        builder.push_with_generation(&[0xaa; 24], generation);
+        // The later datagram shares the dispatch turn but can remain blocked after the retry.
+        builder.push_with_generation(&[0xbb; 24], fence + 1);
+        assert!(!builder.flush_with(&peer, |_| false));
+        assert!(!handle.reliable_idle_through(&session, fence));
+
+        let mut bits = vec![0u8; (DEFAULT_WINDOW_SIZE - 1) / 8 + 2];
+        let bit = sequence as usize % DEFAULT_WINDOW_SIZE;
+        bits[bit / 8] |= 1 << (bit % 8);
+        process_ack(
+            &peer,
+            &build_ack_packet(peer.connection_number, channel_id, 0, &bits),
+            None,
+        );
+        assert!(
+            !handle.reliable_idle_through(&session, fence),
+            "a pre-fence retry staged in the socket backlog still holds the fence"
+        );
+        assert!(!peer_send_turn(&peer, |datagram| Ok(
+            datagram.bytes[0] == 0xaa
+        )));
+        assert_eq!(peer.pending_datagrams.lock().len(), 1);
+        assert!(
+            handle.reliable_idle_through(&session, fence),
+            "a later datagram from the same turn must not hold the older fence"
+        );
+        assert!(!handle.reliable_idle(&session));
+    }
+
     #[test]
     fn blocked_peer_retains_reliable_and_ack_datagrams_without_stalling_next_peer() {
         let blocked = test_peer_state(1);
@@ -6520,6 +6510,7 @@ mod tests {
             &blocked,
             channel_id,
             OutgoingReliable {
+                completion_generation: 0,
                 payload: vec![0x5a],
                 fragment: None,
             },
@@ -6584,7 +6575,7 @@ mod tests {
         let _blocked_retry_turn = try_peer_send_turn(&blocked).expect("next peer turn is free");
         let mut retried = None;
         assert!(peer_send_turn(&blocked, |datagram| {
-            retried = Some(datagram.to_vec());
+            retried = Some(datagram.bytes.clone());
             Ok(true)
         }));
         assert_eq!(retried, attempted);
@@ -6602,6 +6593,62 @@ mod tests {
         ack[4 + (built.sequence as usize / 8)] |= 1 << (built.sequence % 8);
         process_ack(&blocked, &ack, None);
         assert_eq!(blocked.total_pending(), 0);
+    }
+
+    #[tokio::test]
+    async fn reliable_retry_uses_the_socket_recovery_time_for_its_unsent_suffix() {
+        let peer = test_peer_state(1);
+        let (handle, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
+        let receiver = UdpSocket::bind(loopback_addr(0)).await.unwrap();
+        let addr = receiver.local_addr().unwrap();
+        handle.socket.writable().await.unwrap();
+        let channel_id =
+            DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableOrdered);
+        let mut builder = MergedDatagramBuilder::new();
+        builder.reset(0, 64);
+        // Seq 0 represents an earlier packet still waiting for its ACK. The blocked suffix
+        // contains two small reliable frames (in one datagram) and a bare reliable frame.
+        for seq in 0..4u16 {
+            let mut bytes = vec![PacketProperty::Channeled as u8, seq as u8, 0, channel_id];
+            bytes.resize(if seq == 3 { 99 } else { 10 }, seq as u8);
+            record_pending_reliable(&peer, channel_id, seq, bytes.clone(), None);
+            if seq != 0 {
+                builder.push_with_generation(&bytes, 1);
+            }
+        }
+        handle.test_blocked_send_addrs.write().insert(addr);
+        assert!(!builder.flush_for_peer(&peer, &handle, addr));
+        assert_eq!(peer.pending_datagrams.lock().len(), 2);
+
+        // Model a blocked socket for longer than the retry interval without a sleep.
+        let expired = Instant::now() - 2 * RELIABLE_RETRANSMIT_AFTER;
+        for item in peer.pending_reliable.lock().get_mut(&channel_id).unwrap() {
+            item.last_sent = expired;
+        }
+        assert!(!retry_peer_datagrams(&peer, &handle, addr));
+        handle.test_blocked_send_addrs.write().remove(&addr);
+        let before_recovery = Instant::now();
+        assert!(retry_peer_datagrams(&peer, &handle, addr));
+        let mut wire = [0; 128];
+        let received = receiver.recv(&mut wire).await.unwrap();
+        assert_eq!(
+            PacketProperty::from_byte(wire[0]),
+            Some(PacketProperty::Merged)
+        );
+        assert_eq!(received, 25);
+        let received = receiver.recv(&mut wire).await.unwrap();
+        assert_eq!(received, 99);
+        assert_eq!(wire[1], 3);
+
+        let pending = peer.pending_reliable.lock();
+        assert_eq!(pending[&channel_id][0].last_sent, expired);
+        for item in pending[&channel_id].iter().skip(1) {
+            assert!(
+                item.last_sent >= before_recovery,
+                "sequence {} was already overdue on its first successful socket send",
+                item.sequence
+            );
+        }
     }
 
     #[tokio::test]
@@ -6853,6 +6900,7 @@ mod tests {
     fn multiple_small_packets_are_sent_as_litenetlib_merged_datagram() {
         let datagrams = build_merged_datagrams(
             0,
+            MAX_MERGED_PACKET_SIZE,
             vec![
                 vec![PacketProperty::Channeled as u8, 0, 0, 0x8a, 1],
                 vec![PacketProperty::Channeled as u8, 1, 0, 0x8a, 2],
@@ -6876,7 +6924,7 @@ mod tests {
     #[test]
     fn single_packet_batch_is_not_wrapped_as_merged() {
         let packet = vec![PacketProperty::Channeled as u8, 0, 0, 0x8a, 1];
-        let datagrams = build_merged_datagrams(0, vec![packet.clone()]);
+        let datagrams = build_merged_datagrams(0, MAX_MERGED_PACKET_SIZE, vec![packet.clone()]);
         assert_eq!(datagrams, vec![packet]);
     }
 
@@ -6914,7 +6962,7 @@ mod tests {
         assert_eq!(u16::from_le_bytes([datagram[7], datagram[8]]), 300);
         assert_eq!(&datagram[9..309], large_payload.as_slice());
         // Compact must be smaller than classic Merged for the same batch.
-        let merged = build_merged_datagrams(0, vec![small, large]);
+        let merged = build_merged_datagrams(0, MAX_MERGED_PACKET_SIZE, vec![small, large]);
         assert_eq!(merged.len(), 1);
         assert!(datagram.len() < merged[0].len());
     }
@@ -6956,7 +7004,7 @@ mod tests {
             unreliable(channels::CHAT, &[1, 2, 3]),
             unreliable(channels::AVATAR, &[4, 5]),
         ];
-        let datagrams = build_send_datagrams(0, true, all_unreliable);
+        let datagrams = build_send_datagrams(0, MAX_MERGED_PACKET_SIZE, true, all_unreliable);
         assert_eq!(datagrams.len(), 1);
         assert_eq!(datagrams[0][0] & 0x1f, PacketProperty::CompactMerged as u8);
 
@@ -6966,7 +7014,7 @@ mod tests {
             unreliable(channels::CHAT, &[1, 2, 3]),
             vec![PacketProperty::Channeled as u8, 0, 0, 0x8a, 2],
         ];
-        let datagrams = build_send_datagrams(0, true, mixed);
+        let datagrams = build_send_datagrams(0, MAX_MERGED_PACKET_SIZE, true, mixed);
         assert_eq!(datagrams.len(), 1);
         assert_eq!(datagrams[0][0] & 0x1f, PacketProperty::CompactMerged as u8);
 
@@ -6976,17 +7024,18 @@ mod tests {
             unreliable(channels::CHAT, &[1, 2, 3]),
             vec![PacketProperty::Ping as u8, 0, 0],
         ];
-        let datagrams = build_send_datagrams(0, true, unencodable);
+        let datagrams = build_send_datagrams(0, MAX_MERGED_PACKET_SIZE, true, unencodable);
         assert_eq!(datagrams.len(), 1);
         assert_eq!(datagrams[0][0] & 0x1f, PacketProperty::Merged as u8);
 
         let single = vec![unreliable(channels::CHAT, &[1])];
-        let datagrams = build_send_datagrams(0, true, single.clone());
+        let datagrams = build_send_datagrams(0, MAX_MERGED_PACKET_SIZE, true, single.clone());
         assert_eq!(datagrams, single);
 
         // The send toggle forces legacy Merged even for compact-eligible input.
         let datagrams = build_send_datagrams(
             0,
+            MAX_MERGED_PACKET_SIZE,
             false,
             vec![
                 unreliable(channels::CHAT, &[1, 2, 3]),
@@ -7031,7 +7080,11 @@ mod tests {
         );
         // The Unreliable entries still save bytes next to the raw entry:
         // classic Merged pays a u16 length plus the full inner headers.
-        let merged = build_merged_datagrams(0, vec![unreliable, channeled, large]);
+        let merged = build_merged_datagrams(
+            0,
+            MAX_MERGED_PACKET_SIZE,
+            vec![unreliable, channeled, large],
+        );
         assert_eq!(merged.len(), 1);
         assert!(datagram.len() < merged[0].len());
     }
@@ -7042,7 +7095,8 @@ mod tests {
         let datagrams =
             build_compact_merged_datagrams(0, MAX_MERGED_PACKET_SIZE, vec![channeled.clone()]);
         assert_eq!(datagrams, vec![channeled.clone()]);
-        let datagrams = build_send_datagrams(0, true, vec![channeled.clone()]);
+        let datagrams =
+            build_send_datagrams(0, MAX_MERGED_PACKET_SIZE, true, vec![channeled.clone()]);
         assert_eq!(datagrams, vec![channeled]);
     }
 
@@ -7065,14 +7119,18 @@ mod tests {
         ];
         for (case_index, packets) in cases.iter().enumerate() {
             for connection_number in [0u8, 3] {
-                let reference = build_merged_datagrams(connection_number, packets.clone());
+                let reference = build_merged_datagrams(
+                    connection_number,
+                    MAX_MERGED_PACKET_SIZE,
+                    packets.clone(),
+                );
                 let mut builder = MergedDatagramBuilder::new();
-                builder.reset(connection_number);
+                builder.reset(connection_number, MAX_MERGED_PACKET_SIZE);
                 for packet in packets.iter() {
                     builder.push(packet);
                 }
                 builder.seal_datagram();
-                let built = std::mem::take(&mut builder.datagrams);
+                let built: Vec<_> = builder.datagrams.drain(..).map(|d| d.bytes).collect();
                 assert_eq!(
                     built, reference,
                     "framing diverged for case {case_index} at connection number {connection_number}"
@@ -7096,6 +7154,7 @@ mod tests {
                 .entry(channel_id)
                 .or_default()
                 .push_back(PendingReliable {
+                    completion_generation: 0,
                     sequence,
                     bytes: vec![sequence as u8],
                     last_sent: Instant::now(),
@@ -7139,6 +7198,7 @@ mod tests {
                 .entry(channel_id)
                 .or_default()
                 .push_back(PendingReliable {
+                    completion_generation: 0,
                     sequence,
                     bytes: vec![sequence as u8],
                     last_sent: Instant::now(),
@@ -7206,6 +7266,7 @@ mod tests {
             &peer,
             channel_id,
             OutgoingReliable {
+                completion_generation: 0,
                 payload: vec![0x5a],
                 fragment: None,
             },
@@ -7276,6 +7337,7 @@ mod tests {
                 let queue = pending.entry(channel_id).or_default();
                 for sequence in 0..DEFAULT_WINDOW_SIZE as u16 {
                     queue.push_back(PendingReliable {
+                        completion_generation: 0,
                         sequence,
                         bytes: vec![channel_id, sequence as u8],
                         last_sent: base
@@ -7421,9 +7483,16 @@ mod tests {
             &[1],
         ));
 
+        let staged = |bytes| StagedDatagram {
+            bytes,
+            oldest_generation: u64::MAX,
+        };
         append_pending_datagrams(
             &peer,
-            [vec![0; MAX_PENDING_DATAGRAM_BYTES_PER_PEER], vec![1]],
+            [
+                staged(vec![0; MAX_PENDING_DATAGRAM_BYTES_PER_PEER]),
+                staged(vec![1]),
+            ],
         );
         assert_eq!(
             peer.pending_datagram_bytes.load(Ordering::Relaxed),
@@ -7433,7 +7502,7 @@ mod tests {
             peer.pending_datagrams
                 .lock()
                 .iter()
-                .map(Vec::len)
+                .map(|d| d.bytes.len())
                 .sum::<usize>(),
             MAX_PENDING_DATAGRAM_BYTES_PER_PEER
         );
@@ -7441,9 +7510,9 @@ mod tests {
         let count_limited = test_peer_state(28);
         append_pending_datagrams(
             &count_limited,
-            (0..MAX_PENDING_DATAGRAMS_PER_PEER).map(|_| vec![0]),
+            (0..MAX_PENDING_DATAGRAMS_PER_PEER).map(|_| staged(vec![0])),
         );
-        append_pending_datagrams(&count_limited, [vec![1]]);
+        append_pending_datagrams(&count_limited, [staged(vec![1])]);
         assert_eq!(
             count_limited.pending_datagrams.lock().len(),
             MAX_PENDING_DATAGRAMS_PER_PEER
@@ -7475,6 +7544,7 @@ mod tests {
             let mut outgoing = peer.outgoing_reliable.lock();
             let queue = outgoing.entry(channel_id).or_default();
             queue.extend((0..initial_packets).map(|_| OutgoingReliable {
+                completion_generation: 0,
                 payload: vec![0],
                 fragment: None,
             }));
@@ -7595,6 +7665,7 @@ mod tests {
             let mut outgoing = peer.outgoing_reliable.lock();
             let queue = outgoing.entry(channel_id).or_default();
             queue.extend((0..initial_packets).map(|_| OutgoingReliable {
+                completion_generation: 0,
                 payload: vec![0],
                 fragment: None,
             }));
@@ -7649,6 +7720,7 @@ mod tests {
                 .entry(channel_id)
                 .or_default()
                 .push_back(PendingReliable {
+                    completion_generation: 0,
                     sequence,
                     bytes: vec![sequence as u8],
                     last_sent: Instant::now(),
@@ -7702,6 +7774,7 @@ mod tests {
                 .entry(channel_id)
                 .or_default()
                 .push_back(PendingReliable {
+                    completion_generation: 0,
                     sequence,
                     bytes: vec![sequence as u8],
                     last_sent: Instant::now(),
@@ -7884,6 +7957,7 @@ mod tests {
                     .entry(channel_id)
                     .or_default()
                     .push_back(PendingReliable {
+                        completion_generation: 0,
                         sequence,
                         bytes: vec![sequence as u8],
                         last_sent: Instant::now(),
@@ -7923,10 +7997,12 @@ mod tests {
         process_ack(&hole, &ack(channel_id, 0, 1, 127), None);
         let mut outgoing = VecDeque::from([
             OutgoingReliable {
+                completion_generation: 0,
                 payload: vec![1],
                 fragment: None,
             },
             OutgoingReliable {
+                completion_generation: 0,
                 payload: vec![2],
                 fragment: None,
             },
@@ -8001,6 +8077,7 @@ mod tests {
                 channel_id,
                 (8..=10)
                     .map(|sequence| PendingReliable {
+                        completion_generation: 0,
                         sequence,
                         bytes: vec![PacketProperty::Channeled as u8, 0, 0, channel_id],
                         last_sent: Instant::now(),
@@ -9132,12 +9209,13 @@ mod tests {
             pending_datagrams: parking_lot::Mutex::new(VecDeque::new()),
             pending_datagram_bytes: AtomicUsize::new(0),
             reliable_send_turn: parking_lot::Mutex::new(()),
+            admitted_generation: AtomicU64::new(0),
             outgoing_reliable: parking_lot::Mutex::new(HashMap::new()),
             queued_reliable_bytes: AtomicUsize::new(0),
             queued_reliable_packets: AtomicUsize::new(0),
             outgoing_acks: parking_lot::Mutex::new(HashMap::new()),
             reliable_active: AtomicBool::new(false),
-            confirmed_mtu: AtomicUsize::new(MAX_MERGED_PACKET_SIZE),
+            confirmed_mtu: AtomicUsize::new(LITENETLIB_INITIAL_MTU),
             mtu_probe: parking_lot::Mutex::new(MtuProbeState::new(Instant::now())),
         })
     }
@@ -9393,7 +9471,16 @@ mod tests {
                 let tx = tx.clone();
                 let peer = peer.clone();
                 move || {
-                    admit_reliable_ordered(&handle, &tx, peer.id, &peer, channel_id, 0, event, None)
+                    admit_reliable_ordered(
+                        &handle,
+                        &tx,
+                        peer.id,
+                        &peer,
+                        channel_id,
+                        0,
+                        || event,
+                        None,
+                    )
                 }
             }),
         )
@@ -9649,17 +9736,8 @@ mod tests {
             part: 0,
             total: 2,
         });
-        admit_reliable_ordered(
-            &handle,
-            &tx,
-            peer.id,
-            &peer,
-            channel_id,
-            0,
-            event(),
-            fragment,
-        )
-        .unwrap();
+        admit_reliable_ordered(&handle, &tx, peer.id, &peer, channel_id, 0, event, fragment)
+            .unwrap();
         assert_eq!(peer.remote_ordered_sequence.lock()[&channel_id].expected, 0);
         assert!(!peer.outgoing_acks.lock().contains_key(&channel_id));
 
@@ -9679,17 +9757,8 @@ mod tests {
                 &[],
             )
             .unwrap();
-        admit_reliable_ordered(
-            &handle,
-            &tx,
-            peer.id,
-            &peer,
-            channel_id,
-            0,
-            event(),
-            fragment,
-        )
-        .unwrap();
+        admit_reliable_ordered(&handle, &tx, peer.id, &peer, channel_id, 0, event, fragment)
+            .unwrap();
         assert_eq!(peer.remote_ordered_sequence.lock()[&channel_id].expected, 1);
         assert!(peer.outgoing_acks.lock()[&channel_id].dirty);
     }
@@ -10639,9 +10708,9 @@ mod tests {
             delivery: DeliveryMethod::ReliableOrdered,
             payload: Bytes::from(sequence.to_le_bytes().to_vec()),
         };
-        admit_reliable_ordered(&handle, &tx, 0, &peer, channel_id, 0, event(0), None).unwrap();
+        admit_reliable_ordered(&handle, &tx, 0, &peer, channel_id, 0, || event(0), None).unwrap();
         let first = regular.try_recv().unwrap();
-        admit_reliable_ordered(&handle, &tx, 0, &peer, channel_id, 2, event(2), None).unwrap();
+        admit_reliable_ordered(&handle, &tx, 0, &peer, channel_id, 2, || event(2), None).unwrap();
         assert_eq!(
             peer.remote_ordered_sequence.lock()[&channel_id]
                 .future
@@ -10649,7 +10718,7 @@ mod tests {
             1
         );
         drop(first);
-        admit_reliable_ordered(&handle, &tx, 0, &peer, channel_id, 1, event(1), None).unwrap();
+        admit_reliable_ordered(&handle, &tx, 0, &peer, channel_id, 1, || event(1), None).unwrap();
         assert_eq!(
             peer.remote_ordered_sequence.lock()[&channel_id]
                 .future
@@ -11038,7 +11107,10 @@ mod tests {
             build_outbound_packet(&peer, channels::CHAT, DeliveryMethod::ReliableOrdered, &[2]);
         let (channel_id, sequence) = built.reliable_key.unwrap();
         record_pending_reliable(&peer, channel_id, sequence, built.bytes.clone(), None);
-        peer.pending_datagrams.lock().push_back(built.bytes);
+        peer.pending_datagrams.lock().push_back(StagedDatagram {
+            bytes: built.bytes,
+            oldest_generation: 0,
+        });
         assert_eq!(
             handle.depths_snapshot(),
             TransportDepthSnapshot {
@@ -12638,6 +12710,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configured_ping_timeout_and_fixed_mtu_reach_the_socket() {
+        for (discovery, fixed_mtu) in [(false, 0), (true, 900)] {
+            let config = ServerConfig {
+                ping_interval: 35,
+                disconnect_timeout: 350,
+                mtu_discovery: discovery,
+                mtu_override: fixed_mtu,
+                ..ServerConfig::default()
+            };
+            let (server, mut events) =
+                TransportHandle::bind_with_server_config(loopback_addr(0), &config)
+                    .await
+                    .unwrap();
+            let client = UdpSocket::bind(loopback_addr(0)).await.unwrap();
+            let session = server
+                .accept_session(&ConnectionRequest {
+                    remote_addr: client.local_addr().unwrap(),
+                    connection_number: 0,
+                    connect_time: 1,
+                    local_peer_id: 0,
+                    payload: Bytes::new(),
+                })
+                .await
+                .unwrap();
+            let mtu = if fixed_mtu == 0 {
+                LITENETLIB_INITIAL_MTU
+            } else {
+                fixed_mtu as usize
+            };
+            assert_eq!(server.peer_mtu(session.peer_id()), mtu);
+            if fixed_mtu > 0 {
+                assert!(matches!(
+                    server
+                        .send_session(&session, 1, DeliveryMethod::Unreliable, &vec![0; mtu])
+                        .await,
+                    Err(TransportError::PacketTooLarge)
+                ));
+                server
+                    .send_session(&session, 1, DeliveryMethod::ReliableOrdered, &vec![0; mtu])
+                    .await
+                    .unwrap();
+            }
+            session.state.mtu_probe.lock().next_at = Instant::now();
+            let mut packet = [0u8; 2048];
+            time::timeout(Duration::from_secs(1), async {
+                let mut pings = 0;
+                while pings < 2 {
+                    let len = client.recv(&mut packet).await.unwrap();
+                    assert!(len <= mtu);
+                    let property = PacketProperty::from_byte(packet[0]);
+                    assert_ne!(property, Some(PacketProperty::MtuCheck));
+                    pings += usize::from(property == Some(PacketProperty::Ping));
+                }
+            })
+            .await
+            .unwrap();
+            time::timeout(Duration::from_secs(2), async {
+                while let Some(event) = events.recv().await {
+                    if matches!(
+                        event,
+                        ServerEvent::PeerDisconnected {
+                            reason: DisconnectReason::Timeout,
+                            ..
+                        }
+                    ) {
+                        return;
+                    }
+                }
+                panic!("transport event stream closed");
+            })
+            .await
+            .unwrap();
+            server.shutdown();
+        }
+    }
+
+    #[tokio::test]
     async fn negotiated_mtu_allows_larger_merged_unreliable_datagram() {
         let (server, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
         let client = UdpSocket::bind(loopback_addr(0)).await.unwrap();
@@ -12652,7 +12801,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(server.peer_mtu(peer), MAX_MERGED_PACKET_SIZE);
+        assert_eq!(server.peer_mtu(peer), LITENETLIB_INITIAL_MTU);
 
         let mut recv = vec![0u8; 2048];
         time::timeout(Duration::from_secs(5), async {
@@ -12740,12 +12889,13 @@ mod tests {
             pending_datagrams: parking_lot::Mutex::new(VecDeque::new()),
             pending_datagram_bytes: AtomicUsize::new(0),
             reliable_send_turn: parking_lot::Mutex::new(()),
+            admitted_generation: AtomicU64::new(0),
             outgoing_reliable: parking_lot::Mutex::new(HashMap::new()),
             queued_reliable_bytes: AtomicUsize::new(0),
             queued_reliable_packets: AtomicUsize::new(0),
             outgoing_acks: parking_lot::Mutex::new(HashMap::new()),
             reliable_active: AtomicBool::new(false),
-            confirmed_mtu: AtomicUsize::new(MAX_MERGED_PACKET_SIZE),
+            confirmed_mtu: AtomicUsize::new(LITENETLIB_INITIAL_MTU),
             mtu_probe: parking_lot::Mutex::new(MtuProbeState::new(Instant::now())),
         };
         let payload = (0..RELIABLE_FRAGMENT_PAYLOAD_SIZE * 2 + 1)
@@ -13090,7 +13240,7 @@ mod tests {
             .iter()
             .map(|packet| (packet[1], packet[2..].to_vec()))
             .collect();
-        let datagrams = build_send_datagrams(0, true, packets);
+        let datagrams = build_send_datagrams(0, MAX_MERGED_PACKET_SIZE, true, packets);
         assert!(!datagrams.is_empty());
         for datagram in &datagrams {
             assert_eq!(datagram[0] & 0x1f, PacketProperty::CompactMerged as u8);
@@ -13143,7 +13293,12 @@ mod tests {
         channeled.extend_from_slice(&[10, 11]);
         let mut unreliable = vec![PacketProperty::Unreliable as u8, channels::AVATAR];
         unreliable.extend_from_slice(&[1, 2, 3]);
-        let datagrams = build_send_datagrams(0, true, vec![unreliable.clone(), channeled.clone()]);
+        let datagrams = build_send_datagrams(
+            0,
+            MAX_MERGED_PACKET_SIZE,
+            true,
+            vec![unreliable.clone(), channeled.clone()],
+        );
         assert_eq!(datagrams.len(), 1);
         assert_eq!(datagrams[0][0] & 0x1f, PacketProperty::CompactMerged as u8);
         process_compact_merged_packet(&handle, &tx, remote_addr, 0, &datagrams[0], &peer_state)

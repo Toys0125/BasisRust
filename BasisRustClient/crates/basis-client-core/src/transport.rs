@@ -1,4 +1,6 @@
-use basis_transport::{relative_sequence, PacketProperty, DEFAULT_WINDOW_SIZE, MAX_SEQUENCE};
+use basis_transport::{
+    relative_sequence, DeliveryMethod, PacketProperty, DEFAULT_WINDOW_SIZE, MAX_SEQUENCE,
+};
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -269,6 +271,8 @@ pub(crate) struct ReliableReceiveState {
     /// LiteNetLib's `_remoteWindowStart`: the oldest sequence still inside the ACK window.
     pub(crate) window_start: [u16; 256],
     pub(crate) started: [bool; 256],
+    /// LiteNetLib SequencedChannel starts at zero, with the first packet numbered one.
+    latest_sequenced: [u16; 64],
     /// LiteNetLib's `_mustSendAcks`, per channel: the window has changed and an ACK is owed.
     /// The C# sets this on arrival and flushes it in `SendNextPackets`, which the network
     /// update tick calls; it never sends an ACK inline. We do the same, because sending one
@@ -283,12 +287,41 @@ impl Default for ReliableReceiveState {
             received: [0; 256],
             window_start: [0; 256],
             started: [false; 256],
+            latest_sequenced: [0; 64],
             ack_dirty: [false; 256],
         }
     }
 }
 
 impl ReliableReceiveState {
+    pub(crate) fn mark_reliable(&mut self, channel_id: u8, sequence: u16) -> bool {
+        if DeliveryMethod::from_channel_id(channel_id) != DeliveryMethod::ReliableSequenced {
+            return self.mark_new(channel_id, sequence);
+        }
+        if sequence >= MAX_SEQUENCE {
+            return false;
+        }
+        // A retry, even one older than the latest update, re-arms the latest ACK.
+        self.ack_dirty[channel_id as usize] = true;
+        let latest = &mut self.latest_sequenced[usize::from(channel_id / 4)];
+        if relative_sequence(sequence, *latest) <= 0 {
+            return false;
+        }
+        *latest = sequence;
+        true
+    }
+
+    pub(crate) fn ack_for_channel(&self, channel_id: u8) -> Option<(u16, Vec<u8>)> {
+        if DeliveryMethod::from_channel_id(channel_id) == DeliveryMethod::ReliableSequenced {
+            Some((
+                self.latest_sequenced[usize::from(channel_id / 4)],
+                Vec::new(),
+            ))
+        } else {
+            self.ack_window(channel_id)
+        }
+    }
+
     /// Record a received sequence, returning whether it is newly seen.
     ///
     /// A `false` return for a *duplicate* still has to be acknowledged by the caller -- that is

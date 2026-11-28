@@ -122,25 +122,11 @@ pub(crate) fn configure_load_sink_socket(socket: &UdpSocket) -> std::io::Result<
         return Err(std::io::Error::last_os_error());
     }
 
-    // Once bulk unreliable receive is filtered, synthetic peers do not need multi-megabyte
-    // socket queues. Keep enough room for bursts of ACK/auth/control traffic while reducing
-    // kernel memory pressure for 1000 sockets.
-    let buffer_bytes: libc::c_int = 64 * 1024;
-    for option in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
-        let rc = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                option,
-                (&buffer_bytes as *const libc::c_int).cast(),
-                std::mem::size_of_val(&buffer_bytes) as libc::socklen_t,
-            )
-        };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok(())
+    // A merged datagram can carry reliable join data. Leave room for a full
+    // receive window while the shared worker services other filtered sockets.
+    let socket = socket2::SockRef::from(socket);
+    socket.set_recv_buffer_size(256 * 1024)?;
+    socket.set_send_buffer_size(64 * 1024)
 }
 
 #[cfg(not(target_os = "linux"))]

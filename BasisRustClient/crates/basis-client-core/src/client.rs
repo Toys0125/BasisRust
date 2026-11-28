@@ -242,7 +242,11 @@ impl BasisClient {
                 .flatten(),
             scene_session: (index == 0).then(|| config.scene_session.clone()).flatten(),
             persistence_session: config.persistence_session.clone(),
-            image_benchmark: config.image_benchmark.clone(),
+            image_benchmark: config
+                .image_benchmark
+                .as_ref()
+                .filter(|session| index < session.client_count())
+                .cloned(),
             image_network_id: AtomicU16::new(u16::MAX),
             packet_diagnostics: PacketDiagnostics::default(),
             avatar_diagnostics: ClientAvatarDiagnostics::enabled_from_env()
@@ -920,13 +924,15 @@ impl BasisClient {
     }
 
     pub(crate) async fn observe_avatar_channel(&self, channel: u8, payload: &[u8]) {
+        let mut image_scene = false;
         if matches!(channel, channels::SCENE | channels::DIRECT_SCENE_SERVER) {
             let image_network_id = self.image_network_id.load(Ordering::Acquire);
             if let (Some(session), true) = (&self.image_benchmark, image_network_id != u16::MAX) {
+                image_scene = payload.get(2..4) == Some(image_network_id.to_le_bytes().as_slice());
                 session.observe(self.index, image_network_id, payload);
             }
         }
-        if channel == channels::SCENE {
+        if channel == channels::SCENE && !image_scene {
             if let Some(session) = &self.scene_session {
                 session.observe(payload);
             }
@@ -1012,6 +1018,29 @@ impl BasisClient {
             .await
     }
 
+    pub(crate) fn accept_channeled_sequence(
+        &self,
+        channel_id: u8,
+        sequence: u16,
+        fragmented: bool,
+    ) -> bool {
+        match DeliveryMethod::from_channel_id(channel_id) {
+            DeliveryMethod::ReliableSequenced if fragmented => return false,
+            DeliveryMethod::ReliableOrdered
+            | DeliveryMethod::ReliableUnordered
+            | DeliveryMethod::ReliableSequenced => {}
+            _ => return true,
+        }
+        let Some(is_new) = self
+            .reliable_receive_state()
+            .map(|mut state| state.mark_reliable(channel_id, sequence))
+        else {
+            return false;
+        };
+        self.ack_pending.store(true, Ordering::Relaxed);
+        is_new
+    }
+
     async fn handle_channeled_packet(
         &self,
         channel_id: u8,
@@ -1020,32 +1049,8 @@ impl BasisClient {
         fragmented: bool,
     ) -> Result<()> {
         let channel = channel_id / 4;
-        let delivery = DeliveryMethod::from_channel_id(channel_id);
-        if matches!(
-            delivery,
-            DeliveryMethod::ReliableOrdered | DeliveryMethod::ReliableUnordered
-        ) {
-            // Record first, then let the ACK flush pick the window up: `ack_window` reports what
-            // has been received so far, so the sequence being handled has to be in the bitmap.
-            // `mark_new` also arms the channel's dirty flag -- for duplicates too, which is
-            // what lets a lost ACK recover -- and the flush sends one datagram per armed
-            // channel rather than one per received packet.
-            let Some(is_new) = self
-                .reliable_receive_state()
-                .map(|mut state| state.mark_new(channel_id, sequence))
-            else {
-                return Ok(());
-            };
-            self.ack_pending.store(true, Ordering::Relaxed);
-            if !is_new {
-                trace!(
-                    "client {} suppressed duplicate reliable packet channel_id={} sequence={}",
-                    self.index,
-                    channel_id,
-                    sequence
-                );
-                return Ok(());
-            }
+        if !self.accept_channeled_sequence(channel_id, sequence, fragmented) {
+            return Ok(());
         }
 
         let mut assembled = None;
@@ -1085,16 +1090,18 @@ impl BasisClient {
             diagnostics.receive(channel, payload);
         }
 
+        let mut image_scene = false;
         if matches!(channel, channels::SCENE | channels::DIRECT_SCENE_SERVER) {
             if let (Some(session), Some(network_id)) = (
                 &self.image_benchmark,
                 (self.image_network_id.load(Ordering::Acquire) != u16::MAX)
                     .then(|| self.image_network_id.load(Ordering::Relaxed)),
             ) {
+                image_scene = payload.get(2..4) == Some(network_id.to_le_bytes().as_slice());
                 session.observe(self.index, network_id, payload);
             }
         }
-        if channel == channels::SCENE {
+        if channel == channels::SCENE && !image_scene {
             if let Some(session) = &self.scene_session {
                 session.observe(payload);
             }
@@ -1230,15 +1237,9 @@ impl BasisClient {
         Ok(())
     }
 
-    /// Acknowledge every channel whose receive window has changed since the last ACK.
-    ///
-    /// This is LiteNetLib's batching: the C# sets `_mustSendAcks` on arrival and flushes the
-    /// accumulated window from `SendNextPackets` on the network update tick, so a burst of
-    /// reliable packets costs one ACK rather than one per packet. The bytes are identical either
-    /// way -- a full window with the same window start -- so this changes volume, not protocol.
-    ///
-    /// Windows are rendered under the lock and sent outside it, so a slow socket write never
-    /// blocks packet reception.
+    /// Flush one ACK per dirty channel: the absolute bitmap for ordered/unordered traffic,
+    /// or just the latest sequence for reliable sequenced traffic. Snapshot under the lock
+    /// so socket writes never block reception.
     pub(crate) async fn flush_acks(&self) -> Result<()> {
         let pending = {
             let Some(mut received) = self.reliable_receive_state() else {
@@ -1249,7 +1250,7 @@ impl BasisClient {
                 .into_iter()
                 .filter_map(|channel_id| {
                     received
-                        .ack_window(channel_id)
+                        .ack_for_channel(channel_id)
                         .map(|window| (channel_id, window))
                 })
                 .collect::<Vec<_>>()

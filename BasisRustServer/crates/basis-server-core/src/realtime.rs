@@ -111,13 +111,10 @@ impl AvatarPending {
             + self.delta.is_some() as usize
     }
 
-    fn drain(&mut self) -> Vec<Input> {
-        let mut inputs = [self.high_pose.take(), self.pose.take(), self.delta.take()]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-        inputs.sort_by_key(|input| input.arrival_order);
-        inputs
+    fn into_inputs(self) -> impl Iterator<Item = Input> {
+        let mut slots = [self.high_pose, self.pose, self.delta];
+        slots.sort_unstable_by_key(|slot| slot.as_ref().map(|input| input.arrival_order));
+        slots.into_iter().flatten()
     }
 }
 
@@ -240,11 +237,12 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
                 thread::Builder::new()
                     .name("BSR-AvatarInput".into())
                     .spawn(move || {
+                        let mut batch = HashMap::new();
                         while !avatar_state.shutdown.load(Ordering::Relaxed) {
                             avatar_state.avatar_sync.poll_memory_reclaim();
-                            let pending = std::mem::take(&mut *avatar_input.lock());
-                            for (peer, mut pending) in pending {
-                                for input in pending.drain() {
+                            std::mem::swap(&mut batch, &mut *avatar_input.lock());
+                            for (peer, pending) in batch.drain() {
+                                for input in pending.into_inputs() {
                                     let Some(_lease) = input.session.try_read_lease() else {
                                         avatar_state
                                             .statistics
@@ -972,7 +970,7 @@ mod tests {
         pending.push(input(&session, channels::PLAYER_AVATAR_LOW, 7, now));
         pending.push(input(&session, channels::PLAYER_AVATAR_HIGH, 8, now));
 
-        let drained = pending.drain();
+        let drained = pending.into_inputs().collect::<Vec<_>>();
         assert_eq!(
             drained.iter().map(|i| i.payload[0]).collect::<Vec<_>>(),
             [7, 8]

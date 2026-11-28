@@ -131,6 +131,35 @@ pub(crate) fn jittered_duration(base: Duration, jitter_percent: u8, state: &mut 
     )
 }
 
+async fn send_random_movement(client: &BasisClient, start: SystemTime, cadence: CadenceOptions) {
+    let sequence = client.movement_sequence.fetch_add(1, Ordering::Relaxed);
+    let mut pose = client.pose.lock().await;
+    let datagram = pose.write_movement_datagram_with_additional(
+        sequence,
+        start,
+        cadence.allow_position_drift,
+        cadence.additional_avatar_bytes,
+    );
+    if let Some(diagnostics) = &client.avatar_diagnostics {
+        diagnostics
+            .movement_frame_visits
+            .fetch_add(1, Ordering::Relaxed);
+        diagnostics.generated_full.fetch_add(1, Ordering::Relaxed);
+        diagnostics.last_sequence.store(sequence, Ordering::Relaxed);
+    }
+    let result = client.send_connected(datagram).await;
+    if let Some(diagnostics) = &client.avatar_diagnostics {
+        if result.is_ok() {
+            diagnostics.socket_sent_full.fetch_add(1, Ordering::Relaxed);
+        } else {
+            diagnostics.send_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if let Err(err) = result {
+        trace!("movement send failed for {}: {err}", client.index);
+    }
+}
+
 pub(crate) async fn movement_workers(
     clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
     shutdown: Arc<AtomicBool>,
@@ -289,17 +318,7 @@ pub(crate) async fn movement_workers(
                         if client.connected.load(Ordering::Relaxed)
                             && client.metadata_state().is_some()
                         {
-                            let sequence = client.movement_sequence.fetch_add(1, Ordering::Relaxed);
-                            let mut pose = client.pose.lock().await;
-                            let datagram = pose.write_movement_datagram_with_additional(
-                                sequence,
-                                start,
-                                cadence.allow_position_drift,
-                                cadence.additional_avatar_bytes,
-                            );
-                            if let Err(err) = client.send_connected(datagram).await {
-                                trace!("movement send failed for {}: {err}", client.index);
-                            }
+                            send_random_movement(client, start, cadence).await;
                         }
                         idx += worker_count;
                     }
@@ -362,17 +381,7 @@ pub(crate) async fn movement_workers(
                         if client.connected.load(Ordering::Relaxed)
                             && client.metadata_state().is_some()
                         {
-                            let sequence = client.movement_sequence.fetch_add(1, Ordering::Relaxed);
-                            let mut pose = client.pose.lock().await;
-                            let datagram = pose.write_movement_datagram_with_additional(
-                                sequence,
-                                start,
-                                cadence.allow_position_drift,
-                                cadence.additional_avatar_bytes,
-                            );
-                            if let Err(err) = client.send_connected(datagram).await {
-                                trace!("movement send failed for {}: {err}", client.index);
-                            }
+                            send_random_movement(client, start, cadence).await;
                         }
                     }
                     let interval = jittered_duration(

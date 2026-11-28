@@ -52,8 +52,18 @@ def mixed_cli(args):
     return flags
 
 
+def avatar_motion_options(mode):
+    if mode == 'fixed':
+        return ['--movement-interval-ms', '20', '--movement-jitter-percent', '0', '--no-spread',
+                '--unity-avatar-policy', '--unity-frame-rate', '60', '--unity-pose-amplitude-degrees', '20']
+    if mode == 'random-walk':
+        return ['--movement-interval-ms', '20', '--movement-jitter-percent', '10']
+    raise ValueError(f'Unknown avatar motion policy: {mode}')
+
+
 def workload_metadata(args):
-    return {**{k: getattr(args, k) for k in WORKLOAD_FIELDS},
+    return {**({'avatar_motion': args.avatar_motion} if hasattr(args, 'avatar_motion') else {}),
+            **{k: getattr(args, k) for k in WORKLOAD_FIELDS},
             **{k: getattr(args, k, default) for k, default in MIXED_DEFAULTS.items()}}
 
 
@@ -275,8 +285,7 @@ def run_workload(args, output, server_env, client_env):
     client_cmd = [str(args.client), '--config', str(args.client_config), '--ip', '127.0.0.1',
                   '--port', str(args.port), '--clients', str(args.clients), '--no-reconnect',
                   '--connect-timeout-ms', '60000', '--connect-batch-size', '25', '--connect-batch-delay-ms', '250',
-                  '--movement-interval-ms', '20', '--movement-jitter-percent', '0', '--no-spread',
-                  '--unity-avatar-policy', '--unity-frame-rate', '60', '--unity-pose-amplitude-degrees', '20',
+                  *avatar_motion_options(getattr(args, 'avatar_motion', 'fixed')),
                   '--observe-avatar-csv', str(output / 'observer.csv'), '--avatar-observe-radius', '40',
                   '--avatar-observe-expected-peers', str(args.clients - 1),
                   '--observe-avatar-start-file', str(marker), '--observe-avatar-window-secs', str(args.window_seconds)]
