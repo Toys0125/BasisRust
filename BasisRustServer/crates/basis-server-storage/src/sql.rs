@@ -147,6 +147,8 @@ impl SqlPlayerStorage {
         table: &str,
         allow_sqlite_fallback: bool,
     ) -> Result<(Self, SqlBackend)> {
+        // Dynamic SQL interpolates this identifier, derived schema names and fixed SQL
+        // fragments. Account identifiers and payloads are passed as bound parameters.
         anyhow::ensure!(
             !table.is_empty() && table.len() <= 63 &&
             table.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_') &&
@@ -282,11 +284,15 @@ impl SqlPlayerStorage {
                 );
                 let (backend, records, bytes): (&'static str, i64, i64) = match &self.pool {
                     Pool::Postgres(pool) => {
-                        let row = sqlx::query(&query).fetch_one(pool).await?;
+                        let row = sqlx::query(sqlx::AssertSqlSafe(query))
+                            .fetch_one(pool)
+                            .await?;
                         ("postgresql", row.try_get("records")?, row.try_get("bytes")?)
                     }
                     Pool::Sqlite(pool) => {
-                        let row = sqlx::query(&query).fetch_one(pool).await?;
+                        let row = sqlx::query(sqlx::AssertSqlSafe(query))
+                            .fetch_one(pool)
+                            .await?;
                         ("sqlite", row.try_get("records")?, row.try_get("bytes")?)
                     }
                 };
@@ -299,19 +305,19 @@ impl SqlPlayerStorage {
             StorageAdminAction::Inspect(owner) => {
                 let data: Option<Vec<u8>> = match &self.pool {
                     Pool::Postgres(pool) => {
-                        sqlx::query_scalar(&format!(
+                        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                             "SELECT payload FROM {} WHERE owner=$1",
                             self.table
-                        ))
+                        )))
                         .bind(&owner)
                         .fetch_optional(pool)
                         .await?
                     }
                     Pool::Sqlite(pool) => {
-                        sqlx::query_scalar(&format!(
+                        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                             "SELECT payload FROM {} WHERE owner=?1",
                             self.table
-                        ))
+                        )))
                         .bind(&owner)
                         .fetch_optional(pool)
                         .await?
@@ -343,10 +349,13 @@ impl SqlPlayerStorage {
                                 .bind(key2)
                                 .execute(&mut *tx)
                                 .await?;
-                            sqlx::query(&format!("DELETE FROM {} WHERE owner=$1", self.table))
-                                .bind(&owner)
-                                .execute(&mut *tx)
-                                .await?;
+                            sqlx::query(sqlx::AssertSqlSafe(format!(
+                                "DELETE FROM {} WHERE owner=$1",
+                                self.table
+                            )))
+                            .bind(&owner)
+                            .execute(&mut *tx)
+                            .await?;
                             Ok((tx, ()))
                         })
                         .await?;
@@ -354,10 +363,13 @@ impl SqlPlayerStorage {
                     Pool::Sqlite(pool) => {
                         commit_with_deadline(Duration::from_secs(5), async {
                             let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-                            sqlx::query(&format!("DELETE FROM {} WHERE owner=?1", self.table))
-                                .bind(&owner)
-                                .execute(&mut *tx)
-                                .await?;
+                            sqlx::query(sqlx::AssertSqlSafe(format!(
+                                "DELETE FROM {} WHERE owner=?1",
+                                self.table
+                            )))
+                            .bind(&owner)
+                            .execute(&mut *tx)
+                            .await?;
                             Ok((tx, ()))
                         })
                         .await?;
@@ -454,7 +466,7 @@ impl SqlPlayerStorage {
         } else {
             format!("SELECT payload FROM {} WHERE owner = $1", self.table)
         };
-        let data: Option<Vec<u8>> = sqlx::query(&select)
+        let data: Option<Vec<u8>> = sqlx::query(sqlx::AssertSqlSafe(select))
             .bind(owner)
             .fetch_optional(&mut *tx)
             .await?
@@ -473,7 +485,7 @@ impl SqlPlayerStorage {
                 "SELECT used FROM {} WHERE id=1 FOR UPDATE",
                 self.usage_table
             );
-            let global_used: i64 = sqlx::query(&query_total)
+            let global_used: i64 = sqlx::query(sqlx::AssertSqlSafe(query_total))
                 .fetch_one(&mut *tx)
                 .await?
                 .try_get("used")?;
@@ -489,13 +501,13 @@ impl SqlPlayerStorage {
                 return Ok((tx, reply));
             }
             if payload.is_empty() {
-                sqlx::query(&format!("DELETE FROM {} WHERE owner=$1", self.table))
+                sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE owner=$1", self.table)))
                     .bind(owner)
                     .execute(&mut *tx)
                     .await?;
             } else {
                 let upsert = format!("INSERT INTO {} (owner, payload) VALUES ($1, $2) ON CONFLICT(owner) DO UPDATE SET payload = EXCLUDED.payload", self.table);
-                sqlx::query(&upsert)
+                sqlx::query(sqlx::AssertSqlSafe(upsert))
                     .bind(owner)
                     .bind(payload)
                     .execute(&mut *tx)
@@ -525,7 +537,7 @@ impl SqlPlayerStorage {
             pool.begin().await?
         };
         let select = format!("SELECT payload FROM {} WHERE owner = ?1", self.table);
-        let data: Option<Vec<u8>> = sqlx::query(&select)
+        let data: Option<Vec<u8>> = sqlx::query(sqlx::AssertSqlSafe(select))
             .bind(owner)
             .fetch_optional(&mut *tx)
             .await?
@@ -541,7 +553,7 @@ impl SqlPlayerStorage {
                 serde_json::to_vec(&updated)?
             };
             let query_total = format!("SELECT used FROM {} WHERE id=1", self.usage_table);
-            let global_used: i64 = sqlx::query(&query_total)
+            let global_used: i64 = sqlx::query(sqlx::AssertSqlSafe(query_total))
                 .fetch_one(&mut *tx)
                 .await?
                 .try_get("used")?;
@@ -557,13 +569,13 @@ impl SqlPlayerStorage {
                 return Ok((tx, reply));
             }
             if payload.is_empty() {
-                sqlx::query(&format!("DELETE FROM {} WHERE owner=?1", self.table))
+                sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE owner=?1", self.table)))
                     .bind(owner)
                     .execute(&mut *tx)
                     .await?;
             } else {
                 let upsert = format!("INSERT INTO {} (owner, payload) VALUES (?1, ?2) ON CONFLICT(owner) DO UPDATE SET payload=excluded.payload", self.table);
-                sqlx::query(&upsert)
+                sqlx::query(sqlx::AssertSqlSafe(upsert))
                     .bind(owner)
                     .bind(payload)
                     .execute(&mut *tx)
@@ -603,24 +615,27 @@ mod tests {
         let Pool::Sqlite(pool) = &storage.pool else {
             unreachable!()
         };
-        let used: i64 = sqlx::query_scalar(&format!(
+        let used: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT used FROM {} WHERE id=1",
             storage.usage_table
-        ))
+        )))
         .fetch_one(pool)
         .await
         .unwrap();
-        let sum: i64 = sqlx::query_scalar(&format!(
+        let sum: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COALESCE(SUM(length(payload)),0) FROM {}",
             storage.table
-        ))
+        )))
         .fetch_one(pool)
         .await
         .unwrap();
-        let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {}", storage.table))
-            .fetch_one(pool)
-            .await
-            .unwrap();
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {}",
+            storage.table
+        )))
+        .fetch_one(pool)
+        .await
+        .unwrap();
         (used, sum, count)
     }
 
@@ -733,10 +748,10 @@ mod tests {
             sqlite_usage(&first).await,
             (size + empty.len() as i64, size + empty.len() as i64, 2)
         );
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {} SET used=999999 WHERE id=1",
             first.usage_table
-        ))
+        )))
         .execute(pool)
         .await
         .unwrap();
@@ -783,10 +798,10 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {} SET cleanup_version=0 WHERE id=1",
             storage.usage_table
-        ))
+        )))
         .execute(pool)
         .await
         .unwrap();
@@ -909,10 +924,10 @@ mod tests {
                 .status,
             StorageStatus::Ok
         );
-        let size: i64 = sqlx::query_scalar(&format!(
+        let size: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT used FROM {} WHERE id=1",
             first.usage_table
-        ))
+        )))
         .fetch_one(pool)
         .await
         .unwrap();
@@ -954,23 +969,25 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        sqlx::query(&format!("INSERT INTO {table} VALUES ('legacy',$1)"))
-            .bind(&empty)
-            .execute(pool)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {table} VALUES ('legacy',$1)"
+        )))
+        .bind(&empty)
+        .execute(pool)
+        .await
+        .unwrap();
         let (restarted, backend) = SqlPlayerStorage::connect(&url, None, &table).await.unwrap();
         assert_eq!(backend, SqlBackend::PostgreSql);
-        let used: i64 = sqlx::query_scalar(&format!(
+        let used: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT used FROM {} WHERE id=1",
             first.usage_table
-        ))
+        )))
         .fetch_one(pool)
         .await
         .unwrap();
-        let sum: i64 = sqlx::query_scalar(&format!(
+        let sum: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COALESCE(SUM(octet_length(payload)),0)::BIGINT FROM {table}"
-        ))
+        )))
         .fetch_one(pool)
         .await
         .unwrap();
@@ -985,16 +1002,16 @@ mod tests {
                 .unwrap(),
             crate::admin::StorageAdminReply::Repaired { removed_empty: 1 }
         ));
-        let used: i64 = sqlx::query_scalar(&format!(
+        let used: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT used FROM {} WHERE id=1",
             first.usage_table
-        ))
+        )))
         .fetch_one(pool)
         .await
         .unwrap();
-        let sum: i64 = sqlx::query_scalar(&format!(
+        let sum: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COALESCE(SUM(octet_length(payload)),0)::BIGINT FROM {table}"
-        ))
+        )))
         .fetch_one(pool)
         .await
         .unwrap();
@@ -1004,24 +1021,25 @@ mod tests {
                 .execute(owner, req(StorageOp::Delete, vec![]), 1024, 0)
                 .await;
         }
-        let used: i64 = sqlx::query_scalar(&format!(
+        let used: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT used FROM {} WHERE id=1",
             first.usage_table
-        ))
+        )))
         .fetch_one(pool)
         .await
         .unwrap();
-        let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-            .fetch_one(pool)
-            .await
-            .unwrap();
+        let count: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .fetch_one(pool)
+                .await
+                .unwrap();
         assert_eq!((used, count), (0, 0));
         // A connected database with an unusable schema must not silently select
         // SQLite and expose an unrelated empty dataset.
         let view = format!("{table}_view");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE VIEW {view} AS SELECT owner,payload FROM {table}"
-        ))
+        )))
         .execute(pool)
         .await
         .unwrap();
@@ -1044,34 +1062,48 @@ mod tests {
                 "schema errors must never create SQLite, even with fallback enabled"
             );
         }
-        sqlx::query(&format!("DROP VIEW {view}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP VIEW {view}")))
             .execute(pool)
             .await
             .unwrap();
-        sqlx::query(&format!("DROP TABLE {other_table} CASCADE"))
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TABLE {other_table} CASCADE"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP FUNCTION {}_fn()",
+            other_storage.usage_table
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TABLE {}",
+            other_storage.usage_table
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {table} CASCADE")))
             .execute(pool)
             .await
             .unwrap();
-        sqlx::query(&format!("DROP FUNCTION {}_fn()", other_storage.usage_table))
-            .execute(pool)
-            .await
-            .unwrap();
-        sqlx::query(&format!("DROP TABLE {}", other_storage.usage_table))
-            .execute(pool)
-            .await
-            .unwrap();
-        sqlx::query(&format!("DROP TABLE {table} CASCADE"))
-            .execute(pool)
-            .await
-            .unwrap();
-        sqlx::query(&format!("DROP FUNCTION {}_fn()", first.usage_table))
-            .execute(pool)
-            .await
-            .unwrap();
-        sqlx::query(&format!("DROP TABLE {}", first.usage_table))
-            .execute(pool)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP FUNCTION {}_fn()",
+            first.usage_table
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TABLE {}",
+            first.usage_table
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
     }
     fn req(op: StorageOp, value: Vec<u8>) -> StorageRequest {
         StorageRequest {
@@ -1166,20 +1198,20 @@ mod tests {
         // A corrupt SQL row must be removable without deserializing its payload.
         match &storage.pool {
             Pool::Postgres(pool) => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "INSERT INTO {} (owner,payload) VALUES ('corrupt',$1)",
                     storage.table
-                ))
+                )))
                 .bind(b"bad".to_vec())
                 .execute(pool)
                 .await
                 .unwrap();
             }
             Pool::Sqlite(pool) => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "INSERT INTO {} (owner,payload) VALUES ('corrupt',?1)",
                     storage.table
-                ))
+                )))
                 .bind(b"bad".to_vec())
                 .execute(pool)
                 .await

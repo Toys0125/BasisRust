@@ -16,7 +16,7 @@ required-features = ["sql-storage"]
 anyhow.workspace = true
 basis-protocol = { path = "../basis-protocol" }
 sha2.workspace = true
-sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "sqlite"], optional = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "sqlite"], optional = true }
 tokio.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true

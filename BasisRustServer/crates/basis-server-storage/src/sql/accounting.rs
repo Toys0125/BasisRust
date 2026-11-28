@@ -28,24 +28,26 @@ pub(super) async fn init_postgres(pool: &PgPool, table: &str) -> Result<()> {
         .bind(key2)
         .execute(&mut *tx)
         .await?;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE TABLE IF NOT EXISTS {table} (owner TEXT PRIMARY KEY, payload BYTEA NOT NULL)"
-    ))
+    )))
     .execute(&mut *tx)
     .await?;
     // Block outside writers until the counter and its triggers are installed.
-    sqlx::query(&format!("LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE"))
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(&format!("CREATE TABLE IF NOT EXISTS {usage} (id INTEGER PRIMARY KEY CHECK (id=1), used BIGINT NOT NULL CHECK (used>=0), cleanup_version INTEGER NOT NULL DEFAULT 0)")).execute(&mut *tx).await?;
-    sqlx::query(&format!(
-        "ALTER TABLE {usage} ADD COLUMN IF NOT EXISTS cleanup_version INTEGER NOT NULL DEFAULT 0"
-    ))
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE"
+    )))
     .execute(&mut *tx)
     .await?;
-    sqlx::query(&format!("INSERT INTO {usage} (id, used, cleanup_version) VALUES (1, 0, 0) ON CONFLICT(id) DO NOTHING")).execute(&mut *tx).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TABLE IF NOT EXISTS {usage} (id INTEGER PRIMARY KEY CHECK (id=1), used BIGINT NOT NULL CHECK (used>=0), cleanup_version INTEGER NOT NULL DEFAULT 0)"))).execute(&mut *tx).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE {usage} ADD COLUMN IF NOT EXISTS cleanup_version INTEGER NOT NULL DEFAULT 0"
+    )))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {usage} (id, used, cleanup_version) VALUES (1, 0, 0) ON CONFLICT(id) DO NOTHING"))).execute(&mut *tx).await?;
     let function = format!("{usage}_fn");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"
         CREATE OR REPLACE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$
         DECLARE delta BIGINT;
@@ -58,24 +60,27 @@ pub(super) async fn init_postgres(pool: &PgPool, table: &str) -> Result<()> {
             RETURN NULL;
         END $$
     "#
-    ))
+    )))
     .execute(&mut *tx)
     .await?;
-    sqlx::query(&format!("DROP TRIGGER IF EXISTS {usage}_tr ON {table}"))
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(&format!("CREATE TRIGGER {usage}_tr AFTER INSERT OR UPDATE OR DELETE ON {table} FOR EACH ROW EXECUTE FUNCTION {function}()")).execute(&mut *tx).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER IF EXISTS {usage}_tr ON {table}"
+    )))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TRIGGER {usage}_tr AFTER INSERT OR UPDATE OR DELETE ON {table} FOR EACH ROW EXECUTE FUNCTION {function}()"))).execute(&mut *tx).await?;
 
-    let version: i32 =
-        sqlx::query_scalar(&format!("SELECT cleanup_version FROM {usage} WHERE id=1"))
-            .fetch_one(&mut *tx)
-            .await?;
+    let version: i32 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT cleanup_version FROM {usage} WHERE id=1"
+    )))
+    .fetch_one(&mut *tx)
+    .await?;
     let needs_cleanup = version < CLEANUP_SCHEMA_VERSION as i32;
     reconcile_postgres(&mut tx, table, &usage, needs_cleanup).await?;
     if needs_cleanup {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {usage} SET cleanup_version={CLEANUP_SCHEMA_VERSION} WHERE id=1"
-        ))
+        )))
         .execute(&mut *tx)
         .await?;
     }
@@ -88,44 +93,45 @@ pub(super) async fn init_postgres(pool: &PgPool, table: &str) -> Result<()> {
 pub(super) async fn init_sqlite(pool: &SqlitePool, table: &str) -> Result<()> {
     let usage = usage_table(table);
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE TABLE IF NOT EXISTS {table} (owner TEXT PRIMARY KEY, payload BLOB NOT NULL)"
-    ))
+    )))
     .execute(&mut *tx)
     .await?;
-    sqlx::query(&format!("CREATE TABLE IF NOT EXISTS {usage} (id INTEGER PRIMARY KEY CHECK (id=1), used INTEGER NOT NULL CHECK (used>=0), cleanup_version INTEGER NOT NULL DEFAULT 0)")).execute(&mut *tx).await?;
-    let columns = sqlx::query(&format!("PRAGMA table_info({usage})"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TABLE IF NOT EXISTS {usage} (id INTEGER PRIMARY KEY CHECK (id=1), used INTEGER NOT NULL CHECK (used>=0), cleanup_version INTEGER NOT NULL DEFAULT 0)"))).execute(&mut *tx).await?;
+    let columns = sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA table_info({usage})")))
         .fetch_all(&mut *tx)
         .await?;
     if !columns.iter().any(|row| {
         row.try_get::<String, _>("name")
             .is_ok_and(|name| name == "cleanup_version")
     }) {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "ALTER TABLE {usage} ADD COLUMN cleanup_version INTEGER NOT NULL DEFAULT 0"
-        ))
+        )))
         .execute(&mut *tx)
         .await?;
     }
-    sqlx::query(&format!("INSERT INTO {usage} (id, used, cleanup_version) VALUES (1, 0, 0) ON CONFLICT(id) DO NOTHING"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {usage} (id, used, cleanup_version) VALUES (1, 0, 0) ON CONFLICT(id) DO NOTHING")))
         .execute(&mut *tx).await?;
     for (event, delta) in [
         ("insert", "length(NEW.payload)"),
         ("update", "length(NEW.payload)-length(OLD.payload)"),
         ("delete", "-length(OLD.payload)"),
     ] {
-        sqlx::query(&format!("CREATE TRIGGER IF NOT EXISTS {usage}_{event} AFTER {event} ON {table} BEGIN UPDATE {usage} SET used=used+({delta}) WHERE id=1; END")).execute(&mut *tx).await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TRIGGER IF NOT EXISTS {usage}_{event} AFTER {event} ON {table} BEGIN UPDATE {usage} SET used=used+({delta}) WHERE id=1; END"))).execute(&mut *tx).await?;
     }
-    let version: i32 =
-        sqlx::query_scalar(&format!("SELECT cleanup_version FROM {usage} WHERE id=1"))
-            .fetch_one(&mut *tx)
-            .await?;
+    let version: i32 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT cleanup_version FROM {usage} WHERE id=1"
+    )))
+    .fetch_one(&mut *tx)
+    .await?;
     let needs_cleanup = version < CLEANUP_SCHEMA_VERSION as i32;
     reconcile_sqlite(&mut tx, table, &usage, needs_cleanup).await?;
     if needs_cleanup {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {usage} SET cleanup_version={CLEANUP_SCHEMA_VERSION} WHERE id=1"
-        ))
+        )))
         .execute(&mut *tx)
         .await?;
     }
@@ -146,13 +152,15 @@ pub(super) async fn repair_postgres(pool: &PgPool, table: &str) -> Result<u64> {
             .bind(key2)
             .execute(&mut *tx)
             .await?;
-        sqlx::query(&format!("LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE"))
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE"
+        )))
+        .execute(&mut *tx)
+        .await?;
         let removed = reconcile_postgres(&mut tx, table, &usage, true).await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {usage} SET cleanup_version={CLEANUP_SCHEMA_VERSION} WHERE id=1"
-        ))
+        )))
         .execute(&mut *tx)
         .await?;
         Ok((tx, removed))
@@ -165,9 +173,9 @@ pub(super) async fn repair_sqlite(pool: &SqlitePool, table: &str) -> Result<u64>
     super::commit_with_deadline(Duration::from_secs(30), async {
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let removed = reconcile_sqlite(&mut tx, table, &usage, true).await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {usage} SET cleanup_version={CLEANUP_SCHEMA_VERSION} WHERE id=1"
-        ))
+        )))
         .execute(&mut *tx)
         .await?;
         Ok((tx, removed))
@@ -181,7 +189,7 @@ async fn reconcile_postgres(
     usage: &str,
     cleanup: bool,
 ) -> Result<u64> {
-    sqlx::query(&format!("UPDATE {usage} SET used=(SELECT COALESCE(SUM(octet_length(payload)),0) FROM {table}) WHERE id=1"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {usage} SET used=(SELECT COALESCE(SUM(octet_length(payload)),0) FROM {table}) WHERE id=1")))
         .execute(&mut **tx).await?;
     if !cleanup {
         return Ok(0);
@@ -189,9 +197,9 @@ async fn reconcile_postgres(
     let mut cursor = String::new();
     let mut removed = 0;
     loop {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT owner,payload FROM {table} WHERE owner>$1 ORDER BY owner LIMIT 128"
-        ))
+        )))
         .bind(&cursor)
         .fetch_all(&mut **tx)
         .await?;
@@ -202,11 +210,13 @@ async fn reconcile_postgres(
             let owner: String = row.try_get("owner")?;
             let payload: Vec<u8> = row.try_get("payload")?;
             if is_empty(&owner, &payload) {
-                removed += sqlx::query(&format!("DELETE FROM {table} WHERE owner=$1"))
-                    .bind(&owner)
-                    .execute(&mut **tx)
-                    .await?
-                    .rows_affected();
+                removed += sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DELETE FROM {table} WHERE owner=$1"
+                )))
+                .bind(&owner)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected();
             }
             cursor = owner;
         }
@@ -220,9 +230,9 @@ async fn reconcile_sqlite(
     usage: &str,
     cleanup: bool,
 ) -> Result<u64> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {usage} SET used=(SELECT COALESCE(SUM(length(payload)),0) FROM {table}) WHERE id=1"
-    ))
+    )))
     .execute(&mut **tx)
     .await?;
     if !cleanup {
@@ -231,9 +241,9 @@ async fn reconcile_sqlite(
     let mut cursor = String::new();
     let mut removed = 0;
     loop {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT owner,payload FROM {table} WHERE owner>?1 ORDER BY owner LIMIT 128"
-        ))
+        )))
         .bind(&cursor)
         .fetch_all(&mut **tx)
         .await?;
@@ -244,11 +254,13 @@ async fn reconcile_sqlite(
             let owner: String = row.try_get("owner")?;
             let payload: Vec<u8> = row.try_get("payload")?;
             if is_empty(&owner, &payload) {
-                removed += sqlx::query(&format!("DELETE FROM {table} WHERE owner=?1"))
-                    .bind(&owner)
-                    .execute(&mut **tx)
-                    .await?
-                    .rows_affected();
+                removed += sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DELETE FROM {table} WHERE owner=?1"
+                )))
+                .bind(&owner)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected();
             }
             cursor = owner;
         }
