@@ -5500,14 +5500,14 @@ mod tests {
         assert!(!build(2));
         let _ = build(1);
         assert!(!system.tracking.contains_key(&2));
-        assert!(!system
+        assert!(system
             .tracking
             .get(&1)
             .unwrap()
             .lock()
             .senders
             .get(&2)
-            .is_some());
+            .is_none());
         assert!(system
             .tracking
             .get(&1)
@@ -5642,14 +5642,14 @@ mod tests {
             assert!(!system.tracking.contains_key(&1));
             assert!(!system.bundle_ratios.contains_key(&1));
         } else {
-            assert!(!system
+            assert!(system
                 .tracking
                 .get(&1)
                 .unwrap()
                 .lock()
                 .senders
                 .get(&departing_id)
-                .is_some());
+                .is_none());
             // Sender 3 has not changed. It must be retried after cancelling the
             // raced batch instead of being suppressed by an unsent baseline.
             assert!(system

@@ -803,8 +803,18 @@ mod motion_tests {
         // its last in-radius update as old; all-frame staleness remains zero.
         record_observer_near_update(10.0, [0.0, 0.0, 0.0], observer, &mut near, now);
         moving.apply(7, [0.0, 0.0, 0.0], observer, now);
-        moving.apply(7, [20.0, 0.0, 0.0], observer, now + Duration::from_millis(200));
-        moving.apply(7, [21.0, 0.0, 0.0], observer, now + Duration::from_millis(700));
+        moving.apply(
+            7,
+            [20.0, 0.0, 0.0],
+            observer,
+            now + Duration::from_millis(200),
+        );
+        moving.apply(
+            7,
+            [21.0, 0.0, 0.0],
+            observer,
+            now + Duration::from_millis(700),
+        );
         let mut csv = String::new();
         moving.append_csv(&mut csv, now + Duration::from_millis(800), 1);
         assert!(csv.lines().any(|line| line == "all_peer_stale_500ms,0"));
@@ -812,7 +822,7 @@ mod motion_tests {
             observer_peer_csv(7, &near, now + Duration::from_millis(800))
                 .trim_end()
                 .split(',')
-                .last(),
+                .next_back(),
             Some("true")
         );
 
@@ -826,8 +836,18 @@ mod motion_tests {
             now + Duration::from_millis(900),
         );
         assert_eq!(near.near_gaps_micros, vec![900_000]);
-        moving.apply(7, [1.0, 0.0, 0.0], observer, now + Duration::from_millis(900));
-        moving.apply(7, [22.0, 0.0, 0.0], observer, now + Duration::from_millis(1_100));
+        moving.apply(
+            7,
+            [1.0, 0.0, 0.0],
+            observer,
+            now + Duration::from_millis(900),
+        );
+        moving.apply(
+            7,
+            [22.0, 0.0, 0.0],
+            observer,
+            now + Duration::from_millis(1_100),
+        );
         let mut csv = String::new();
         moving.append_csv(&mut csv, now + Duration::from_millis(1_200), 1);
         assert!(csv.lines().any(|line| line == "all_peer_stale_500ms,0"));
@@ -839,7 +859,9 @@ mod motion_tests {
         let mut csv = String::new();
         stopped.append_csv(&mut csv, now + Duration::from_millis(501), 2);
         assert!(csv.lines().any(|line| line == "all_peer_stale_500ms,1"));
-        assert!(csv.lines().any(|line| line == "all_peer_missing_expected_peers,1"));
+        assert!(csv
+            .lines()
+            .any(|line| line == "all_peer_missing_expected_peers,1"));
     }
 
     #[test]
