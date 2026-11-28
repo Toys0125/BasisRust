@@ -21,7 +21,8 @@ pub(super) fn usage_table(table: &str) -> String {
 pub(super) async fn init_postgres(pool: &PgPool, table: &str) -> Result<()> {
     let usage = usage_table(table);
     let mut tx = pool.begin().await?;
-    set_timeouts(&mut tx).await?;
+    set_startup_timeouts(&mut tx).await?;
+    super::lock_legacy_compatible(&mut tx).await?;
     let (key1, key2) = super::table_lock_keys(table);
     sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
         .bind(key1)
@@ -146,7 +147,8 @@ pub(super) async fn repair_postgres(pool: &PgPool, table: &str) -> Result<u64> {
     let (key1, key2) = super::table_lock_keys(table);
     super::commit_with_deadline(Duration::from_secs(30), async {
         let mut tx = pool.begin().await?;
-        set_timeouts(&mut tx).await?;
+        set_startup_timeouts(&mut tx).await?;
+        super::lock_legacy_compatible(&mut tx).await?;
         sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
             .bind(key1)
             .bind(key2)
@@ -163,7 +165,7 @@ pub(super) async fn repair_postgres(pool: &PgPool, table: &str) -> Result<u64> {
         )))
         .execute(&mut *tx)
         .await?;
-        Ok((tx, removed))
+        Ok((Some(tx), removed))
     })
     .await
 }
@@ -178,7 +180,7 @@ pub(super) async fn repair_sqlite(pool: &SqlitePool, table: &str) -> Result<u64>
         )))
         .execute(&mut *tx)
         .await?;
-        Ok((tx, removed))
+        Ok((Some(tx), removed))
     })
     .await
 }
@@ -273,8 +275,21 @@ fn is_empty(owner: &str, bytes: &[u8]) -> bool {
         .is_ok_and(|record| record.owner == owner && record.scopes.is_empty())
 }
 
-async fn set_timeouts(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+async fn set_startup_timeouts(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    sqlx::query("SET LOCAL lock_timeout = '30s'")
+        .execute(&mut **tx)
+        .await?;
     sqlx::query("SET LOCAL statement_timeout = '30s'")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn set_player_timeouts(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    sqlx::query("SET LOCAL lock_timeout = '2s'")
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("SET LOCAL statement_timeout = '4s'")
         .execute(&mut **tx)
         .await?;
     Ok(())

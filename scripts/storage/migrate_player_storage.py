@@ -95,6 +95,9 @@ def prepare(source, table, stream):
     stream.write(f"""BEGIN;
 SET LOCAL lock_timeout='2s';
 SET LOCAL statement_timeout='5min';
+-- Shared compatibility lock lets legacy exclusive writers drain while keeping
+-- new-release writers parallel across distinct tables.
+SELECT pg_advisory_xact_lock_shared(813411,20261025);
 SELECT pg_advisory_xact_lock({lock1},{lock2});
 LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE;
 CREATE TABLE IF NOT EXISTS {ledger} (owner_key TEXT PRIMARY KEY NOT NULL);
