@@ -1,6 +1,6 @@
 mod bundle_codec;
 
-use self::bundle_codec::{avatar_bundle_codec, AvatarRuntimeConfig, TickBundleCodec};
+use self::bundle_codec::{AvatarRuntimeConfig, TickBundleCodec};
 use anyhow::Result;
 use basis_protocol::{
     avatar::{
@@ -607,16 +607,19 @@ struct SliceState {
     slice_count: usize,
     cycle: Option<ReceiverCycle>,
     smoothed_tick_micros: u64,
+    last_completed_cycle_micros: u64,
 }
 
 #[derive(Debug, Clone)]
 enum OutboundAvatarSend<'a> {
     Borrowed {
+        sender_id: Option<PeerId>,
         channel: u8,
         payload: &'a Bytes,
         patch: Option<(usize, u8)>,
     },
     Owned {
+        sender_id: Option<PeerId>,
         channel: u8,
         payload: Bytes,
         patch: Option<(usize, u8)>,
@@ -652,6 +655,7 @@ struct OutboundAvatarBatch<'a> {
     receiver: PeerId,
     sends: Vec<OutboundAvatarSend<'a>>,
     diagnostic_items: Vec<(PeerId, u8, bool)>,
+    logical_sends: usize,
     plan: Option<CohortPlan>,
 }
 
@@ -663,7 +667,6 @@ struct CohortPlan {
     membership_generation: u64,
     incarnation: u64,
     row: Arc<parking_lot::Mutex<ReceiverTrackingState>>,
-    count: u64,
 }
 
 // Token identity is local to one sender in one immutable tick snapshot. The
@@ -736,6 +739,7 @@ struct TemplateChoice {
 
 #[derive(Default)]
 struct SenderTemplates<'a> {
+    sender_id: PeerId,
     packets: [OnceLock<PacketTemplate<'a>>; 12],
     // Each mode requests either current full (bypass/deltas disabled),
     // baseline-establishing full, or delta-if-eligible. Cache the final choice,
@@ -826,6 +830,7 @@ impl<'a> SenderTemplates<'a> {
             .get()
             .expect("published sender template");
         BundleAvatarSend {
+            sender_id: self.sender_id,
             original_channel: packet.channel,
             payload: packet.bytes,
             interval_offset: packet.offset,
@@ -836,6 +841,7 @@ impl<'a> SenderTemplates<'a> {
 
 #[derive(Debug, Clone)]
 struct BundleAvatarSend<'a> {
+    sender_id: PeerId,
     original_channel: u8,
     payload: &'a Bytes,
     interval_offset: usize,
@@ -1059,7 +1065,7 @@ fn order_receiver_cohorts(
 }
 
 struct EncodedWindow {
-    inputs: Vec<(Bytes, u8, usize, u8)>,
+    inputs: Vec<(PeerId, Bytes, u8, usize, u8)>,
     packets: Vec<CachedWindowPacket>,
     mtu_budget: usize,
     ratio: f32,
@@ -1067,6 +1073,7 @@ struct EncodedWindow {
 
 #[derive(Clone)]
 struct CachedWindowPacket {
+    sender_id: Option<PeerId>,
     channel: u8,
     payload: Bytes,
     patch: Option<(usize, u8)>,
@@ -1076,16 +1083,16 @@ impl EncodedWindow {
     fn matches(&self, items: &[BundleAvatarSend<'_>], mtu_budget: usize) -> bool {
         self.mtu_budget == mtu_budget
             && self.inputs.len() == items.len()
-            && items
-                .iter()
-                .zip(&self.inputs)
-                .all(|(item, (bytes, channel, offset, value))| {
+            && items.iter().zip(&self.inputs).all(
+                |(item, (sender_id, bytes, channel, offset, value))| {
                     bytes.as_ptr() == item.payload.as_ptr()
                         && bytes.len() == item.payload.len()
+                        && *sender_id == item.sender_id
                         && *channel == item.original_channel
                         && *offset == item.interval_offset
                         && *value == item.interval_byte
-                })
+                },
+            )
     }
 
     fn admission_charge(items: &[BundleAvatarSend<'_>]) -> usize {
@@ -1095,7 +1102,7 @@ impl EncodedWindow {
         items.iter().fold(512usize, |charge, item| {
             charge
                 .saturating_add(item.payload.len().saturating_mul(2))
-                .saturating_add(std::mem::size_of::<(Bytes, u8, usize, u8)>())
+                .saturating_add(std::mem::size_of::<(PeerId, Bytes, u8, usize, u8)>())
                 .saturating_add(std::mem::size_of::<CachedWindowPacket>())
         })
     }
@@ -1187,6 +1194,7 @@ impl AvatarBundleCache {
                     .iter()
                     .map(|item| {
                         (
+                            item.sender_id,
                             item.payload.clone(),
                             item.original_channel,
                             item.interval_offset,
@@ -1198,19 +1206,23 @@ impl AvatarBundleCache {
                     .into_iter()
                     .map(|send| match send {
                         OutboundAvatarSend::Borrowed {
+                            sender_id,
                             channel,
                             payload,
                             patch,
                         } => CachedWindowPacket {
+                            sender_id,
                             channel,
                             payload: payload.clone(),
                             patch,
                         },
                         OutboundAvatarSend::Owned {
+                            sender_id,
                             channel,
                             payload,
                             patch,
                         } => CachedWindowPacket {
+                            sender_id,
                             channel,
                             payload,
                             patch,
@@ -1231,6 +1243,7 @@ impl AvatarBundleCache {
                     .packets
                     .iter()
                     .map(|packet| OutboundAvatarSend::Owned {
+                        sender_id: packet.sender_id,
                         channel: packet.channel,
                         payload: packet.payload.clone(),
                         patch: packet.patch,
@@ -1706,11 +1719,9 @@ impl BsrProfiler {
         }
     }
 
-    fn add_bundle_fallback(&self, messages: u64) {
+    fn add_bundle_fallback(&self) {
         if self.enabled() {
             self.bundle_fallbacks.fetch_add(1, Ordering::Relaxed);
-            self.bundle_tail_uncompressed
-                .fetch_add(messages, Ordering::Relaxed);
         }
     }
 
@@ -1914,6 +1925,7 @@ impl AvatarSyncSystem {
                 slice_count: 1,
                 cycle: None,
                 smoothed_tick_micros: 0,
+                last_completed_cycle_micros: 0,
             })),
             payload_pool: Arc::new(BytePool::new()),
             counters,
@@ -2204,11 +2216,7 @@ impl AvatarSyncSystem {
             max_tick_micros: self.counters.max_tick_micros.load(Ordering::Relaxed),
             avg_tick_micros,
             smoothed_tick_micros: state.smoothed_tick_micros,
-            receiver_cycle_micros: state.smoothed_tick_micros.saturating_mul(
-                state.cycle.as_ref().map_or(0, |cycle| {
-                    receiver_cycle_length(cycle.roster.len(), cycle.slice_count)
-                }) as u64,
-            ),
+            receiver_cycle_micros: state.last_completed_cycle_micros,
             tick_budget_micros: (config.tick_budget_ms.max(1.0) * 1000.0) as u64,
             receiver_cycle_budget_micros: (config.receiver_cycle_budget_ms.max(1.0) * 1000.0)
                 as u64,
@@ -2327,7 +2335,7 @@ impl AvatarSyncSystem {
                 self.counters.tick_count.fetch_add(1, Ordering::Relaxed);
                 update_max_atomic(&self.counters.max_tick_micros, tick_micros);
             }
-            self.adapt_slice_count(tick_micros, config);
+            self.adapt_slice_count(tick_micros, config, Instant::now());
             return Ok(());
         }
         let spatial_grid = if config.spatial_cull_enabled {
@@ -2359,10 +2367,15 @@ impl AvatarSyncSystem {
         let offloaded_empty = self.offloaded_pairs.is_empty();
         let bypass_empty = self.bypass_reduction_ids.is_empty();
         let templates = use_cohorts.then(|| {
-            (0..peer_states.len())
-                .map(|_| SenderTemplates::default())
+            peer_states
+                .iter()
+                .map(|(sender_id, _)| SenderTemplates {
+                    sender_id: *sender_id,
+                    ..Default::default()
+                })
                 .collect::<Vec<_>>()
         });
+        let fixed_unreliable_limit = transport.fixed_unreliable_payload_limit();
         let receiver_groups = receiver_plan
             .receivers
             .par_chunks(if use_cohorts {
@@ -2432,6 +2445,15 @@ impl AvatarSyncSystem {
                                 return None;
                             }
                         }
+                        if let Some(max_payload) = fixed_unreliable_limit {
+                            filter_fixed_mtu_oversized_sends(self, &mut batch, max_payload);
+                        }
+                        self.profiler.add_sends(batch.logical_sends as u64);
+                        if self.extended_metrics_enabled() {
+                            self.counters
+                                .outbound_logical_avatar_sends
+                                .fetch_add(batch.logical_sends as u64, Ordering::Relaxed);
+                        }
                         Some((session, batch))
                     })
                     .collect::<Vec<_>>()
@@ -2483,7 +2505,7 @@ impl AvatarSyncSystem {
             update_max_atomic(&self.counters.max_tick_micros, tick_micros);
         }
         self.profiler.add_tick(messages_processed as u64);
-        self.adapt_slice_count(tick_micros, config);
+        self.adapt_slice_count(tick_micros, config, Instant::now());
         self.profiler.try_capture_window();
         Ok(())
     }
@@ -2657,12 +2679,6 @@ impl AvatarSyncSystem {
             return false;
         }
         self.bundle_ratios.insert(receiver, plan.ratio);
-        self.profiler.add_sends(plan.count);
-        if self.extended_metrics_enabled() {
-            self.counters
-                .outbound_logical_avatar_sends
-                .fetch_add(plan.count, Ordering::Relaxed);
-        }
         true
     }
 
@@ -2932,6 +2948,7 @@ impl AvatarSyncSystem {
                                     has_extras,
                                     &self.payload_pool,
                                     &self.profiler,
+                                    &bundle_cache.codec,
                                 )
                             })
                     },
@@ -3005,6 +3022,7 @@ impl AvatarSyncSystem {
                         !current_packet.additional_data.is_empty(),
                         &self.payload_pool,
                         &self.profiler,
+                        &bundle_cache.codec,
                     )
                 }) {
                 match sender_state.lazy_deltas.as_ref() {
@@ -3090,6 +3108,7 @@ impl AvatarSyncSystem {
                     }
                 }
                 bundle.push(BundleAvatarSend {
+                    sender_id,
                     original_channel: channel,
                     // The tick's immutable peer snapshot owns these bytes through
                     // encoding and flush. Only admitted cache keys need a clone.
@@ -3099,6 +3118,7 @@ impl AvatarSyncSystem {
                 });
             } else {
                 direct.push(OutboundAvatarSend::Borrowed {
+                    sender_id: Some(sender_id),
                     channel,
                     payload: packet_bytes,
                     patch: Some((interval_offset, interval_byte)),
@@ -3112,6 +3132,7 @@ impl AvatarSyncSystem {
                 receiver: receiver_id,
                 sends: direct,
                 diagnostic_items,
+                logical_sends: logical_sends as usize,
                 plan: Some(CohortPlan {
                     entries,
                     wire_budget: bundle_wire_budget,
@@ -3119,7 +3140,6 @@ impl AvatarSyncSystem {
                     membership_generation,
                     incarnation: receiver_incarnation,
                     row,
-                    count: logical_sends,
                 }),
             });
         }
@@ -3194,18 +3214,13 @@ impl AvatarSyncSystem {
         if config.enable_bundle_compression {
             self.bundle_ratios.insert(receiver_id, bundle_ratio);
         }
-        self.profiler.add_sends(logical_sends);
-        if self.extended_metrics_enabled() {
-            self.counters
-                .outbound_logical_avatar_sends
-                .fetch_add(logical_sends, Ordering::Relaxed);
-        }
         // Only direct sends escape; scratch holds no bundle items between builds.
         bundle.clear();
         (!direct.is_empty()).then_some(OutboundAvatarBatch {
             receiver: receiver_id,
             sends: direct,
             diagnostic_items,
+            logical_sends: logical_sends as usize,
             plan: None,
         })
     }
@@ -3269,7 +3284,12 @@ impl AvatarSyncSystem {
         }
     }
 
-    fn adapt_slice_count(&self, elapsed_micros: u64, config: &AvatarSyncConfig) {
+    fn adapt_slice_count(
+        &self,
+        elapsed_micros: u64,
+        config: &AvatarSyncConfig,
+        finished_at: Instant,
+    ) {
         let mut state = self.slice_state.lock();
         state.smoothed_tick_micros = if state.smoothed_tick_micros == 0 {
             elapsed_micros
@@ -3296,28 +3316,90 @@ impl AvatarSyncSystem {
         let current_target = state.slice_count.clamp(min_slices, max_slices);
         let tick_budget_micros = (config.tick_budget_ms.max(1.0) * 1000.0) as u64;
         let cycle_budget_micros = (config.receiver_cycle_budget_ms.max(1.0) * 1000.0) as u64;
-        let cycle_elapsed_micros = cycle.started_at.elapsed().as_micros() as u64;
+        let cycle_elapsed_micros = finished_at.duration_since(cycle.started_at).as_micros() as u64;
+        state.last_completed_cycle_micros = cycle_elapsed_micros;
         // Keep a 10% overshoot margin before reacting and require 20% headroom
         // before relaxing. The measured wall time includes scheduler and send
         // costs that the old smoothed-tick projection missed.
-        let over_budget = cycle_elapsed_micros > cycle_budget_micros.saturating_mul(110) / 100;
-        let comfortably_under = cycle_elapsed_micros < cycle_budget_micros.saturating_mul(80) / 100;
-        let next_slice_count = if over_budget {
-            let proportional_target = ((active_slices as u128)
-                .saturating_mul(cycle_budget_micros as u128)
-                .div_ceil(cycle_elapsed_micros.max(1) as u128))
-            .min(usize::MAX as u128) as usize;
-            current_target
-                .min(proportional_target.max(min_slices))
-                .clamp(min_slices, max_slices)
-        } else if comfortably_under && current_target > min_slices {
-            current_target - 1
-        } else if elapsed_micros > tick_budget_micros && current_target < max_slices {
-            current_target + 1
-        } else {
-            current_target
-        };
+        let next_slice_count = next_slice_target(
+            active_slices,
+            current_target,
+            min_slices,
+            max_slices,
+            cycle_elapsed_micros,
+            cycle_budget_micros,
+            elapsed_micros,
+            tick_budget_micros,
+        );
         state.slice_count = next_slice_count;
+    }
+}
+
+fn filter_fixed_mtu_oversized_sends(
+    system: &AvatarSyncSystem,
+    batch: &mut OutboundAvatarBatch<'_>,
+    max_payload: usize,
+) {
+    let mut dropped = Vec::new();
+    batch.sends.retain(|send| {
+        if send.payload().len() <= max_payload {
+            return true;
+        }
+        // Encoded bundles already fit the packetization budget. Direct frames
+        // identify the individual sender whose baseline needs to be retried.
+        let (OutboundAvatarSend::Borrowed { sender_id, .. }
+        | OutboundAvatarSend::Owned { sender_id, .. }) = send;
+        debug_assert!(sender_id.is_some());
+        if let Some(id) = sender_id {
+            dropped.push(*id);
+        }
+        false
+    });
+    if dropped.is_empty() {
+        return;
+    }
+    dropped.sort_unstable();
+    dropped.dedup();
+    for sender_id in &dropped {
+        system.request_keyframe(*sender_id, batch.receiver);
+    }
+    batch.logical_sends = batch.logical_sends.saturating_sub(dropped.len());
+    batch
+        .diagnostic_items
+        .retain(|(id, _, _)| dropped.binary_search(id).is_err());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn next_slice_target(
+    active_slices: usize,
+    current_target: usize,
+    min_slices: usize,
+    max_slices: usize,
+    cycle_elapsed_micros: u64,
+    cycle_budget_micros: u64,
+    elapsed_micros: u64,
+    tick_budget_micros: u64,
+) -> usize {
+    if cycle_elapsed_micros > cycle_budget_micros.saturating_mul(110) / 100 {
+        let proportional_target = ((active_slices as u128)
+            .saturating_mul(cycle_budget_micros as u128)
+            .div_ceil(cycle_elapsed_micros.max(1) as u128))
+        .min(usize::MAX as u128) as usize;
+        current_target
+            .min(
+                proportional_target
+                    .max(min_slices)
+                    .min(active_slices.saturating_sub(1).max(min_slices)),
+            )
+            .clamp(min_slices, max_slices)
+    } else if cycle_elapsed_micros < cycle_budget_micros.saturating_mul(80) / 100
+        && current_target > min_slices
+    {
+        current_target - 1
+    } else if elapsed_micros > tick_budget_micros && current_target < max_slices {
+        current_target + 1
+    } else {
+        current_target
     }
 }
 
@@ -3513,6 +3595,7 @@ fn try_for_each_receiver_flush<T: Sync>(
 // Full and delta bundles have different wire layouts. In a dense room, transposing
 // variable-length script data can make deltas more expensive even when each
 // uncompressed delta is shorter. Estimate both encodings on the same sender frames.
+#[allow(clippy::too_many_arguments)]
 fn prefer_full_poses(
     peers: &[(PeerId, Arc<PlayerAvatarState>)],
     config: &AvatarSyncConfig,
@@ -3521,6 +3604,7 @@ fn prefer_full_poses(
     has_extras: bool,
     pool: &BytePool,
     profiler: &BsrProfiler,
+    codec: &TickBundleCodec,
 ) -> bool {
     if peers.len() < 64 || !config.enable_delta_compression || !config.enable_bundle_compression {
         return false;
@@ -3579,20 +3663,26 @@ fn prefer_full_poses(
     {
         return false;
     }
-    prefer_encoded_full_bundle(&full, &delta, config)
+    prefer_encoded_full_bundle(
+        &full,
+        &delta,
+        codec.selected_codec(config, false),
+        codec.selected_codec(config, true),
+    )
 }
 
 fn prefer_encoded_full_bundle(
     full: &[AvatarBundleSlice<'_>],
     delta: &[AvatarBundleSlice<'_>],
-    config: &AvatarSyncConfig,
+    full_codec: AvatarBundleCompression,
+    delta_codec: AvatarBundleCompression,
 ) -> bool {
     let size = |items: &[AvatarBundleSlice<'_>], compression| {
         try_encode_avatar_bundle_slices_with_compression(items, compression)
             .ok()
             .map(|v| v.bytes.len())
     };
-    matches!((size(full, avatar_bundle_codec(config, false)), size(delta, avatar_bundle_codec(config, true))),
+    matches!((size(full, full_codec), size(delta, delta_codec)),
         // At similar wire sizes, prefer contiguous full-frame copies to
         // transposing each receiver's delta bodies byte by byte.
         (Some(f), Some(d)) if f * 100 <= d * 105)
@@ -3625,6 +3715,7 @@ fn emit_greedy_avatar_bundles<'a>(
                 // the remaining senders from being bundled.
                 let item = &bundle[cursor];
                 direct.push(OutboundAvatarSend::Borrowed {
+                    sender_id: Some(item.sender_id),
                     channel: item.original_channel,
                     payload: item.payload,
                     patch: Some((item.interval_offset, item.interval_byte)),
@@ -3664,7 +3755,7 @@ fn emit_greedy_avatar_bundles<'a>(
                     weight = 0.5;
                 }
                 Err(_) => {
-                    profiler.add_bundle_fallback(1);
+                    profiler.add_bundle_fallback();
                     end = cursor;
                 }
             }
@@ -3678,6 +3769,7 @@ fn emit_greedy_avatar_bundles<'a>(
         bundle[cursor..]
             .iter()
             .map(|item| OutboundAvatarSend::Borrowed {
+                sender_id: Some(item.sender_id),
                 channel: item.original_channel,
                 payload: item.payload,
                 patch: Some((item.interval_offset, item.interval_byte)),
@@ -3721,9 +3813,14 @@ fn try_emit_bundle_range<'a>(
                 interval_patch: Some((item.interval_offset, item.interval_byte)),
             })
             .collect::<Vec<_>>();
-        bundle_cache
-            .codec
-            .encode(&slices, compression, config, delta_only, range.start == 0)
+        bundle_cache.codec.encode(
+            &slices,
+            compression,
+            config,
+            delta_only,
+            range.start == 0,
+            wire_budget,
+        )
     };
     let (encoded, deflate_micros);
     let uncached;
@@ -3743,6 +3840,7 @@ fn try_emit_bundle_range<'a>(
         });
     }
     direct.push(OutboundAvatarSend::Owned {
+        sender_id: None,
         channel: channels::COMPRESSED_AVATAR_BUNDLE,
         payload: encoded.bytes.clone(),
         patch: None,
@@ -4531,6 +4629,7 @@ mod tests {
             cache
                 .cell_for(
                     &[BundleAvatarSend {
+                        sender_id: 0,
                         original_channel: channels::DELTA_AVATAR,
                         payload: &payload,
                         interval_offset: 1,
@@ -4552,12 +4651,14 @@ mod tests {
         let different_backing = Bytes::from(vec![1, 2, 3, 4]);
         let base = vec![
             BundleAvatarSend {
+                sender_id: 0,
                 original_channel: channels::DELTA_AVATAR,
                 payload: &first,
                 interval_offset: 1,
                 interval_byte: 20,
             },
             BundleAvatarSend {
+                sender_id: 0,
                 original_channel: channels::DELTA_AVATAR,
                 payload: &second,
                 interval_offset: 1,
@@ -4626,6 +4727,7 @@ mod tests {
         let mut bundle = payloads
             .iter()
             .map(|payload| BundleAvatarSend {
+                sender_id: 0,
                 original_channel: channels::DELTA_AVATAR,
                 payload,
                 interval_offset: 2,
@@ -4697,6 +4799,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(index, payload)| BundleAvatarSend {
+                sender_id: index as PeerId,
                 original_channel: channels::PLAYER_AVATAR_HIGH,
                 payload,
                 interval_offset: 2,
@@ -4708,6 +4811,7 @@ mod tests {
                 .iter()
                 .map(|item| {
                     (
+                        item.sender_id,
                         item.payload.clone(),
                         item.original_channel,
                         item.interval_offset,
@@ -4818,6 +4922,7 @@ mod tests {
             .collect::<Vec<_>>();
         let payload = Bytes::from(payload);
         let bundle = vec![BundleAvatarSend {
+            sender_id: 0,
             original_channel: channels::DELTA_AVATAR,
             payload: &payload,
             interval_offset: 2,
@@ -4880,6 +4985,7 @@ mod tests {
             .collect::<Vec<_>>();
         let payload = Bytes::from(payload);
         let mut bundle = vec![BundleAvatarSend {
+            sender_id: 0,
             original_channel: channels::DELTA_AVATAR,
             payload: &payload,
             interval_offset: 2,
@@ -4938,6 +5044,7 @@ mod tests {
         let big = Bytes::from(vec![19; 4096]);
         let small = Bytes::from(vec![5; 160]);
         let entry = |payload| BundleAvatarSend {
+            sender_id: 0,
             original_channel: channels::DELTA_AVATAR,
             payload,
             interval_offset: 2,
@@ -5216,13 +5323,13 @@ mod tests {
                     receiver: r as PeerId,
                     sends: vec![],
                     diagnostic_items: vec![],
+                    logical_sends: 0,
                     plan: Some(CohortPlan {
                         entries,
                         ratio: 0.6,
                         wire_budget: if r == 0 { 18 } else { 1024 },
                         membership_generation: 0,
                         incarnation: 0,
-                        count: 0,
                         row: Default::default(),
                     }),
                 }
@@ -5308,12 +5415,14 @@ mod tests {
             assert!(prefer_encoded_full_bundle(
                 &full_small,
                 &delta_large,
-                &config
+                super::bundle_codec::avatar_bundle_codec(&config, false),
+                super::bundle_codec::avatar_bundle_codec(&config, true),
             ));
             assert!(!prefer_encoded_full_bundle(
                 &full_large,
                 &delta_small,
-                &config
+                super::bundle_codec::avatar_bundle_codec(&config, false),
+                super::bundle_codec::avatar_bundle_codec(&config, true),
             ));
         }
     }
@@ -6349,7 +6458,8 @@ mod tests {
                     let checksum = pass(black_box(mode), black_box(&config));
                     println!(
                         "DISTANCE_PROFILE phase={phase} round={round} mode={mode} pairs={} elapsed_us={} checksum={checksum}",
-                        COUNT * (COUNT - 1), started.elapsed().as_micros()
+                        COUNT * (COUNT - 1),
+                        started.elapsed().as_micros()
                     );
                 }
             }
@@ -7651,6 +7761,7 @@ mod tests {
 
     #[test]
     fn slicing_adapts_from_cycle_wall_time_with_hysteresis() {
+        let finished_at = Instant::now();
         let config = AvatarSyncConfig {
             default_interval_ms: 50,
             base_multiplier: 1.0,
@@ -7686,23 +7797,24 @@ mod tests {
             roster: (0..4).map(|id| (id, id as u64)).collect(),
             cursor: 4,
             slice_count: 8,
-            started_at: Instant::now() - Duration::from_millis(250),
+            started_at: finished_at - Duration::from_millis(250),
         });
-        system.adapt_slice_count(4_000, &config);
+        system.adapt_slice_count(4_000, &config, finished_at);
         assert_eq!(system.slice_state.lock().slice_count, 6);
 
         system.slice_state.lock().cycle = Some(ReceiverCycle {
             roster: (0..4).map(|id| (id, id as u64)).collect(),
             cursor: 4,
             slice_count: 6,
-            started_at: Instant::now() - Duration::from_millis(150),
+            started_at: finished_at - Duration::from_millis(150),
         });
-        system.adapt_slice_count(1_000, &config);
+        system.adapt_slice_count(1_000, &config, finished_at);
         assert_eq!(system.slice_state.lock().slice_count, 6);
     }
 
     #[test]
     fn platform_default_budget_preserves_headroom_and_adapts_to_load() {
+        let finished_at = Instant::now();
         let mut config = receiver_build_test_config();
         config.receiver_cycle_budget_ms = 180.0;
         // Windows keeps a 4-6 ms tick unsliced; the unchanged non-Windows
@@ -7722,10 +7834,10 @@ mod tests {
                     roster: (0..4).map(|id| (id, id as u64)).collect(),
                     cursor: 4,
                     slice_count: initial_slices,
-                    started_at: Instant::now() - Duration::from_millis(cycle_elapsed_ms),
+                    started_at: finished_at - Duration::from_millis(cycle_elapsed_ms),
                 });
             }
-            system.adapt_slice_count(elapsed_micros, &config);
+            system.adapt_slice_count(elapsed_micros, &config, finished_at);
             assert_eq!(
                 system.slice_state.lock().slice_count,
                 expected_slices,
@@ -7736,6 +7848,7 @@ mod tests {
 
     #[test]
     fn overloaded_cycle_reduces_slice_count_without_crossing_minimum() {
+        let finished_at = Instant::now();
         let mut config = receiver_build_test_config();
         config.min_receiver_slices = 1;
         config.max_receiver_slices = 32;
@@ -7749,15 +7862,89 @@ mod tests {
                 roster: (0..1_500).map(|id| (id, id as u64)).collect(),
                 cursor: 1_500,
                 slice_count: 32,
-                started_at: Instant::now() - Duration::from_millis(10),
+                started_at: finished_at - Duration::from_millis(10),
             });
-            system.adapt_slice_count(10_000, &config);
+            system.adapt_slice_count(10_000, &config, finished_at);
             assert_eq!(system.slice_state.lock().slice_count, expected);
         }
     }
 
     #[test]
+    fn over_budget_slice_target_uses_controlled_cycle_duration() {
+        assert_eq!(
+            next_slice_target(8, 8, 1, 32, 39_000, 35_000, 1_000, 3_000),
+            7
+        );
+        assert_eq!(
+            next_slice_target(32, 32, 1, 32, 10_000, 1_000, 10_000, 1_000),
+            4
+        );
+    }
+
+    #[test]
+    fn fixed_mtu_batch_filter_keeps_valid_sends_and_retries_dropped_keyframe() {
+        let system = AvatarSyncSystem::new(receiver_build_test_config());
+        let sender = 7;
+        let receiver = 9;
+        system.register_player(sender);
+        system.register_player(8);
+        system.register_player(receiver);
+        let sender_incarnation = system.live_players.read()[&sender];
+        let row = Arc::clone(system.tracking.entry(receiver).or_default().value());
+        row.lock()
+            .senders
+            .get_or_insert_with(sender, 2, || ReceiverTracking {
+                incarnation: sender_incarnation,
+                last_seen_generation: 12,
+                last_sent_ms: 34,
+                cached_quality_index: 3,
+                cached_interval_byte: 4,
+                cached_interval_ms: 56,
+                baseline_keyframe_generation: 11,
+                baseline_quality: 3,
+            });
+
+        let oversized = Bytes::from(vec![0; 1_199]);
+        let valid = Bytes::from(vec![0; 1_120]);
+        let mut batch = OutboundAvatarBatch {
+            receiver,
+            sends: vec![
+                OutboundAvatarSend::Borrowed {
+                    sender_id: Some(sender),
+                    channel: channels::PLAYER_AVATAR_HIGH,
+                    payload: &oversized,
+                    patch: None,
+                },
+                OutboundAvatarSend::Borrowed {
+                    sender_id: Some(8),
+                    channel: channels::PLAYER_AVATAR_HIGH,
+                    payload: &valid,
+                    patch: None,
+                },
+            ],
+            diagnostic_items: vec![(sender, 3, false), (8, 3, false)],
+            logical_sends: 2,
+            plan: None,
+        };
+        filter_fixed_mtu_oversized_sends(&system, &mut batch, 1_200);
+        assert_eq!(batch.sends.len(), 2);
+        filter_fixed_mtu_oversized_sends(&system, &mut batch, 1_198);
+
+        assert_eq!(batch.sends.len(), 1);
+        assert_eq!(batch.sends[0].payload().len(), 1_120);
+        assert_eq!(batch.logical_sends, 1);
+        assert_eq!(batch.diagnostic_items, vec![(8, 3, false)]);
+        let tracking = row.lock();
+        let retry = tracking.senders.get(&sender).unwrap();
+        assert_eq!(retry.last_seen_generation, 0);
+        assert_eq!(retry.last_sent_ms, 0);
+        assert_eq!(retry.baseline_keyframe_generation, 0);
+        assert_eq!(retry.baseline_quality, u8::MAX);
+    }
+
+    #[test]
     fn slice_target_changes_only_after_active_cycle_completes() {
+        let finished_at = Instant::now();
         let mut config = receiver_build_test_config();
         config.min_receiver_slices = 1;
         config.max_receiver_slices = 32;
@@ -7768,11 +7955,11 @@ mod tests {
             roster: (0..17).map(|id| (id, id as u64 + 1)).collect(),
             cursor: 1,
             slice_count: 1,
-            started_at: Instant::now(),
+            started_at: finished_at,
         });
 
         for _ in 0..10 {
-            system.adapt_slice_count(1_000, &config);
+            system.adapt_slice_count(1_000, &config, finished_at);
         }
         {
             let state = system.slice_state.lock();
@@ -7781,7 +7968,7 @@ mod tests {
         }
 
         system.slice_state.lock().cycle.as_mut().unwrap().cursor = 17;
-        system.adapt_slice_count(4_000, &config);
+        system.adapt_slice_count(4_000, &config, finished_at);
         let state = system.slice_state.lock();
         assert_eq!(state.slice_count, 2);
         assert_eq!(state.cycle.as_ref().unwrap().slice_count, 1);

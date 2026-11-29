@@ -6038,7 +6038,10 @@ fn snapshot_active_peers(
 async fn reliable_maintenance_loop(handle: TransportHandle) {
     let mut retransmit_tick = time::interval(RELIABLE_MAINTENANCE_INTERVAL);
     retransmit_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-    let mut ping_tick = time::interval(handle.ping_interval);
+    let mut ping_tick = time::interval_at(
+        time::Instant::now() + handle.ping_interval,
+        handle.ping_interval,
+    );
     ping_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut builder = MergedDatagramBuilder::new();
     while !handle.shutdown.load(Ordering::Relaxed) {

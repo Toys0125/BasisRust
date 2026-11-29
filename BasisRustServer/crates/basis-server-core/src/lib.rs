@@ -762,13 +762,20 @@ impl ServerState {
                 return Err(error.context("starting scene relay"));
             }
         };
-        let tick_thread = state
-            .avatar_sync
-            .spawn_tick_loop(state.transport.clone(), state.shutdown.clone(), {
+        let tick_thread = match state.avatar_sync.spawn_tick_loop(
+            state.transport.clone(),
+            state.shutdown.clone(),
+            {
                 let peers = state.authenticated_peers.clone();
                 move || peers.iter().map(|entry| *entry.key()).collect()
-            })
-            .context("starting avatar tick thread")?;
+            },
+        ) {
+            Ok(thread) => thread,
+            Err(error) => {
+                state.shutdown().await?;
+                return Err(anyhow::Error::from(error).context("starting avatar tick thread"));
+            }
+        };
         *state.tick_thread.lock() = Some(tick_thread);
         match realtime::start(&state) {
             Ok(threads) => *state.realtime_threads.lock() = threads,

@@ -91,6 +91,7 @@ impl TickBundleCodec {
         config: &AvatarSyncConfig,
         delta_only: bool,
         first_range: bool,
+        wire_budget: usize,
     ) -> Result<EncodedAvatarBundle> {
         let zstd_is_permitted =
             config.enable_bundle_zstd && (!delta_only || config.bundle_zstd_delta_bundles);
@@ -134,7 +135,9 @@ impl TickBundleCodec {
                         selected_us,
                     ),
                 };
-                advisor.observe(lz4_bytes, lz4_us, zstd_bytes, zstd_us);
+                if codec_sample_fits_wire_budget(lz4_bytes, zstd_bytes, wire_budget) {
+                    advisor.observe(lz4_bytes, lz4_us, zstd_bytes, zstd_us);
+                }
             }
             return Ok(selected);
         }
@@ -170,7 +173,7 @@ const CODEC_SAMPLE_DECISIONS: u8 = 4;
 #[derive(Debug, Default)]
 struct CodecSampleWindow {
     count: u8,
-    zstd_saved_bytes: u64,
+    zstd_saved_bytes: i128,
     required_saved_bytes: u64,
 }
 
@@ -201,7 +204,7 @@ impl AdaptiveBundleCodec {
     }
 
     fn observe(&self, lz4_bytes: usize, lz4_us: u64, zstd_bytes: usize, zstd_us: u64) {
-        let saved = lz4_bytes.saturating_sub(zstd_bytes) as u64;
+        let saved = lz4_bytes as i128 - zstd_bytes as i128;
         let extra_us = zstd_us.saturating_sub(lz4_us);
         let required = required_zstd_saving(lz4_bytes as u64, extra_us);
         let mut window = self.samples.lock();
@@ -210,7 +213,7 @@ impl AdaptiveBundleCodec {
         window.required_saved_bytes = window.required_saved_bytes.saturating_add(required);
         if window.count >= CODEC_SAMPLE_DECISIONS {
             self.prefer_zstd.store(
-                window.zstd_saved_bytes >= window.required_saved_bytes,
+                window.zstd_saved_bytes >= window.required_saved_bytes as i128,
                 Ordering::Relaxed,
             );
             *window = CodecSampleWindow::default();
@@ -222,6 +225,10 @@ fn required_zstd_saving(lz4_bytes: u64, extra_us: u64) -> u64 {
     CODEC_SAMPLE_MIN_SAVING_BYTES
         .max(lz4_bytes.saturating_mul(CODEC_SAMPLE_MIN_SAVING_PERCENT) / 100)
         .max(extra_us.saturating_mul(CODEC_SAMPLE_BYTES_PER_EXTRA_MICROSECOND))
+}
+
+fn codec_sample_fits_wire_budget(lz4_bytes: usize, zstd_bytes: usize, wire_budget: usize) -> bool {
+    lz4_bytes <= wire_budget || zstd_bytes <= wire_budget
 }
 
 fn codec_sample_is_bounded(slices: &[AvatarBundleSlice<'_>]) -> bool {
@@ -241,7 +248,8 @@ fn codec_sample_is_bounded(slices: &[AvatarBundleSlice<'_>]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        codec_sample_is_bounded, AdaptiveBundleCodec, AvatarRuntimeConfig, CODEC_SAMPLE_DECISIONS,
+        codec_sample_fits_wire_budget, codec_sample_is_bounded, AdaptiveBundleCodec,
+        AvatarRuntimeConfig, CODEC_SAMPLE_DECISIONS,
     };
     use crate::avatar_sync::{
         tests::receiver_build_test_config, AvatarSyncSystem, AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
@@ -333,6 +341,22 @@ mod tests {
             }
             assert_eq!(advisor.begin_tick().0, expected);
         }
+    }
+
+    #[test]
+    fn adaptive_bundle_codec_uses_net_savings_across_its_window() {
+        let advisor = AdaptiveBundleCodec::default();
+        for zstd in [100, 600, 600, 600] {
+            advisor.observe(400, 10, zstd, 10);
+        }
+        assert!(!advisor.begin_tick().0);
+    }
+
+    #[test]
+    fn codec_sampling_requires_at_least_one_sendable_encoding() {
+        assert!(!codec_sample_fits_wire_budget(1_201, 1_301, 1_200));
+        assert!(codec_sample_fits_wire_budget(1_201, 1_100, 1_200));
+        assert!(codec_sample_fits_wire_budget(1_100, 1_301, 1_200));
     }
 
     #[test]
