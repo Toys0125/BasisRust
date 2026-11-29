@@ -387,15 +387,18 @@ def run_workload(args, output, server_env, client_env):
                     stream.flush()
                     if not population_matches(counts, kind, args.clients):
                         raise RuntimeError('Population dropped during measurement')
-                sample()
+                    return row['monotonic_seconds']
+                last_sample = sample()
                 start = time.monotonic()
                 meta['window_start_monotonic'] = start
                 meta['window_end_monotonic'] = start + args.window_seconds
                 marker.write_text(f'{time.time():.6f}\n', encoding='utf-8')
                 end = start + args.window_seconds
-                while time.monotonic() < end:
+                # Native process sampling can finish after the window ends even
+                # when the timestamp written to the row still precedes it.
+                while last_sample < end:
                     time.sleep(min(.5, max(0, end - time.monotonic())))
-                    sample()
+                    last_sample = sample()
                 # Wait for all independent diagnostic windows to finish, bounded.
                 deadline = time.monotonic() + 10
                 while not (output / 'observer.sender.csv').exists():
