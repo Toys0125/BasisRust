@@ -993,6 +993,78 @@ async fn shared_receive_rejects_nested_merged_containers() {
     assert!(!client.ack_pending.load(Ordering::Relaxed));
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_voice_sink_preserves_standalone_and_merged_voice() {
+    use crate::receiver::{shared_receiver_process_compact, shared_receiver_process_merged};
+    use crate::voice_diagnostics::WindowActiveTestGuard;
+    use std::os::fd::AsRawFd;
+
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = test_client_with_voice_diagnostics(4, server.local_addr().unwrap(), true).await;
+    let addr = ("127.0.0.1", client.socket.local_addr().unwrap().port());
+    crate::net::configure_load_sink_socket(&client.socket, true).unwrap();
+    let _window = WindowActiveTestGuard::new(true);
+    let bare = [
+        PacketProperty::Unreliable as u8,
+        channels::VOICE,
+        7,
+        1,
+        0,
+        0xf8,
+        0,
+    ];
+    let mut classic = vec![PacketProperty::Merged as u8, bare.len() as u8, 0];
+    classic.extend_from_slice(&bare);
+    let compact = [
+        PacketProperty::CompactMerged as u8,
+        channels::VOICE_LARGE,
+        6,
+        7,
+        0,
+        2,
+        0,
+        0xf8,
+        0,
+    ];
+    server
+        .send_to(
+            &[PacketProperty::Unreliable as u8, channels::AVATAR, 1],
+            addr,
+        )
+        .await
+        .unwrap();
+    for frame in [bare.as_slice(), classic.as_slice(), compact.as_slice()] {
+        server.send_to(frame, addr).await.unwrap();
+        let mut buf = [0u8; 32];
+        let len = time::timeout(Duration::from_secs(1), client.socket.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..len], frame);
+        match PacketProperty::from_byte(frame[0]).unwrap() {
+            PacketProperty::Merged => {
+                assert!(
+                    shared_receiver_process_merged(&client, client.socket.as_raw_fd(), frame)
+                        .is_empty()
+                )
+            }
+            PacketProperty::CompactMerged => {
+                assert!(shared_receiver_process_compact(&client, frame).is_empty())
+            }
+            _ => client.handle_packet(frame).await.unwrap(),
+        }
+    }
+    assert_eq!(
+        client
+            .voice_diagnostics
+            .as_ref()
+            .unwrap()
+            .receive_counts_for_test(7),
+        (3, 1)
+    );
+}
+
 #[tokio::test]
 async fn unreliable_voice_repeats_remain_counted() {
     use crate::voice_diagnostics::WindowActiveTestGuard;

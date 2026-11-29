@@ -2,13 +2,6 @@ use crate::observer_session::ObserverSession;
 use crate::packet_diagnostics::{DropReason, PacketDiagnostics};
 pub(crate) const OBSERVER_CANDIDATE_COUNT: usize = 3;
 
-/// Whether non-observer load-sink sockets get the bulk-unreliable receive filter.
-///
-/// The filter drops top-level `Unreliable` and `CompactMerged` datagrams in the kernel, which
-/// makes voice reception depend on how the server frames it. The Rust server frames voice as
-/// `Merged` and slips through; LiteNetLib frames it as `CompactMerged` and does not. Disable
-/// this when measuring all-client voice fanout against a non-Rust server so every leg measures
-/// the same population.
 fn legacy_fallback_enabled() -> bool {
     // Version rejections are unauthenticated LiteNetLib control traffic. Hosts
     // requiring the stronger v56 login can pin it by disabling legacy fallback.
@@ -653,7 +646,8 @@ impl BasisClient {
             }
         };
         trace!("client {} received {:?}", self.index, packet.property);
-        self.note_received_packet();
+        let mut observation_time = None;
+        self.note_received_packet(&mut observation_time);
         match packet.property {
             PacketProperty::ConnectAccept
                 if bytes.len() == 15
@@ -663,8 +657,14 @@ impl BasisClient {
                 // Connection established: v56 no longer needs the prebuilt v55 retry.
                 self.legacy_retry_payload.lock().unwrap().take();
                 *self.remote_peer_id.lock().await = Some(remote_peer);
-                if self.index != 0 && self.avatar_observer.is_none() && load_sink_filter_enabled() {
-                    if let Err(err) = configure_load_sink_socket(&self.socket) {
+                if self.index != 0
+                    && self.avatar_observer.is_none()
+                    && self.image_benchmark.is_none()
+                    && load_sink_filter_enabled()
+                {
+                    if let Err(err) =
+                        configure_load_sink_socket(&self.socket, self.voice_diagnostics.is_some())
+                    {
                         warn!(
                             "client {} failed to enable load-sink receive filter: {err}",
                             self.index
@@ -774,9 +774,10 @@ impl BasisClient {
             PacketProperty::Unreliable => {
                 if let (Some(channel), Some(payload)) = (bytes.get(1).copied(), bytes.get(2..)) {
                     if let Some(diagnostics) = &self.voice_diagnostics {
-                        diagnostics.receive(channel, payload);
+                        diagnostics.receive_with_time(channel, payload, &mut observation_time);
                     }
-                    self.observe_avatar_channel(channel, payload).await;
+                    self.observe_avatar_channel_with_time(channel, payload, &mut observation_time)
+                        .await;
                 }
             }
             PacketProperty::Merged => {
@@ -806,7 +807,8 @@ impl BasisClient {
                     // the CompactMerged arm. Anything else (Channeled/Ack for
                     // the ACK window, Ping, ...) keeps the recursive path.
                     if entry.len() >= 2 && entry[0] & 0x1f == PacketProperty::Unreliable as u8 {
-                        self.handle_unreliable_entry(entry[1], &entry[2..]).await;
+                        self.handle_unreliable_entry(entry[1], &entry[2..], &mut observation_time)
+                            .await;
                         continue;
                     }
                     Box::pin(self.handle_packet(entry)).await?;
@@ -885,7 +887,8 @@ impl BasisClient {
                         // packet, so run the direct entry dispatch instead
                         // of synthesizing header bytes (one alloc + memcpy
                         // + re-parse + Box::pin per entry).
-                        self.handle_unreliable_entry(channel, payload).await;
+                        self.handle_unreliable_entry(channel, payload, &mut observation_time)
+                            .await;
                     }
                 }
             }
@@ -897,10 +900,11 @@ impl BasisClient {
     /// Per-packet observer bookkeeping from `handle_packet`'s prologue, split
     /// out so merged-packet entries can run it without re-entering `handle_packet`.
     #[inline]
-    fn note_received_packet(&self) {
+    fn note_received_packet(&self, observation_time: &mut Option<std::time::Instant>) {
         if self.connected.load(Ordering::Acquire) && self.in_use.load(Ordering::Acquire) {
             if let Some(session) = &self.avatar_observer {
-                session.note_packet((self.index, self.connect_time), std::time::Instant::now());
+                let now = *observation_time.get_or_insert_with(std::time::Instant::now);
+                session.note_packet((self.index, self.connect_time), now);
             }
         }
     }
@@ -910,20 +914,38 @@ impl BasisClient {
     /// Unreliable body, without re-entering `handle_packet` (no re-parse,
     /// no Box::pin per entry).
     #[inline]
-    async fn handle_unreliable_entry(&self, channel: u8, payload: &[u8]) {
+    async fn handle_unreliable_entry(
+        &self,
+        channel: u8,
+        payload: &[u8],
+        observation_time: &mut Option<std::time::Instant>,
+    ) {
         trace!(
             "client {} received {:?}",
             self.index,
             PacketProperty::Unreliable
         );
-        self.note_received_packet();
+        self.note_received_packet(observation_time);
         if let Some(diagnostics) = &self.voice_diagnostics {
-            diagnostics.receive(channel, payload);
+            diagnostics.receive_with_time(channel, payload, observation_time);
         }
-        self.observe_avatar_channel(channel, payload).await;
+        self.observe_avatar_channel_with_time(channel, payload, observation_time)
+            .await;
     }
 
+    #[cfg(test)]
     pub(crate) async fn observe_avatar_channel(&self, channel: u8, payload: &[u8]) {
+        let mut observation_time = None;
+        self.observe_avatar_channel_with_time(channel, payload, &mut observation_time)
+            .await;
+    }
+
+    async fn observe_avatar_channel_with_time(
+        &self,
+        channel: u8,
+        payload: &[u8],
+        observation_time: &mut Option<std::time::Instant>,
+    ) {
         let mut image_scene = false;
         if matches!(channel, channels::SCENE | channels::DIRECT_SCENE_SERVER) {
             let image_network_id = self.image_network_id.load(Ordering::Acquire);
@@ -945,7 +967,7 @@ impl BasisClient {
         }
         let observer_position = self.pose.lock().await.position();
         if let Some(mut state) = session.lock() {
-            let now = std::time::Instant::now();
+            let now = *observation_time.get_or_insert_with(std::time::Instant::now);
             // Check after locking: a deactivated/replaced client must not reclaim ownership.
             if self.connected.load(Ordering::Acquire)
                 && self.in_use.load(Ordering::Acquire)

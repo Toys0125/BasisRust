@@ -256,6 +256,7 @@ pub(crate) fn shared_receiver_process_merged<'a>(
     bytes: &'a [u8],
 ) -> Vec<&'a [u8]> {
     let mut forward = Vec::new();
+    let mut observation_time = None;
     let mut pos = 1usize;
     while pos + 2 <= bytes.len() {
         let size = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
@@ -281,6 +282,8 @@ pub(crate) fn shared_receiver_process_merged<'a>(
         if property == PacketProperty::Unreliable as u8 {
             if packet.len() < 2 {
                 client.record_unparsed_packet(packet);
+            } else if let Some(diagnostics) = &client.voice_diagnostics {
+                diagnostics.receive_with_time(packet[1], &packet[2..], &mut observation_time);
             }
             continue;
         }
@@ -310,6 +313,7 @@ pub(crate) fn shared_receiver_process_compact<'a>(
     const LONG_LENGTH: u8 = 0x80;
     const RAW_PACKET: u8 = 0x40;
     let mut forward = Vec::new();
+    let mut observation_time = None;
     let mut pos = 1usize;
     while pos < bytes.len() {
         if bytes.len() - pos < 2 {
@@ -357,6 +361,9 @@ pub(crate) fn shared_receiver_process_compact<'a>(
         let packet = &bytes[pos..pos + len];
         pos += len;
         if !raw {
+            if let Some(diagnostics) = &client.voice_diagnostics {
+                diagnostics.receive_with_time(tag & 0x3f, packet, &mut observation_time);
+            }
             continue;
         }
         if len < 4
@@ -375,6 +382,15 @@ pub(crate) fn shared_receiver_process_compact<'a>(
         }
     }
     forward
+}
+
+#[cfg(target_os = "linux")]
+fn shared_receive_worker_count() -> usize {
+    std::env::var("BASIS_CLIENT_SHARED_RX_WORKERS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 16)
 }
 
 #[cfg(target_os = "linux")]
@@ -496,6 +512,20 @@ pub(crate) fn run_shared_epoll_receiver(
                     // Forward only raw packets that change client state. Bulk compact
                     // avatar entries never allocate/copy into the Tokio handoff.
                     let control = match property {
+                        p if p == PacketProperty::Unreliable as u8 && len >= 2 => {
+                            if let Some(diagnostics) = &client.voice_diagnostics {
+                                if matches!(
+                                    buffer[1],
+                                    basis_protocol::channels::VOICE
+                                        | basis_protocol::channels::VOICE_LARGE
+                                        | basis_protocol::channels::SHOUT_VOICE
+                                ) {
+                                    diagnostics.receive(buffer[1], &buffer[2..len]);
+                                    continue;
+                                }
+                            }
+                            None
+                        }
                         p if p == PacketProperty::Merged as u8 => {
                             Some(shared_receiver_process_merged(&client, fd, &buffer[..len]))
                         }
@@ -652,28 +682,44 @@ pub(crate) async fn shared_receive_loop(
     clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let (registration_tx, registration_rx) = std_mpsc::channel::<SharedReceiveRegistration>();
+    let worker_count = shared_receive_worker_count();
     let (batch_tx, batch_rx) = mpsc::channel::<SharedReceiveBatch>(SHARED_RECEIVE_BATCH_CAPACITY);
-    let thread_shutdown = shutdown.clone();
-    if let Err(err) = std::thread::Builder::new()
-        .name("basis-shared-rx".to_string())
-        .spawn(move || run_shared_epoll_receiver(registration_rx, batch_tx, thread_shutdown))
-    {
-        warn!("failed to start shared epoll receiver thread: {err}");
+    let mut registration_txs = Vec::with_capacity(worker_count);
+    for worker in 0..worker_count {
+        let (registration_tx, registration_rx) = std_mpsc::channel::<SharedReceiveRegistration>();
+        let worker_batch_tx = batch_tx.clone();
+        let thread_shutdown = shutdown.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name(format!("basis-shared-rx-{worker}"))
+            .spawn(move || {
+                run_shared_epoll_receiver(registration_rx, worker_batch_tx, thread_shutdown)
+            })
+        {
+            warn!(
+                worker,
+                "failed to start shared epoll receiver thread: {err}"
+            );
+            break;
+        }
+        registration_txs.push(registration_tx);
+    }
+    drop(batch_tx);
+    if registration_txs.is_empty() {
         return;
     }
 
     SHARED_RECEIVE_ACTIVE.store(true, Ordering::Release);
-    coordinate_shared_receive(clients, shutdown, registration_tx, batch_rx).await;
+    coordinate_shared_receive(clients, shutdown, registration_txs, batch_rx).await;
 }
 
 #[cfg(target_os = "linux")]
 async fn coordinate_shared_receive(
     clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
     shutdown: Arc<AtomicBool>,
-    registration_tx: std_mpsc::Sender<SharedReceiveRegistration>,
+    registration_txs: Vec<std_mpsc::Sender<SharedReceiveRegistration>>,
     mut batch_rx: mpsc::Receiver<SharedReceiveBatch>,
 ) {
+    let worker_count = registration_txs.len();
     let mut refresh = time::interval(Duration::from_millis(250));
     refresh.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut snapshot = clients.lock().await.clone();
@@ -693,6 +739,7 @@ async fn coordinate_shared_receive(
                 }
                 for (index, client) in snapshot.iter().enumerate().skip(1) {
                     if client.avatar_observer.is_some()
+                        || (client.voice_diagnostics.is_some() && client.image_benchmark.is_some())
                         || !client.in_use.load(Ordering::Relaxed)
                         || !client.shared_receive_eligible.load(Ordering::Acquire)
                     {
@@ -708,13 +755,13 @@ async fn coordinate_shared_receive(
                     ) {
                         continue;
                     }
-                    if registration_tx
+                    if registration_txs[index % worker_count]
                         .send(SharedReceiveRegistration {
                             index,
                             fd,
                             client: client_weak.clone(),
                         })
-                        .is_err()
+                    .is_err()
                     {
                         return;
                     }
@@ -772,7 +819,7 @@ mod shared_handoff_tests {
         let coordinator = tokio::spawn(coordinate_shared_receive(
             clients,
             shutdown.clone(),
-            requests,
+            vec![requests],
             batches,
         ));
         // Hold the first registration outside the epoll worker, exactly as when it is
