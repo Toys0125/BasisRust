@@ -448,42 +448,27 @@ fn voice_loop(state: &ServerState, inbox: &VoiceInbox, lanes: &[Arc<SendLane>]) 
                 let Some(first) = selected.first() else {
                     continue;
                 };
-                let recipients: Vec<PeerId> = if shout {
-                    state
-                        .authenticated_peers
-                        .iter()
-                        .map(|p| *p.key())
-                        .filter(|p| *p != peer)
-                        .collect()
-                } else {
-                    state
-                        .voice_recipient_sessions
-                        .get(&peer)
-                        .map(|configured| {
-                            configured
-                                .iter()
-                                .filter_map(|recipient| {
-                                    let id = recipient.peer_id();
-                                    sessions
-                                        .get(&id)
-                                        .filter(|current| recipient.same_connection(current))
-                                        .map(|_| id)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
                 let mut targets = vec![Vec::new(); lanes.len()];
-                for recipient in recipients {
-                    if recipient == peer
-                        || !sessions.contains_key(&recipient)
-                        || !should_relay_voice_to_recipient(shout, || {
-                            state.p2p_broker.is_offloaded(peer, recipient)
-                        })
-                    {
-                        continue;
+                let mut add = |id: PeerId| {
+                    if id != peer {
+                        targets[id as usize % lanes.len()].push(id);
                     }
-                    targets[recipient as usize % lanes.len()].push(recipient);
+                };
+                if shout {
+                    for &id in sessions.keys() {
+                        add(id);
+                    }
+                } else if let Some(recipients) = configured.as_ref() {
+                    for recipient in recipients.iter() {
+                        let id = recipient.peer_id();
+                        if sessions
+                            .get(&id)
+                            .is_some_and(|live| live.same_connection(recipient))
+                        {
+                            // Send lanes check P2P offload immediately before relay.
+                            add(id);
+                        }
+                    }
                 }
                 let large = shout || peer > u8::MAX as u16;
                 let channel = if shout {
@@ -574,6 +559,8 @@ fn send_loop(state: &ServerState, transport: &TransportHandle, lane: &SendLane, 
         .collect::<Vec<_>>();
     let mut sessions = HashMap::<PeerId, PeerSession>::new();
     let mut offsets = vec![0usize; u16::MAX as usize + 1];
+    let mut session_batch = vec![0u64; u16::MAX as usize + 1];
+    let mut batch_number = 0u64;
     let mut dispatch_cursor = 0usize;
     let mut buffers_used = false;
     while !state.shutdown.load(Ordering::Relaxed) {
@@ -603,6 +590,7 @@ fn send_loop(state: &ServerState, transport: &TransportHandle, lane: &SendLane, 
         // Fold scheduling bursts into one MTU-packed flush instead of discarding the
         // previous batch. Both queued batches and audio age still have hard limits.
         for batch in &batches {
+            batch_number += 1;
             for group in &batch.groups {
                 let now = Instant::now();
                 let frames = group
@@ -641,17 +629,16 @@ fn send_loop(state: &ServerState, transport: &TransportHandle, lane: &SendLane, 
                         continue;
                     }
                     let sends = &mut packets[*recipient as usize];
-                    let session = &batch.sessions[recipient];
-                    match sessions.entry(*recipient) {
-                        std::collections::hash_map::Entry::Occupied(mut entry) => {
-                            if !entry.get().same_connection(session) {
-                                sends.clear();
-                                entry.insert(session.clone());
-                            }
+                    if session_batch[*recipient as usize] != batch_number {
+                        let session = &batch.sessions[recipient];
+                        if sessions
+                            .get(recipient)
+                            .is_some_and(|previous| !previous.same_connection(session))
+                        {
+                            sends.clear();
                         }
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(session.clone());
-                        }
+                        sessions.insert(*recipient, session.clone());
+                        session_batch[*recipient as usize] = batch_number;
                     }
                     sends.extend(first_frame..frame_refs.len());
                 }
