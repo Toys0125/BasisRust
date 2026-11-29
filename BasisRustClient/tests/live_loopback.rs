@@ -494,6 +494,27 @@ async fn scene_shutdown_does_not_wait_for_long_interval() {
                     && p.bytes[1] == channels::SCENE
             })
             .await;
+            let report_path = live.dir.path().join("scene.csv");
+            timeout(LIMIT, async {
+                loop {
+                    live.child
+                        .stdin
+                        .as_mut()
+                        .unwrap()
+                        .write_all(b"report\n")
+                        .await
+                        .unwrap();
+                    if let Ok(csv) = std::fs::read_to_string(&report_path) {
+                        if csv.lines().any(|line| line == "sent_messages,1") {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("live Scene report was not written");
+            assert_eq!(live.server.player_count(), 1);
             timeout(std::time::Duration::from_secs(2), live.finish())
                 .await
                 .expect("scene shutdown waited for the next 60-second tick");

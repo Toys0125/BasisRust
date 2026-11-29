@@ -61,7 +61,10 @@ pub(crate) fn bind_udp_socket(addr: SocketAddr) -> std::io::Result<UdpSocket> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn configure_load_sink_socket(socket: &UdpSocket) -> std::io::Result<()> {
+pub(crate) fn configure_load_sink_socket(
+    socket: &UdpSocket,
+    receive_voice: bool,
+) -> std::io::Result<()> {
     // Drop only standalone unreliable fanout for non-observer load sinks.
     // Both merged formats can also carry raw reliable messages and ACKs, so
     // userspace must retain their control entries before discarding bulk data.
@@ -72,38 +75,39 @@ pub(crate) fn configure_load_sink_socket(socket: &UdpSocket) -> std::io::Result<
     const BPF_RET_K: u16 = 0x06;
     const ACCEPT_ALL: u32 = u32::MAX;
 
-    let mut filters = [
-        libc::sock_filter {
-            code: BPF_LD_B_ABS,
-            jt: 0,
-            jf: 0,
-            k: 8,
-        },
-        libc::sock_filter {
-            code: BPF_ALU_AND_K,
-            jt: 0,
-            jf: 0,
-            k: 0x1f,
-        },
-        libc::sock_filter {
-            code: BPF_JMP_JEQ_K,
-            jt: 1,
-            jf: 0,
-            k: PacketProperty::Unreliable as u32,
-        },
-        libc::sock_filter {
-            code: BPF_RET_K,
-            jt: 0,
-            jf: 0,
-            k: ACCEPT_ALL,
-        },
-        libc::sock_filter {
-            code: BPF_RET_K,
-            jt: 0,
-            jf: 0,
-            k: 0,
-        },
+    let instruction = |code, k| libc::sock_filter {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    };
+    let equals = |k, skip| libc::sock_filter {
+        code: BPF_JMP_JEQ_K,
+        jt: skip,
+        jf: 0,
+        k,
+    };
+    let mut filters = vec![
+        instruction(BPF_LD_B_ABS, 8),
+        instruction(BPF_ALU_AND_K, 0x1f),
+        equals(PacketProperty::Unreliable as u32, 1),
+        instruction(BPF_RET_K, ACCEPT_ALL),
     ];
+    if receive_voice {
+        use basis_protocol::channels;
+        // A bare voice frame has its channel immediately after the transport
+        // header. Keep it under the same receipt accounting as merged voice.
+        filters.extend([
+            instruction(BPF_LD_B_ABS, 9),
+            equals(u32::from(channels::VOICE), 3),
+            equals(u32::from(channels::VOICE_LARGE), 2),
+            equals(u32::from(channels::SHOUT_VOICE), 1),
+        ]);
+    }
+    filters.push(instruction(BPF_RET_K, 0));
+    if receive_voice {
+        filters.push(instruction(BPF_RET_K, ACCEPT_ALL));
+    }
     let program = libc::sock_fprog {
         len: filters.len() as u16,
         filter: filters.as_mut_ptr(),
@@ -122,29 +126,23 @@ pub(crate) fn configure_load_sink_socket(socket: &UdpSocket) -> std::io::Result<
         return Err(std::io::Error::last_os_error());
     }
 
-    // Once bulk unreliable receive is filtered, synthetic peers do not need multi-megabyte
-    // socket queues. Keep enough room for bursts of ACK/auth/control traffic while reducing
-    // kernel memory pressure for 1000 sockets.
-    let buffer_bytes: libc::c_int = 64 * 1024;
-    for option in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
-        let rc = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                option,
-                (&buffer_bytes as *const libc::c_int).cast(),
-                std::mem::size_of_val(&buffer_bytes) as libc::socklen_t,
-            )
-        };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+    if receive_voice {
+        // Retain the normal receive buffer for room-wide voice fanout.
+        return Ok(());
     }
-    Ok(())
+
+    // A merged datagram can carry reliable join data. Leave room for a full
+    // receive window while the shared worker services other filtered sockets.
+    let socket = socket2::SockRef::from(socket);
+    socket.set_recv_buffer_size(256 * 1024)?;
+    socket.set_send_buffer_size(64 * 1024)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn configure_load_sink_socket(_socket: &UdpSocket) -> std::io::Result<()> {
+pub(crate) fn configure_load_sink_socket(
+    _socket: &UdpSocket,
+    _receive_voice: bool,
+) -> std::io::Result<()> {
     Ok(())
 }
 

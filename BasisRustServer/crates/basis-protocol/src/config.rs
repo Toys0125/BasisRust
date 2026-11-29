@@ -370,9 +370,38 @@ impl ServerConfig {
         Ok(())
     }
 
+    pub fn validate_transport(&self) -> Result<()> {
+        anyhow::ensure!(self.ping_interval > 0, "PingInterval must be positive");
+        anyhow::ensure!(
+            self.disconnect_timeout > 0,
+            "DisconnectTimeout must be positive"
+        );
+        // A window ACK occupies 21 bytes. The C# receive pool tops out at 1432.
+        anyhow::ensure!(
+            self.mtu_override == 0 || (21..=1432).contains(&self.mtu_override),
+            "MtuOverride must be zero (automatic) or between 21 and 1432 bytes"
+        );
+        // Storage values may be 65,535 bytes and the successful GET reply adds a
+        // 14-byte protocol envelope. Reliable fragmentation reserves ten bytes
+        // per fragment and the receiver accepts at most 128 fragments.
+        const MAX_STORAGE_GET_REPLY: usize = 65_535 + 14;
+        const RELIABLE_FRAGMENT_HEADER: usize = 10;
+        const MAX_RELIABLE_FRAGMENTS: usize = 128;
+        if self.storage_enabled && self.mtu_override != 0 {
+            let mtu = self.mtu_override as usize;
+            anyhow::ensure!(
+                (mtu - RELIABLE_FRAGMENT_HEADER) * MAX_RELIABLE_FRAGMENTS >= MAX_STORAGE_GET_REPLY,
+                "MtuOverride is too small for maximum-size storage replies; use at least {} bytes or disable StorageEnabled",
+                MAX_STORAGE_GET_REPLY.div_ceil(MAX_RELIABLE_FRAGMENTS) + RELIABLE_FRAGMENT_HEADER
+            );
+        }
+        Ok(())
+    }
+
     /// Validate settings that must be supported before startup can proceed.
     pub fn validate_startup(&self) -> Result<()> {
         self.validate_auth()?;
+        self.validate_transport()?;
         anyhow::ensure!(
             !self.api_enabled,
             "ApiEnabled=true is not supported: this server build does not provide the API service; set ApiEnabled=false"
@@ -793,15 +822,18 @@ impl ServerConfig {
         })
     }
 
-    /// Storage handles are bound at startup; a live edit must not pretend to
-    /// switch databases or enable a backend that was never initialized.
+    /// These settings configure resources created at startup.
     pub fn set_live_field(&mut self, name: &str, value: &str) -> Result<()> {
         anyhow::ensure!(
             ![
                 "StorageEnabled",
                 "StorageBackend",
                 "StorageConnectionString",
-                "StorageSqlTable"
+                "StorageSqlTable",
+                "PingInterval",
+                "DisconnectTimeout",
+                "MtuOverride",
+                "MtuDiscovery",
             ]
             .iter()
             .any(|field| field.eq_ignore_ascii_case(name)),
@@ -957,6 +989,22 @@ fn resolve_config_path(path: &Path) -> std::io::Result<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn fixed_mtu_supports_maximum_storage_get_reply() {
+        let mut config = super::ServerConfig {
+            mtu_override: 512,
+            ..super::ServerConfig::default()
+        };
+        assert!(config.validate_transport().is_err());
+        config.mtu_override = 522;
+        assert!(config.validate_transport().is_err());
+        config.mtu_override = 523;
+        assert!(config.validate_transport().is_ok());
+        config.storage_enabled = false;
+        config.mtu_override = 21;
+        assert!(config.validate_transport().is_ok());
+    }
+
+    #[test]
     fn benchmark_fixtures_load_without_rewriting_frozen_config() {
         let fixtures = [
             include_str!("../../../../docs/performance/fixtures/avatar-cpu-only-server.xml"),
@@ -982,7 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_initialization_fields_reject_live_edits_without_mutating_config() {
+    fn startup_only_fields_reject_live_edits_without_mutating_config() {
         let mut config = super::ServerConfig {
             use_auth: false,
             ..super::ServerConfig::default()
@@ -993,6 +1041,10 @@ mod tests {
             ("storagebackend", "sql"),
             ("StorageConnectionString", "postgres://test"),
             ("StorageSqlTable", "other"),
+            ("PingInterval", "50"),
+            ("DisconnectTimeout", "3000"),
+            ("mtuoverride", "900"),
+            ("MtuDiscovery", "false"),
         ] {
             let error = config.set_live_field(field, value).unwrap_err();
             assert!(error.to_string().contains("restart"));

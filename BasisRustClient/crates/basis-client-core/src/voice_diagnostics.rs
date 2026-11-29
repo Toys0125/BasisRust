@@ -233,6 +233,16 @@ impl VoiceDiagnostics {
     }
 
     pub(super) fn receive(&self, channel: u8, payload: &[u8]) {
+        let mut received_at = None;
+        self.receive_with_time(channel, payload, &mut received_at);
+    }
+
+    pub(super) fn receive_with_time(
+        &self,
+        channel: u8,
+        payload: &[u8],
+        received_at: &mut Option<std::time::Instant>,
+    ) {
         if !matches!(
             channel,
             channels::VOICE | channels::VOICE_LARGE | channels::SHOUT_VOICE
@@ -277,7 +287,11 @@ impl VoiceDiagnostics {
                 .expect("voice sequence tracker mutex poisoned")
                 .entry(peer)
                 .or_default()
-                .receive(sequence, duration as u8, std::time::Instant::now());
+                .receive(
+                    sequence,
+                    duration as u8,
+                    *received_at.get_or_insert_with(std::time::Instant::now),
+                );
         }
         if let Some(observer) = &self.observer {
             observer
@@ -288,7 +302,7 @@ impl VoiceDiagnostics {
                     sequence,
                     opus,
                     duration as u8,
-                    std::time::Instant::now(),
+                    *received_at.get_or_insert_with(std::time::Instant::now),
                 );
         }
     }

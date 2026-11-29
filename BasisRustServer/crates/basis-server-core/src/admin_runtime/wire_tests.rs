@@ -6,6 +6,7 @@ use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
 };
 use ed25519_dalek::{Signer, SigningKey};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::net::UdpSocket;
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -230,6 +231,15 @@ impl Client {
             .expect("expected client payload did not arrive")
     }
 
+    async fn ack(&mut self, channel_id: u8, sequence: u16) {
+        let mut ack = [0u8; 21];
+        ack[0] = PacketProperty::Ack as u8;
+        ack[1..3].copy_from_slice(&(sequence & !127).to_le_bytes());
+        ack[3] = channel_id;
+        ack[4 + (sequence as usize % 128) / 8] |= 1 << (sequence % 8);
+        self.send_datagram(&ack).await;
+    }
+
     async fn receive_inner(&mut self, matches: impl Fn(u8, &[u8]) -> bool) -> Vec<u8> {
         loop {
             if let Some(index) = self
@@ -245,12 +255,7 @@ impl Client {
             unpack(&packet[..length], &mut frames);
             for (channel, sequence, mut payload, fragment) in frames {
                 if let Some((channel_id, sequence)) = sequence {
-                    let mut ack = vec![PacketProperty::Ack as u8, 0, 0, channel_id];
-                    // LiteNetLib's ACK shape carries one trailing bitmap byte beyond
-                    // the 128 sequence bits; the transport tests use the same 17-byte form.
-                    ack.extend_from_slice(&[0; 17]);
-                    ack[4 + (sequence as usize % 128) / 8] |= 1 << (sequence % 8);
-                    self.send_datagram(&ack).await;
+                    self.ack(channel_id, sequence).await;
                     if !self.received.insert((channel_id, sequence)) {
                         continue;
                     }
@@ -721,8 +726,116 @@ async fn replace_leave_worker(state: &ServerState) {
     let old_worker = state.workers.lock().remove(0);
     old_worker.abort();
     assert!(old_worker.await.unwrap_err().is_cancelled());
-    let new_worker = crate::spawn_leave_broadcast_loop(state.clone());
+    let new_worker = crate::departures::spawn_leave_broadcast_loop(state.clone());
     state.workers.lock().insert(0, new_worker);
+}
+
+#[tokio::test]
+async fn departure_join_fence_completes_during_sustained_ack_traffic() {
+    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let worker = state.workers.lock().remove(0);
+    worker.abort();
+    let _ = worker.await;
+
+    let receiver = Client::connect(&state, "fence-recipient").await;
+    let mut leaver = Client::connect(&state, "fence-leaver").await;
+    let (_, receiver_session) = session_for_uuid(&state, "fence-recipient");
+    let (departed_peer, departed_session) = session_for_uuid(&state, "fence-leaver");
+    request_disconnect(&state, &departed_session, "test departure")
+        .await
+        .unwrap();
+    leaver.receive_disconnect().await;
+    wait_for_disconnect_cleanups(&state).await;
+
+    let release_leave = Arc::new(AtomicBool::new(false));
+    let chat_acks = Arc::new(AtomicUsize::new(0));
+    let (leave_seen, waiting_for_leave) = tokio::sync::oneshot::channel();
+    let transport = state.transport.clone();
+    let session = receiver_session.clone();
+    let release = release_leave.clone();
+    let progress = chat_acks.clone();
+    let reader = tokio::spawn(async move {
+        let mut receiver = receiver;
+        let mut leave_seen = Some(leave_seen);
+        let mut leave_ack = None;
+        let mut packet = vec![0u8; 65535];
+        assert!(transport.queue_reliable_ordered_session(&session, channels::CHAT, b"busy"));
+        loop {
+            let len = receiver.socket.recv(&mut packet).await.unwrap();
+            let mut frames = Vec::new();
+            unpack(&packet[..len], &mut frames);
+            for (channel, sequence, payload, _) in frames {
+                let Some((channel_id, seq)) = sequence else {
+                    continue;
+                };
+                if channel == channels::DISCONNECTION
+                    && payload
+                        .as_chunks::<2>()
+                        .0
+                        .contains(&departed_peer.to_le_bytes())
+                {
+                    leave_ack = Some((channel_id, seq));
+                    if let Some(signal) = leave_seen.take() {
+                        let _ = signal.send(());
+                    }
+                } else {
+                    if channel == channels::CHAT {
+                        // Queue the next generation before ACKing this one. The session
+                        // makes steady progress but its reliable queues can never be idle.
+                        assert!(transport.queue_reliable_ordered_session(
+                            &session,
+                            channels::CHAT,
+                            b"busy"
+                        ));
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        progress.fetch_add(1, Ordering::Relaxed);
+                    }
+                    receiver.ack(channel_id, seq).await;
+                }
+            }
+            if release.load(Ordering::Acquire) {
+                if let Some((channel_id, seq)) = leave_ack.take() {
+                    receiver.ack(channel_id, seq).await;
+                }
+            }
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while chat_acks.load(Ordering::Relaxed) < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("recipient must already be receiving and ACKing reliable traffic");
+    let flush_state = state.clone();
+    let flush =
+        tokio::spawn(async move { crate::departures::flush_pending_leaves(&flush_state).await });
+    tokio::time::timeout(Duration::from_secs(2), waiting_for_leave)
+        .await
+        .expect("earlier traffic must drain while new traffic continues")
+        .unwrap();
+    let mut newcomer = Client::connect_pending(&state, "fence-joiner").await;
+    assert!(state.retiring_peer_ids.contains_key(&departed_peer));
+    release_leave.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(2), flush)
+        .await
+        .expect("leave ACK must complete retirement")
+        .unwrap();
+    assert!(!state.retiring_peer_ids.contains_key(&departed_peer));
+    assert!(state.transport.is_current_session(&receiver_session));
+    assert!(!state.transport.reliable_idle(&receiver_session));
+    crate::flush_join_batches(&state).await.unwrap();
+    newcomer
+        .receive(|channel, _| channel == channels::META_DATA)
+        .await;
+    reader.abort();
+    let _ = reader.await;
+    request_disconnect(&state, &receiver_session, "test cleanup")
+        .await
+        .unwrap();
+    wait_for_disconnect_cleanups(&state).await;
+    state.shutdown().await.unwrap();
+    let _ = shutdown.send(());
 }
 
 #[tokio::test]
@@ -762,7 +875,10 @@ async fn leave_barriers_disconnect_non_acknowledging_peers_without_parking_ingre
                 .unwrap();
         }
         let flush_state = state.clone();
-        let flush = tokio::spawn(async move { crate::flush_pending_leaves(&flush_state).await });
+        let flush =
+            tokio::spawn(
+                async move { crate::departures::flush_pending_leaves(&flush_state).await },
+            );
         tokio::time::timeout(Duration::from_secs(1), async {
             while state.join_delivery.try_lock().is_ok() {
                 tokio::task::yield_now().await;
@@ -810,10 +926,13 @@ async fn leave_barriers_disconnect_non_acknowledging_peers_without_parking_ingre
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         });
-        tokio::time::timeout(crate::LEAVE_BARRIER_TIMEOUT + Duration::from_secs(2), flush)
-            .await
-            .expect("a pinging non-ACKing recipient must not stall retirement indefinitely")
-            .unwrap();
+        tokio::time::timeout(
+            crate::departures::LEAVE_BARRIER_TIMEOUT + Duration::from_secs(2),
+            flush,
+        )
+        .await
+        .expect("a pinging non-ACKing recipient must not stall retirement indefinitely")
+        .unwrap();
         pings.abort();
         let _ = pings.await;
         assert!(!state.transport.is_current_session(&stalled_session));

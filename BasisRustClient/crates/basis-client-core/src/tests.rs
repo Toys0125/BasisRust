@@ -840,6 +840,108 @@ async fn reliable_voice_diagnostics_skip_duplicates_on_direct_merged_and_compact
 }
 
 #[tokio::test]
+async fn reliable_sequenced_acks_latest_once_per_flush_across_direct_and_merged_paths() {
+    use crate::voice_diagnostics::WindowActiveTestGuard;
+
+    let _window = WindowActiveTestGuard::new(true);
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = test_client_with_voice_diagnostics(0, server.local_addr().unwrap(), true).await;
+    let channel = DeliveryMethod::channel_id(channels::VOICE, DeliveryMethod::ReliableSequenced);
+    let frame = |sequence: u8| {
+        [
+            PacketProperty::Channeled as u8,
+            sequence,
+            0,
+            channel,
+            7,
+            sequence,
+            0,
+            0xf8,
+            0,
+        ]
+    };
+    client.handle_packet(&frame(1)).await.unwrap();
+    let mut classic = vec![PacketProperty::Merged as u8, 9, 0];
+    classic.extend_from_slice(&frame(3));
+    client.handle_packet(&classic).await.unwrap();
+    let mut compact = vec![PacketProperty::CompactMerged as u8, 0x40, 9];
+    compact.extend_from_slice(&frame(2));
+
+    for ingress in [None, Some(classic.as_slice()), Some(compact.as_slice())] {
+        if let Some(ingress) = ingress {
+            client.handle_packet(ingress).await.unwrap();
+        }
+        assert!(client.ack_pending.swap(false, Ordering::Relaxed));
+        client.flush_acks().await.unwrap();
+        let mut buffer = [0; 32];
+        let len = time::timeout(Duration::from_secs(1), server.recv(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buffer[..len], &[PacketProperty::Ack as u8, 3, 0, channel]);
+        assert_eq!(
+            client
+                .voice_diagnostics
+                .as_ref()
+                .unwrap()
+                .receive_counts_for_test(7),
+            (2, 0)
+        );
+    }
+}
+
+#[test]
+fn reliable_sequenced_wrap_and_independent_channels_match_litenetlib() {
+    let mut state = ReliableReceiveState::default();
+    let channel = DeliveryMethod::channel_id(4, DeliveryMethod::ReliableSequenced);
+    for sequence in [1, MAX_SEQUENCE / 2, MAX_SEQUENCE - 1, 0] {
+        assert!(state.mark_reliable(channel, sequence));
+    }
+    assert!(!state.mark_reliable(channel, MAX_SEQUENCE - 1));
+    assert_eq!(state.ack_for_channel(channel), Some((0, vec![])));
+    assert!(state.mark_reliable(channel + 4, 5));
+    assert_eq!(state.ack_for_channel(channel), Some((0, vec![])));
+    assert_eq!(state.ack_for_channel(channel + 4), Some((5, vec![])));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shared_sink_reliable_sequenced_acks_through_receive_handoff() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = test_client(1, server.local_addr().unwrap()).await;
+    let channel = DeliveryMethod::channel_id(channels::VOICE, DeliveryMethod::ReliableSequenced);
+    let packet = [PacketProperty::Channeled as u8, 4, 0, channel];
+    client.handle_packet(&packet).await.unwrap();
+    client
+        .reliable_receive_state()
+        .unwrap()
+        .take_dirty_channels();
+    client.ack_pending.store(false, Ordering::Relaxed);
+
+    let mut classic = vec![PacketProperty::Merged as u8, 4, 0];
+    classic.extend_from_slice(&packet);
+    assert!(
+        shared_receiver_process_merged(&client, client.socket.as_raw_fd(), &classic).is_empty()
+    );
+    assert!(client.ack_pending.swap(false, Ordering::Relaxed));
+    let mut compact = vec![PacketProperty::CompactMerged as u8, 0x40, 4];
+    compact.extend_from_slice(&[PacketProperty::Channeled as u8, 3, 0, channel]);
+    assert!(shared_receiver_process_compact(&client, &compact).is_empty());
+    assert!(client.ack_pending.swap(false, Ordering::Relaxed));
+    client.flush_acks().await.unwrap();
+    let mut buffer = [0; 32];
+    let len = time::timeout(Duration::from_secs(1), server.recv(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buffer[..len], &[PacketProperty::Ack as u8, 4, 0, channel]);
+
+    let plain = DeliveryMethod::channel_id(channels::VOICE, DeliveryMethod::Sequenced);
+    shared_receiver_mark_reliable(&client, &[PacketProperty::Channeled as u8, 4, 0, plain]);
+    assert!(!client.ack_pending.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
 async fn ordinary_receive_rejects_nested_merged_containers_before_dispatch() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = test_client(0, server.local_addr().unwrap()).await;
@@ -889,6 +991,78 @@ async fn shared_receive_rejects_nested_merged_containers() {
     }
     assert_eq!(client.packet_diagnostics.snapshot()[4] - initial_drops, 2);
     assert!(!client.ack_pending.load(Ordering::Relaxed));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_voice_sink_preserves_standalone_and_merged_voice() {
+    use crate::receiver::{shared_receiver_process_compact, shared_receiver_process_merged};
+    use crate::voice_diagnostics::WindowActiveTestGuard;
+    use std::os::fd::AsRawFd;
+
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = test_client_with_voice_diagnostics(4, server.local_addr().unwrap(), true).await;
+    let addr = ("127.0.0.1", client.socket.local_addr().unwrap().port());
+    crate::net::configure_load_sink_socket(&client.socket, true).unwrap();
+    let _window = WindowActiveTestGuard::new(true);
+    let bare = [
+        PacketProperty::Unreliable as u8,
+        channels::VOICE,
+        7,
+        1,
+        0,
+        0xf8,
+        0,
+    ];
+    let mut classic = vec![PacketProperty::Merged as u8, bare.len() as u8, 0];
+    classic.extend_from_slice(&bare);
+    let compact = [
+        PacketProperty::CompactMerged as u8,
+        channels::VOICE_LARGE,
+        6,
+        7,
+        0,
+        2,
+        0,
+        0xf8,
+        0,
+    ];
+    server
+        .send_to(
+            &[PacketProperty::Unreliable as u8, channels::AVATAR, 1],
+            addr,
+        )
+        .await
+        .unwrap();
+    for frame in [bare.as_slice(), classic.as_slice(), compact.as_slice()] {
+        server.send_to(frame, addr).await.unwrap();
+        let mut buf = [0u8; 32];
+        let len = time::timeout(Duration::from_secs(1), client.socket.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..len], frame);
+        match PacketProperty::from_byte(frame[0]).unwrap() {
+            PacketProperty::Merged => {
+                assert!(
+                    shared_receiver_process_merged(&client, client.socket.as_raw_fd(), frame)
+                        .is_empty()
+                )
+            }
+            PacketProperty::CompactMerged => {
+                assert!(shared_receiver_process_compact(&client, frame).is_empty())
+            }
+            _ => client.handle_packet(frame).await.unwrap(),
+        }
+    }
+    assert_eq!(
+        client
+            .voice_diagnostics
+            .as_ref()
+            .unwrap()
+            .receive_counts_for_test(7),
+        (3, 1)
+    );
 }
 
 #[tokio::test]

@@ -25,8 +25,140 @@ pub(crate) struct ObservedAvatarPeer {
     pub(crate) last_position: Option<[f32; 3]>,
 }
 
+// Assign each applied-to-applied gap to the 3-D distance at its later endpoint.
+// Keep out-of-radius samples so the all-peer percentile still measures the full population.
+const DISTANCE_BANDS: [&str; 5] = ["0_5", "5_10", "10_20", "20_40", "over_40"];
+
+#[derive(Debug)]
+struct PeerMotion {
+    first: [f32; 3],
+    moved: bool,
+    first_seen: std::time::Instant,
+    last_seen: std::time::Instant,
+    continuous: bool,
+    bands: u8,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct MotionObserver {
+    peers: HashMap<u16, PeerMotion>,
+    gaps: [Vec<u64>; 5],
+}
+
+impl MotionObserver {
+    fn apply(
+        &mut self,
+        peer_id: u16,
+        position: [f32; 3],
+        observer: [f32; 3],
+        now: std::time::Instant,
+    ) {
+        let distance_sq = distance_squared(position, observer);
+        let band = [25.0, 100.0, 400.0, 1600.0].partition_point(|bound| distance_sq > *bound);
+        let mask = 1 << band;
+        let state = match self.peers.entry(peer_id) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(PeerMotion {
+                    first: position,
+                    moved: false,
+                    first_seen: now,
+                    last_seen: now,
+                    continuous: true,
+                    bands: mask,
+                });
+                return;
+            }
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        };
+        state.bands |= mask;
+        state.moved |=
+            (position[0] - state.first[0]).powi(2) + (position[2] - state.first[2]).powi(2) >= 1.0;
+        if state.continuous {
+            self.gaps[band].push(now.saturating_duration_since(state.last_seen).as_micros() as u64);
+        }
+        state.last_seen = now;
+        state.continuous = true;
+    }
+
+    fn append_csv(&self, csv: &mut String, end: std::time::Instant, expected_peers: usize) {
+        use std::fmt::Write;
+        let mut all: Vec<_> = self.gaps.iter().flatten().copied().collect();
+        let mut max_age = Duration::ZERO;
+        let mut min_span = None;
+        let mut stale = 0;
+        for peer in self.peers.values() {
+            let age = end.saturating_duration_since(peer.last_seen);
+            let span = peer.last_seen.saturating_duration_since(peer.first_seen);
+            max_age = max_age.max(age);
+            min_span = Some(min_span.unwrap_or(span).min(span));
+            stale += usize::from(age > AvatarObserver::STALE_AFTER);
+        }
+        writeln!(csv, "motion_observed_peers,{}", self.peers.len()).unwrap();
+        writeln!(
+            csv,
+            "all_peer_missing_expected_peers,{}",
+            expected_peers.saturating_sub(self.peers.len())
+        )
+        .unwrap();
+        writeln!(csv, "all_peer_stale_500ms,{stale}").unwrap();
+        if let Some(span) = min_span {
+            writeln!(
+                csv,
+                "all_peer_max_end_age_ms,{:.3}",
+                max_age.as_secs_f64() * 1000.0
+            )
+            .unwrap();
+            writeln!(
+                csv,
+                "all_peer_min_observed_span_ms,{:.3}",
+                span.as_secs_f64() * 1000.0
+            )
+            .unwrap();
+        }
+        writeln!(csv, "all_peer_applied_gaps,{}", all.len()).unwrap();
+        writeln!(
+            csv,
+            "all_peer_gap_p50_ms,{:.3}",
+            avatar_gap_percentile(&mut all, 0.50) as f64 / 1000.0
+        )
+        .unwrap();
+        writeln!(
+            csv,
+            "peers_moved_at_least_one_meter,{}",
+            self.peers.values().filter(|p| p.moved).count()
+        )
+        .unwrap();
+        writeln!(
+            csv,
+            "all_peer_gap_p95_ms,{:.3}",
+            avatar_gap_percentile(&mut all, 0.95) as f64 / 1000.0
+        )
+        .unwrap();
+        for (band, label) in DISTANCE_BANDS.iter().enumerate() {
+            let mut gaps = self.gaps[band].clone();
+            let peers = self
+                .peers
+                .values()
+                .filter(|p| p.bands & (1 << band) != 0)
+                .count();
+            writeln!(csv, "distance_{label}_peers,{peers}").unwrap();
+            writeln!(csv, "distance_{label}_gaps,{}", gaps.len()).unwrap();
+            // Omit an undefined percentile for a band with no measured intervals.
+            if !gaps.is_empty() {
+                writeln!(
+                    csv,
+                    "distance_{label}_p95_ms,{:.3}",
+                    avatar_gap_percentile(&mut gaps, 0.95) as f64 / 1000.0
+                )
+                .unwrap();
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct AvatarObserver {
+    pub(crate) motion: Option<MotionObserver>,
     pub(crate) radius: f32,
     pub(crate) expected_near_peers: usize,
     pub(crate) peers: HashMap<u16, ObservedAvatarPeer>,
@@ -61,6 +193,7 @@ impl AvatarObserver {
         window_duration: Duration,
     ) -> Self {
         Self {
+            motion: None,
             radius: if radius.is_finite() {
                 radius.max(0.0)
             } else {
@@ -95,6 +228,11 @@ impl AvatarObserver {
             .window_started_at
             .is_some_and(|start| now.saturating_duration_since(start) <= self.window_duration);
         if tracking {
+            if let Some(motion) = &mut self.motion {
+                for peer in motion.peers.values_mut() {
+                    peer.continuous = false;
+                }
+            }
             self.discontinuities = self.discontinuities.saturating_add(1);
             let segment = self.completed_near_segments.len();
             let mut rows = String::new();
@@ -160,6 +298,13 @@ impl AvatarObserver {
                     state.baselines = Default::default();
                     if tracking {
                         state.last_near_update = None;
+                        if let Some(peer) = self
+                            .motion
+                            .as_mut()
+                            .and_then(|motion| motion.peers.get_mut(&peer_id))
+                        {
+                            peer.continuous = false;
+                        }
                         self.discontinuities = self.discontinuities.saturating_add(1);
                     }
                     debug!(peer_id, "avatar observer sequence ambiguous after silence; awaiting advancing full frames");
@@ -182,6 +327,9 @@ impl AvatarObserver {
     }
 
     pub(crate) fn begin_window(&mut self, observer_position: [f32; 3], now: std::time::Instant) {
+        if let Some(motion) = &mut self.motion {
+            *motion = MotionObserver::default();
+        }
         self.window_started_at = Some(now);
         self.near_segment_started_at = Some(now);
         self.completed_near_segments.clear();
@@ -339,6 +487,9 @@ impl AvatarObserver {
             self.applied_full_items = self.applied_full_items.saturating_add(1);
         }
         if tracking {
+            if let Some(motion) = &mut self.motion {
+                motion.apply(peer_id, position, observer_position, now);
+            }
             record_observer_near_update(self.radius, position, observer_position, state, now);
         }
         true
@@ -407,6 +558,9 @@ impl AvatarObserver {
             self.applied_delta_items = self.applied_delta_items.saturating_add(1);
         }
         if tracking {
+            if let Some(motion) = &mut self.motion {
+                motion.apply(peer_id, position, observer_position, now);
+            }
             record_observer_near_update(self.radius, position, observer_position, state, now);
         }
         true
@@ -520,6 +674,9 @@ impl AvatarObserver {
             csv.push_str(value);
             csv.push('\n');
         }
+        // Keep the historical near-radius stale count unchanged, while naming its scope
+        // explicitly for moving-workload analysis.
+        csv.push_str(&format!("near_stale_peers_500ms,{stale}\n"));
         csv.push_str(&format!(
             "discontinuities,{}\nsequence_ambiguities,{}\nsequence_resyncs,{}\n",
             self.discontinuities, self.sequence_ambiguities, self.sequence_resyncs
@@ -533,6 +690,9 @@ impl AvatarObserver {
             "sequence_order_unknown_gaps,{}\n",
             self.sequence_order_unknown_gaps
         ));
+        if let Some(motion) = &self.motion {
+            motion.append_csv(&mut csv, report_time, self.expected_near_peers);
+        }
         csv.push_str("observed_channel,packets\n");
         let mut observed_channels = self.observed_channels.iter().collect::<Vec<_>>();
         observed_channels.sort_unstable_by_key(|(channel, _)| **channel);
@@ -578,10 +738,13 @@ pub(crate) fn within_avatar_radius(
     position: [f32; 3],
     observer_position: [f32; 3],
 ) -> bool {
-    let distance_sq = (0..3)
+    distance_squared(position, observer_position) <= radius * radius
+}
+
+fn distance_squared(position: [f32; 3], observer_position: [f32; 3]) -> f32 {
+    (0..3)
         .map(|axis| (position[axis] - observer_position[axis]).powi(2))
-        .sum::<f32>();
-    distance_sq <= radius * radius
+        .sum()
 }
 
 pub(crate) fn observer_quality(index: u8) -> Option<BitQuality> {
@@ -623,4 +786,132 @@ pub(crate) fn observer_peer_csv(
         p95 as f64 / 1000.0,
         last_age > AvatarObserver::STALE_AFTER.as_millis()
     )
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+
+    #[test]
+    fn leaving_and_reentering_radius_is_diagnostic_but_stopping_outside_is_stale() {
+        let now = std::time::Instant::now();
+        let observer = [0.0, 0.0, 0.0];
+        let mut near = ObservedAvatarPeer::default();
+        let mut moving = MotionObserver::default();
+
+        // Applied frames continue after leaving the near radius. The near diagnostic sees
+        // its last in-radius update as old; all-frame staleness remains zero.
+        record_observer_near_update(10.0, [0.0, 0.0, 0.0], observer, &mut near, now);
+        moving.apply(7, [0.0, 0.0, 0.0], observer, now);
+        moving.apply(
+            7,
+            [20.0, 0.0, 0.0],
+            observer,
+            now + Duration::from_millis(200),
+        );
+        moving.apply(
+            7,
+            [21.0, 0.0, 0.0],
+            observer,
+            now + Duration::from_millis(700),
+        );
+        let mut csv = String::new();
+        moving.append_csv(&mut csv, now + Duration::from_millis(800), 1);
+        assert!(csv.lines().any(|line| line == "all_peer_stale_500ms,0"));
+        assert_eq!(
+            observer_peer_csv(7, &near, now + Duration::from_millis(800))
+                .trim_end()
+                .split(',')
+                .next_back(),
+            Some("true")
+        );
+
+        // Re-entry records the original near gap, while subsequent applied frames outside
+        // radius still keep the all-frame receiver fresh.
+        record_observer_near_update(
+            10.0,
+            [1.0, 0.0, 0.0],
+            observer,
+            &mut near,
+            now + Duration::from_millis(900),
+        );
+        assert_eq!(near.near_gaps_micros, vec![900_000]);
+        moving.apply(
+            7,
+            [1.0, 0.0, 0.0],
+            observer,
+            now + Duration::from_millis(900),
+        );
+        moving.apply(
+            7,
+            [22.0, 0.0, 0.0],
+            observer,
+            now + Duration::from_millis(1_100),
+        );
+        let mut csv = String::new();
+        moving.append_csv(&mut csv, now + Duration::from_millis(1_200), 1);
+        assert!(csv.lines().any(|line| line == "all_peer_stale_500ms,0"));
+
+        // Once the stream actually stops while outside the radius, all-frame staleness catches
+        // it even though the near-radius diagnostic had already gone stale earlier.
+        let mut stopped = MotionObserver::default();
+        stopped.apply(9, [20.0, 0.0, 0.0], observer, now);
+        let mut csv = String::new();
+        stopped.append_csv(&mut csv, now + Duration::from_millis(501), 2);
+        assert!(csv.lines().any(|line| line == "all_peer_stale_500ms,1"));
+        assert!(csv
+            .lines()
+            .any(|line| line == "all_peer_missing_expected_peers,1"));
+    }
+
+    #[test]
+    fn applied_gaps_use_receiver_distance_and_separate_horizontal_motion_from_height() {
+        let now = std::time::Instant::now();
+        let mut motion = MotionObserver::default();
+        let observer = [100.0, 0.0, 0.0];
+        for (ms, offset) in [
+            (0, 0.0),
+            (10, 5.0),
+            (30, 10.0),
+            (60, 20.0),
+            (100, 40.0),
+            (150, 41.0),
+        ] {
+            motion.apply(
+                7,
+                [observer[0] + offset, 0.0, 0.0],
+                observer,
+                now + Duration::from_millis(ms),
+            );
+        }
+        motion.apply(8, observer, observer, now);
+        motion.apply(
+            8,
+            [100.0, 2.0, 0.0],
+            observer,
+            now + Duration::from_millis(75),
+        );
+        let mut csv = String::new();
+        motion.append_csv(&mut csv, now + Duration::from_millis(600), 3);
+        for row in [
+            "motion_observed_peers,2",
+            "all_peer_missing_expected_peers,1",
+            "all_peer_stale_500ms,1",
+            "all_peer_max_end_age_ms,525.000",
+            "all_peer_min_observed_span_ms,75.000",
+            "all_peer_applied_gaps,6",
+            "all_peer_gap_p50_ms,30.000",
+            "peers_moved_at_least_one_meter,1",
+            "distance_0_5_peers,2",
+            "distance_0_5_gaps,2",
+            "distance_0_5_p95_ms,75.000",
+            "distance_5_10_p95_ms,20.000",
+            "distance_10_20_p95_ms,30.000",
+            "distance_20_40_p95_ms,40.000",
+            "distance_over_40_p95_ms,50.000",
+            "all_peer_gap_p95_ms,75.000",
+        ] {
+            assert!(csv.lines().any(|line| line == row), "{row}");
+        }
+    }
 }

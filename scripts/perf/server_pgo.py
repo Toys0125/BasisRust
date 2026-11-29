@@ -269,6 +269,7 @@ class Pipeline:
             if getattr(self.options, key):
                 args_list += ['--' + key.replace('_', '-'), getattr(self.options, key)]
         args = self.settings.parser().parse_args(args_list)
+        args.avatar_motion = getattr(self.options, 'avatar_motion', 'fixed')
         self.settings.validate(args)
         args.port = select_port(socket.SOCK_DGRAM, 0)
         args.health_port = select_port(socket.SOCK_STREAM, 0)
@@ -409,7 +410,12 @@ class Pipeline:
                  'Server builds request `benchmark-validation`; Cargo feature parity is checked before workloads run.',
                  'macOS server stages share link-dead-code=yes to preserve profile records and matched code generation; retained code can increase binary size.',
                  'Profiles and A/B results are separate at each client count. Training is excluded from evaluation.',
-                 '20-ms avatar updates, Unity-policy 60 FPS poses, 128 B extra avatar, 128 B Scene at 5 Hz; CPU-only, voice off.', '',
+                 ('20-ms standard random walk with 10% timing jitter' if getattr(self.options, 'avatar_motion', 'fixed') == 'random-walk'
+                  else '20-ms avatar updates, Unity-policy 60 FPS poses') + ', 128 B extra avatar, 128 B Scene at 5 Hz; CPU-only, voice off.', '',
+                 ('Moving avatar gap percentiles include every observed delivery distance. '
+                  'Near-peer percentiles, distance bands and coverage checks are retained in the manifest.'
+                  if getattr(self.options, 'avatar_motion', 'fixed') == 'random-walk'
+                  else 'Fixed-position avatar gap percentiles cover the observer radius.'), '',
                  '| Clients | Phase / process | Scene receipt | Scene p95 bound, ms | Avatar p95 gap, ms | CPU cores | Failed gates |',
                  '| --- | --- | ---: | ---: | ---: | ---: | --- |']
         if self.manifest.get('error'):
@@ -485,6 +491,8 @@ def parse_options(argv=None):
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--toolchain', default='1.99.0')
     parser.add_argument('--target', choices=TARGETS, help='Native server target (defaults to rustc host); same-architecture Linux musl is supported')
+    parser.add_argument('--avatar-motion', choices=('fixed', 'random-walk'), default='random-walk',
+                        help='Fixed Unity poses or standard randomized client movement at 20 ms with 10%% jitter')
     parser.add_argument('--clients', type=int, default=300)
     parser.add_argument('--minimum-clients', type=int, default=100)
     parser.add_argument('--warmup-seconds', type=int, default=45)

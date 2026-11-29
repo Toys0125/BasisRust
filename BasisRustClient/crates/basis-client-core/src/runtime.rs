@@ -32,6 +32,7 @@ use tracing::{error, info, warn};
 pub enum ConsoleCommand {
     EnableVoice,
     AddClients(usize),
+    Report,
     Quit {
         batch_size: Option<usize>,
         delay_ms: Option<u64>,
@@ -60,7 +61,38 @@ pub async fn run(
     worker_threads: usize,
     start_console: impl FnOnce() -> mpsc::UnboundedReceiver<ConsoleCommand>,
 ) -> Result<()> {
-    run_internal(args, worker_threads, start_console, None).await
+    let image_options = mixed_image_options(&args)?;
+    run_internal(args, worker_threads, start_console, image_options).await
+}
+
+fn mixed_image_options(
+    args: &ClientOptions,
+) -> Result<Option<crate::image_benchmark::ImageBenchmarkOptions>> {
+    let Some(dir) = std::env::var_os("BASIS_MIXED_IMAGE_DIR") else {
+        return Ok(None);
+    };
+    let dir = PathBuf::from(dir);
+    let config_path = args.config.clone();
+    let config = Config::load_or_create(&config_path, args.strict_config)?;
+    anyhow::ensure!(
+        args.clients.unwrap_or(config.client_count) >= 8,
+        "mixed image benchmark needs at least eight clients"
+    );
+    Ok(Some(crate::image_benchmark::ImageBenchmarkOptions {
+        config_path,
+        ip: args.ip.clone().unwrap_or(config.ip),
+        port: args.port.unwrap_or(config.port),
+        image_path: std::env::var_os("BASIS_MIXED_IMAGE_FIXTURE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dir.join("fixture.jpg")),
+        output_path: dir.join("image.jsonl"),
+        live_start_file: dir.join("observe-start.marker"),
+        cache_start_file: dir.join("cache-start.marker"),
+        clients: 8,
+        sharers: 3,
+        cache_recipients: 3,
+        egress_megabits_per_second: 2,
+    }))
 }
 
 pub async fn run_image_benchmark(
@@ -208,12 +240,16 @@ async fn run_internal(
     config.observe_avatar_start_file = args.observe_avatar_start_file.clone();
     config.observe_avatar_window = Duration::from_secs(args.observe_avatar_window_secs.max(1));
     config.observer_session = config.observe_avatar_csv.as_ref().map(|_| {
-        Arc::new(ObserverSession::new(AvatarObserver::new(
+        let mut observer = AvatarObserver::new(
             config.avatar_observe_radius,
             config.avatar_observe_expected_peers,
             config.observe_avatar_start_file.clone(),
             config.observe_avatar_window,
-        )))
+        );
+        if !args.unity_avatar_policy && !args.no_spread && !args.no_movement {
+            observer.motion = Some(Default::default());
+        }
+        Arc::new(ObserverSession::new(observer))
     });
     if args.unity_avatar_policy && !args.no_spread && !args.fixed_spawn_positions {
         return Err(anyhow!(
@@ -384,7 +420,7 @@ async fn run_internal(
                 player_id: crate::image_benchmark::IMAGE_MANAGER_IDENTIFIER.to_owned(),
             }
             .serialize(&mut writer)?;
-            for client in &snapshot {
+            for client in snapshot.iter().take(session.client_count()) {
                 if client.image_network_id.load(Ordering::Acquire) == u16::MAX
                     && client.metadata_state().is_some()
                 {
@@ -610,6 +646,23 @@ async fn run_internal(
                             }
                         }
                     }
+                    Some(ConsoleCommand::Report) => {
+                        if let (Some(path), Some(session)) =
+                            (&config.observe_avatar_csv, &config.observer_session)
+                        {
+                            if let Err(error) = write_avatar_observer_snapshot(path, session) {
+                                warn!("avatar observer report failed: {error:#}");
+                            }
+                        }
+                        if let (Some(path), Some(session)) = (&args.observe_scene_csv, &config.scene_session) {
+                            if let Err(error) = session.write_csv(path) {
+                                warn!("scene observer report failed: {error:#}");
+                            }
+                        }
+                        if config.observe_avatar_csv.is_none() && args.observe_scene_csv.is_none() {
+                            warn!("no observer CSV path configured for report");
+                        }
+                    }
                     Some(ConsoleCommand::Quit { batch_size, delay_ms }) => {
                         if let Some(batch_size) = batch_size {
                             quit_batch_size = batch_size.max(1);
@@ -675,20 +728,7 @@ async fn run_internal(
         }
     }
     if let (Some(path), Some(session)) = (&config.observe_avatar_csv, &config.observer_session) {
-        let csv_result = (|| -> Result<()> {
-            if let Some(state) = session.lock() {
-                let (summary, csv) = state.observer.summary_and_csv(std::time::Instant::now());
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(path, csv)
-                    .with_context(|| format!("writing avatar observer CSV {}", path.display()))?;
-                info!("{summary}; csv={}", path.display());
-            } else {
-                warn!("avatar observer measurement unavailable; no CSV written");
-            }
-            Ok(())
-        })();
+        let csv_result = write_avatar_observer_snapshot(path, session);
         shutdown_result = shutdown_result.and(csv_result);
     }
     info!(
@@ -698,6 +738,23 @@ async fn run_internal(
     );
     disconnect_clients_in_batches(&managed_clients, quit_batch_size, quit_batch_delay).await;
     shutdown_result
+}
+
+fn write_avatar_observer_snapshot(path: &std::path::Path, session: &ObserverSession) -> Result<()> {
+    let snapshot = session
+        .lock()
+        .map(|state| state.observer.summary_and_csv(std::time::Instant::now()));
+    if let Some((summary, csv)) = snapshot {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, csv)
+            .with_context(|| format!("writing avatar observer CSV {}", path.display()))?;
+        info!("{summary}; csv={}", path.display());
+    } else {
+        warn!("avatar observer measurement unavailable; no CSV written");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
