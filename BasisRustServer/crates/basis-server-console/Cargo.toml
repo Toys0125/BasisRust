@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 default = []
+avatar-hosting = ["basis-server-core/avatar-hosting"]
 benchmark-validation = ["basis-server-core/benchmark-validation"]
 sql-storage = ["basis-server-core/sql-storage"]
 gpu = ["basis-server-core/gpu"]

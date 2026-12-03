@@ -73,6 +73,31 @@ fn frame_chunk(index: u16) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn striped_screen_relay_accepts_nonfirst_chunk_before_chunk_zero() {
+    let (state, shutdown, _) = super::super::tests::test_server(false).await;
+    let (mut sharer_client, sharer) = subscribed_client(&state, "striped-sharer").await;
+    let (mut viewer, viewer_id) = subscribed_client(&state, "striped-viewer").await;
+    start_screen(&state, sharer).await;
+    watch(&state, viewer_id, sharer).await;
+
+    // Video chunk 1 can arrive before chunk 0 on a distinct reliable-unordered lane.
+    for index in [1, 0] {
+        let lane = protocol::video_lane(index);
+        let mut packet = NetWriter::new();
+        packet.put_u16(protocol::MEDIA_ID);
+        packet.put_bytes(&frame_chunk(index));
+        sharer_client
+            .send_reliable_unordered(lane, packet.as_slice())
+            .await;
+        let received = viewer.receive(|c, p| c == lane && is_media(p)).await;
+        let header = protocol::ChunkHeader::read(&mut NetReader::new(&received[4..])).unwrap();
+        assert_eq!(header.index, index);
+    }
+    state.shutdown().await.unwrap();
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
 async fn screen_review_multipart_frame_never_targets_recycled_viewer_connection() {
     let (state, shutdown, _) = super::super::tests::test_server(false).await;
     let (mut sharer_client, sharer) = subscribed_client(&state, "frame-sharer").await;

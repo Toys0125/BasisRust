@@ -213,6 +213,17 @@ impl ResourceState {
         peers: &[u16],
         max_per_creator: usize,
     ) -> bool {
+        self.start_preload_with_options(resource, peers, max_per_creator, u16::MAX, 0)
+    }
+
+    pub fn start_preload_with_options(
+        &self,
+        resource: LocalLoadResource,
+        peers: &[u16],
+        max_per_creator: usize,
+        requester: u16,
+        swap: u8,
+    ) -> bool {
         let mut resources = self.resources.write();
         if !self.insert_resource(&mut resources, resource.clone(), max_per_creator) {
             return false;
@@ -222,8 +233,12 @@ impl ResourceState {
             PreloadSession {
                 ready_peers: HashSet::new(),
                 failed_peers: HashSet::new(),
-                total_peer_count: peers.len(),
+                waiting_peers: peers.iter().map(|&peer| (peer, Instant::now())).collect(),
+                skipped_peers: HashSet::new(),
+                requester,
+                swap,
                 started_at: Instant::now(),
+                dirty: true,
             },
         );
         true
@@ -236,17 +251,29 @@ impl ResourceState {
     ) -> Option<SpawnPreloadedMessage> {
         let mut sessions = self.preload_sessions.write();
         let session = sessions.get_mut(&message.loaded_net_id)?;
+        if !session.waiting_peers.contains_key(&peer_id)
+            && !session.skipped_peers.contains(&peer_id)
+            && !session.ready_peers.contains(&peer_id)
+            && !session.failed_peers.contains(&peer_id)
+        {
+            return None;
+        }
+        session.waiting_peers.remove(&peer_id);
+        session.skipped_peers.remove(&peer_id);
         session.ready_peers.remove(&peer_id);
         session.failed_peers.remove(&peer_id);
+        session.dirty = true;
         if message.is_ready {
             session.ready_peers.insert(peer_id);
         } else {
             session.failed_peers.insert(peer_id);
         }
         if session.is_complete() {
+            let swap = session.swap;
             sessions.remove(&message.loaded_net_id);
             Some(SpawnPreloadedMessage {
                 loaded_net_id: message.loaded_net_id,
+                swap,
             })
         } else {
             None
@@ -257,19 +284,105 @@ impl ResourceState {
         let mut sessions = self.preload_sessions.write();
         let mut completed = Vec::new();
         for (id, session) in sessions.iter_mut() {
-            session.ready_peers.remove(&peer_id);
-            session.failed_peers.remove(&peer_id);
-            session.total_peer_count = session.total_peer_count.saturating_sub(1);
-            if session.total_peer_count == 0 || session.is_complete() {
+            let removed = session.waiting_peers.remove(&peer_id).is_some()
+                | session.skipped_peers.remove(&peer_id)
+                | session.ready_peers.remove(&peer_id)
+                | session.failed_peers.remove(&peer_id);
+            session.dirty |= removed;
+            if session.is_complete() {
                 completed.push(id.clone());
             }
         }
         completed
             .into_iter()
             .filter_map(|id| {
-                sessions
-                    .remove(&id)
-                    .map(|_| SpawnPreloadedMessage { loaded_net_id: id })
+                sessions.remove(&id).map(|session| SpawnPreloadedMessage {
+                    loaded_net_id: id,
+                    swap: session.swap,
+                })
+            })
+            .collect()
+    }
+
+    pub fn add_preload_peer(&self, id: &str, peer: u16) -> bool {
+        let mut sessions = self.preload_sessions.write();
+        let Some(session) = sessions.get_mut(id) else {
+            return false;
+        };
+        session.ready_peers.remove(&peer);
+        session.failed_peers.remove(&peer);
+        session.skipped_peers.remove(&peer);
+        session.waiting_peers.insert(peer, Instant::now());
+        session.dirty = true;
+        true
+    }
+
+    pub fn preload_status(&self, id: &str, peer: u16) {
+        let mut sessions = self.preload_sessions.write();
+        if let Some(s) = sessions.get_mut(id) {
+            if s.skipped_peers.remove(&peer) || s.waiting_peers.contains_key(&peer) {
+                s.waiting_peers.insert(peer, Instant::now());
+                s.dirty = true;
+            }
+        }
+    }
+
+    pub fn preload_progress(&self, dirty_only: bool) -> Vec<PreloadProgress> {
+        let mut sessions = self.preload_sessions.write();
+        sessions
+            .iter_mut()
+            .filter_map(|(id, s)| {
+                if dirty_only && !s.dirty {
+                    return None;
+                }
+                if dirty_only {
+                    s.dirty = false;
+                }
+                Some(PreloadProgress {
+                    id: id.clone(),
+                    requester: s.requester,
+                    ready: s.ready_peers.len() as u16,
+                    failed: s.failed_peers.len() as u16,
+                    total: (s.ready_peers.len() + s.failed_peers.len() + s.waiting_peers.len())
+                        as u16,
+                    skipped: s.skipped_peers.len() as u16,
+                    waiting_peers: s.waiting_peers.keys().copied().take(16).collect(),
+                    failed_peers: s.failed_peers.iter().copied().take(16).collect(),
+                    skipped_peers: s.skipped_peers.iter().copied().take(16).collect(),
+                })
+            })
+            .collect()
+    }
+
+    pub fn skip_silent_preloads(
+        &self,
+        supports: impl Fn(u16) -> bool,
+    ) -> Vec<SpawnPreloadedMessage> {
+        let mut sessions = self.preload_sessions.write();
+        let mut completed = Vec::new();
+        for (id, s) in sessions.iter_mut() {
+            let silent: Vec<_> = s
+                .waiting_peers
+                .iter()
+                .filter(|(peer, at)| supports(**peer) && at.elapsed() >= Duration::from_secs(20))
+                .map(|(&peer, _)| peer)
+                .collect();
+            for peer in silent {
+                s.waiting_peers.remove(&peer);
+                s.skipped_peers.insert(peer);
+                s.dirty = true;
+            }
+            if s.is_complete() {
+                completed.push(id.clone());
+            }
+        }
+        completed
+            .into_iter()
+            .filter_map(|id| {
+                sessions.remove(&id).map(|s| SpawnPreloadedMessage {
+                    loaded_net_id: id,
+                    swap: s.swap,
+                })
             })
             .collect()
     }
@@ -285,25 +398,43 @@ impl ResourceState {
             .collect();
         ids.into_iter()
             .filter_map(|id| {
-                sessions
-                    .remove(&id)
-                    .map(|_| SpawnPreloadedMessage { loaded_net_id: id })
+                sessions.remove(&id).map(|session| SpawnPreloadedMessage {
+                    loaded_net_id: id,
+                    swap: session.swap,
+                })
             })
             .collect()
     }
 }
 
 #[derive(Debug, Clone)]
+pub struct PreloadProgress {
+    pub id: String,
+    pub requester: u16,
+    pub ready: u16,
+    pub failed: u16,
+    pub total: u16,
+    pub skipped: u16,
+    pub waiting_peers: Vec<u16>,
+    pub failed_peers: Vec<u16>,
+    pub skipped_peers: Vec<u16>,
+}
+
+#[derive(Debug, Clone)]
 struct PreloadSession {
     ready_peers: HashSet<u16>,
     failed_peers: HashSet<u16>,
-    total_peer_count: usize,
+    waiting_peers: HashMap<u16, Instant>,
+    skipped_peers: HashSet<u16>,
+    requester: u16,
+    swap: u8,
     started_at: Instant,
+    dirty: bool,
 }
 
 impl PreloadSession {
     fn is_complete(&self) -> bool {
-        self.ready_peers.len() + self.failed_peers.len() >= self.total_peer_count
+        self.waiting_peers.is_empty()
     }
 }
 

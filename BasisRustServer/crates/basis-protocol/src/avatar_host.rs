@@ -7,6 +7,10 @@ pub const CHUNK_BYTES: usize = 16 * 1024;
 pub const MAX_FILE_BYTES: i64 = 16 * 1024 * 1024 * 1024;
 pub const MAX_OFFERS_PER_OWNER: usize = 4;
 pub const MAX_REQUESTS_PER_REQUESTER: usize = 4;
+pub const FLAG_DIRECT: u8 = 1;
+pub const MAX_ASK_URL_CHARS: usize = 2048;
+pub const MAX_PENDING_ASKS_PER_REQUESTER: usize = 8;
+pub const ASK_TIMEOUT_MS: u64 = 180000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AvatarId(pub [u8; 16]);
@@ -24,10 +28,18 @@ pub enum Opcode {
     Request = 2,
     OwnerChunk = 3,
     OwnerFailed = 4,
+    AskShare = 5,
+    ShareAnswer = 6,
     OfferResult = 10,
     Fetch = 11,
     Chunk = 12,
     Failed = 13,
+    ShareAsked = 14,
+    ShareAnswered = 15,
+    UseDirect = 16,
+    DirectRequest = 20,
+    DirectChunk = 21,
+    DirectFailed = 22,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

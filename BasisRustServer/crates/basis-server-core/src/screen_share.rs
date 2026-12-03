@@ -3,7 +3,7 @@ use super::*;
 use basis_protocol::screen_share::*;
 use std::time::{Duration, Instant};
 
-const VIEWER_QUEUE_LIMIT: usize = 900;
+const VIEWER_QUEUE_LIMIT: usize = 400;
 #[derive(Default)]
 struct Bucket {
     tokens: f64,
@@ -28,17 +28,15 @@ impl Bucket {
 }
 struct Viewer {
     needs_key: bool,
-    forwarding: bool,
-    sequence: u32,
 }
 impl Default for Viewer {
     fn default() -> Self {
-        Self {
-            needs_key: true,
-            forwarding: false,
-            sequence: u32::MAX,
-        }
+        Self { needs_key: true }
     }
+}
+struct FrameRoute {
+    cancelled: bool,
+    targets: Vec<PeerSession>,
 }
 struct Session {
     info: StreamInfo,
@@ -48,8 +46,10 @@ struct Session {
     egress: Bucket,
     last_key: Option<Instant>,
     dropping_video: bool,
-    frame_sequence: u32,
-    frame_targets: Vec<PeerSession>,
+    newest_sequence: Option<u32>,
+    frames: HashMap<u32, FrameRoute>,
+    last_congestion: Option<Instant>,
+    reported_congestion: Option<u16>,
 }
 #[derive(Default)]
 pub(crate) struct Ledger {
@@ -59,6 +59,8 @@ pub(crate) struct Ledger {
 struct Action {
     recipient: PeerSession,
     plugin_id: u16,
+    channel: u8,
+    delivery: DeliveryMethod,
     payload: Vec<u8>,
 }
 type Actions = Vec<Action>;
@@ -79,6 +81,8 @@ fn control(state: &ServerState, actions: &mut Actions, to: PeerId, bytes: Vec<u8
         actions.push(Action {
             recipient,
             plugin_id: CONTROL_ID,
+            channel: channels::PLUGIN_RELIABLE,
+            delivery: DeliveryMethod::ReliableOrdered,
             payload: bytes,
         });
     }
@@ -152,8 +156,8 @@ async fn flush(state: &ServerState, actions: Actions) {
             .transport
             .send_session(
                 &action.recipient,
-                channels::PLUGIN_RELIABLE,
-                DeliveryMethod::ReliableOrdered,
+                action.channel,
+                action.delivery,
                 writer.as_slice(),
             )
             .await
@@ -189,7 +193,9 @@ pub(crate) async fn remove_peer(state: &ServerState, peer: PeerId) {
         let mut a = Vec::new();
         end_session(state, &mut ledger, &mut a, peer);
         for (&sharer, s) in &mut ledger.sessions {
-            s.frame_targets.retain(|target| target.peer_id() != peer);
+            for route in s.frames.values_mut() {
+                route.targets.retain(|target| target.peer_id() != peer);
+            }
             if s.viewers.remove(&peer).is_some() {
                 send_viewer_count(state, &mut a, sharer, s);
             }
@@ -201,7 +207,14 @@ pub(crate) async fn remove_peer(state: &ServerState, peer: PeerId) {
 pub(crate) async fn handle(state: &ServerState, peer: PeerId, id: u16, bytes: &[u8]) -> Result<()> {
     let mut r = NetReader::new(bytes);
     if id == MEDIA_ID {
-        return media(state, peer, bytes).await;
+        return handle_media_packet(
+            state,
+            peer,
+            channels::PLUGIN_RELIABLE,
+            DeliveryMethod::ReliableOrdered,
+            bytes,
+        )
+        .await;
     }
     let sub = r.get_u8()?;
     if sub == LOCK {
@@ -318,11 +331,15 @@ pub(crate) async fn handle(state: &ServerState, peer: PeerId, id: u16, bytes: &[
                                 egress: Bucket::default(),
                                 last_key: None,
                                 dropping_video: false,
-                                frame_sequence: u32::MAX,
-                                frame_targets: Vec::new(),
+                                newest_sequence: None,
+                                frames: HashMap::new(),
+                                last_congestion: None,
+                                reported_congestion: None,
                             });
                             s.info = info;
                             s.pose = pose;
+                            s.newest_sequence = None;
+                            s.frames.clear();
                             for v in s.viewers.values_mut() {
                                 v.needs_key = true;
                             }
@@ -379,7 +396,9 @@ pub(crate) async fn handle(state: &ServerState, peer: PeerId, id: u16, bytes: &[
                             request_keyframe(state, &mut a, sharer, s, changed);
                             changed
                         } else {
-                            s.frame_targets.retain(|target| target.peer_id() != peer);
+                            for route in s.frames.values_mut() {
+                                route.targets.retain(|target| target.peer_id() != peer);
+                            }
                             s.viewers.remove(&peer).is_some()
                         };
                         if changed {
@@ -404,24 +423,130 @@ pub(crate) async fn handle(state: &ServerState, peer: PeerId, id: u16, bytes: &[
     flush(state, actions).await;
     Ok(())
 }
+fn media_backlog(state: &ServerState, viewer: PeerId) -> usize {
+    let mut backlog = state.transport.peer_channel_queued_count(
+        viewer,
+        channels::PLUGIN_RELIABLE,
+        DeliveryMethod::ReliableOrdered,
+    );
+    backlog += state.transport.peer_channel_queued_count(
+        viewer,
+        AUDIO_CHANNEL,
+        DeliveryMethod::ReliableOrdered,
+    );
+    for lane in VIDEO_LANES {
+        backlog += state.transport.peer_channel_queued_count(
+            viewer,
+            lane,
+            DeliveryMethod::ReliableUnordered,
+        );
+    }
+    backlog
+}
+
+fn report_congestion(
+    state: &ServerState,
+    s: &mut Session,
+    sharer: PeerId,
+    a: &mut Actions,
+    now: Instant,
+) {
+    if s.last_congestion
+        .is_some_and(|last| now.duration_since(last) < Duration::from_millis(250))
+    {
+        return;
+    }
+    s.last_congestion = Some(now);
+    let worst = s
+        .viewers
+        .keys()
+        .map(|&viewer| media_backlog(state, viewer))
+        .max()
+        .unwrap_or(0)
+        .min(u16::MAX as usize) as u16;
+    if worst == 0 && s.reported_congestion == Some(0) {
+        return;
+    }
+    s.reported_congestion = Some(worst);
+    control(state, a, sharer, payload(CONGESTION, |w| w.put_u16(worst)));
+}
+
+// Signed modular subtraction is valid inside the 64-frame reorder window.
+fn admit_sequence(newest: &mut Option<u32>, sequence: u32) -> bool {
+    if let Some(last) = *newest {
+        let distance = sequence.wrapping_sub(last) as i32;
+        if distance <= -(REORDER_FRAMES as i32) {
+            return false;
+        }
+        if distance > 0 {
+            *newest = Some(sequence);
+        }
+    } else {
+        *newest = Some(sequence);
+    }
+    true
+}
+
+fn choose_targets(
+    state: &ServerState,
+    s: &mut Session,
+    sharer: PeerId,
+    h: &ChunkHeader,
+    a: &mut Actions,
+) -> Vec<PeerSession> {
+    let mut targets = Vec::new();
+    let mut request_key = false;
+    for (&viewer, v) in &mut s.viewers {
+        if !subscribed(state, viewer, MEDIA_ID) {
+            continue;
+        }
+        let Some(recipient) = state
+            .authenticated_peers
+            .get(&viewer)
+            .and_then(|p| p.session.clone())
+        else {
+            continue;
+        };
+        if !state.transport.is_current_session(&recipient) {
+            continue;
+        }
+        let backlogged = media_backlog(state, viewer) > VIEWER_QUEUE_LIMIT;
+        if h.kind == KIND_AUDIO {
+            if !backlogged {
+                targets.push(recipient);
+            }
+        } else if backlogged || (v.needs_key && !h.is_key()) {
+            v.needs_key = true;
+            request_key = true;
+        } else {
+            if h.is_key() {
+                v.needs_key = false;
+            }
+            targets.push(recipient);
+        }
+    }
+    if request_key {
+        request_keyframe(state, a, sharer, s, false);
+    }
+    targets
+}
+
 fn drop_chunk(
     state: &ServerState,
-    ledger: &mut Ledger,
+    s: &mut Session,
     sharer: PeerId,
     h: &ChunkHeader,
     a: &mut Actions,
 ) {
-    ledger.dropped_chunks += 1;
-    let s = ledger.sessions.get_mut(&sharer).expect("existing session");
     if h.kind != KIND_VIDEO {
         return;
     }
-    s.frame_sequence = u32::MAX;
-    s.frame_targets.clear();
-    for v in s.viewers.values_mut() {
-        if v.forwarding && v.sequence == h.sequence {
-            v.forwarding = false;
-            v.needs_key = true;
+    if let Some(route) = s.frames.get_mut(&h.sequence) {
+        route.cancelled = true;
+        for target in route.targets.drain(..) {
+            if let Some(viewer) = s.viewers.get_mut(&target.peer_id()) {
+                viewer.needs_key = true;
+            }
         }
     }
     if !s.dropping_video {
@@ -429,117 +554,102 @@ fn drop_chunk(
         request_keyframe(state, a, sharer, s, false);
     }
 }
-async fn media(state: &ServerState, peer: PeerId, bytes: &[u8]) -> Result<()> {
+
+pub(crate) async fn handle_media_packet(
+    state: &ServerState,
+    peer: PeerId,
+    channel: u8,
+    delivery: DeliveryMethod,
+    bytes: &[u8],
+) -> Result<()> {
     let h = ChunkHeader::read(&mut NetReader::new(bytes))?;
+    let legacy =
+        channel == channels::PLUGIN_RELIABLE && delivery == DeliveryMethod::ReliableOrdered;
+    let expected = if h.kind == KIND_AUDIO {
+        (AUDIO_CHANNEL, DeliveryMethod::ReliableOrdered)
+    } else {
+        (video_lane(h.index), DeliveryMethod::ReliableUnordered)
+    };
+    // Retain the existing protocol-57 path until connection-version negotiation is ported.
+    if !legacy && (channel, delivery) != expected {
+        return Ok(());
+    }
     let actions = {
         let mut ledger = state.screen_share.lock();
         let mut a = Vec::new();
-        if !ledger.sessions.contains_key(&peer) {
-            return Ok(());
-        }
         let config = state.config.read();
         let now = Instant::now();
-        let s = ledger.sessions.get_mut(&peer).expect("session");
-        if !s.ingress.take(
+        let Some(s) = ledger.sessions.get_mut(&peer) else {
+            return Ok(());
+        };
+        if !legacy {
+            report_congestion(state, s, peer, &mut a, now);
+        }
+
+        let targets = if h.kind == KIND_VIDEO {
+            if !admit_sequence(&mut s.newest_sequence, h.sequence) {
+                return Ok(());
+            }
+            let newest = s.newest_sequence.expect("admitted sequence");
+            s.frames
+                .retain(|&sequence, _| newest.wrapping_sub(sequence) < REORDER_FRAMES as u32);
+            if !s.frames.contains_key(&h.sequence) {
+                // Ordered v57 streams start at chunk zero. Modern streams can begin
+                // with a later chunk due to reliable-unordered striped delivery.
+                if legacy && h.index != 0 {
+                    return Ok(());
+                }
+                let targets = choose_targets(state, s, peer, &h, &mut a);
+                s.frames.insert(
+                    h.sequence,
+                    FrameRoute {
+                        cancelled: false,
+                        targets,
+                    },
+                );
+            }
+            let route = &s.frames[&h.sequence];
+            if route.cancelled {
+                return Ok(());
+            }
+            route.targets.clone()
+        } else {
+            choose_targets(state, s, peer, &h, &mut a)
+        };
+        let ingress_ok = s.ingress.take(
             config.screen_share_max_kilobits_per_second.max(500) as f64 * 125. * 1.5,
             bytes.len(),
             now,
-        ) {
-            drop_chunk(state, &mut ledger, peer, &h, &mut a);
-            a
-        } else if s.viewers.is_empty() {
-            a
-        } else {
-            let targets = if h.kind == KIND_VIDEO && h.index != 0 {
-                if h.sequence != s.frame_sequence {
-                    return Ok(());
-                }
-                s.frame_targets.clone()
-            } else {
-                let mut targets = Vec::new();
-                let mut request_key = false;
-                for (&viewer, v) in &mut s.viewers {
-                    if !state.authenticated_peers.contains_key(&viewer)
-                        || !subscribed(state, viewer, MEDIA_ID)
-                    {
-                        continue;
-                    }
-                    let Some(recipient) = state
-                        .authenticated_peers
-                        .get(&viewer)
-                        .and_then(|p| p.session.clone())
-                    else {
-                        continue;
-                    };
-                    if !state.transport.is_current_session(&recipient) {
-                        continue;
-                    }
-                    let backlogged = state.transport.peer_channel_queued_count(
-                        viewer,
-                        channels::PLUGIN_RELIABLE,
-                        DeliveryMethod::ReliableOrdered,
-                    ) > VIEWER_QUEUE_LIMIT;
-                    if h.kind == KIND_AUDIO {
-                        if !backlogged {
-                            targets.push(recipient.clone());
-                        }
-                        continue;
-                    }
-                    if h.index == 0 {
-                        v.sequence = h.sequence;
-                        if backlogged {
-                            v.forwarding = false;
-                            v.needs_key = true;
-                            request_key = true;
-                        } else if v.needs_key && !h.is_key() {
-                            v.forwarding = false;
-                            request_key = true;
-                        } else {
-                            v.forwarding = true;
-                            if h.is_key() {
-                                v.needs_key = false;
-                            }
-                        }
-                    }
-                    if v.forwarding && v.sequence == h.sequence {
-                        targets.push(recipient.clone());
-                    }
-                }
-                if request_key {
-                    request_keyframe(state, &mut a, peer, s, false);
-                }
-                if h.kind == KIND_VIDEO {
-                    s.frame_sequence = h.sequence;
-                    s.frame_targets = targets.clone();
-                }
-                targets
-            };
-            if !targets.is_empty() {
-                if !s.egress.take(
+        );
+        let egress_ok = ingress_ok
+            && (targets.is_empty()
+                || s.egress.take(
                     config.screen_share_egress_megabits_per_second as f64 * 125000.,
                     (bytes.len() + 4) * targets.len(),
                     now,
-                ) {
-                    drop_chunk(state, &mut ledger, peer, &h, &mut a);
-                } else {
-                    if h.kind == KIND_VIDEO && h.index == 0 {
-                        s.dropping_video = false;
-                    }
-                    let mut w = NetWriter::new();
-                    w.put_u16(peer);
-                    w.put_bytes(bytes);
-                    let data = w.into_vec();
-                    for target in targets {
-                        a.push(Action {
-                            recipient: target,
-                            plugin_id: MEDIA_ID,
-                            payload: data.clone(),
-                        });
-                    }
-                }
+                ));
+        if !egress_ok {
+            drop_chunk(state, s, peer, &h, &mut a);
+            ledger.dropped_chunks += 1;
+        } else if !targets.is_empty() {
+            if h.kind == KIND_VIDEO {
+                s.dropping_video = false;
             }
-            a
+            let mut w = NetWriter::new();
+            w.put_u16(peer);
+            w.put_bytes(bytes);
+            let data = w.into_vec();
+            for target in targets {
+                a.push(Action {
+                    recipient: target,
+                    plugin_id: MEDIA_ID,
+                    channel,
+                    delivery,
+                    payload: data.clone(),
+                });
+            }
         }
+        a
     };
     flush(state, actions).await;
     Ok(())
@@ -548,6 +658,18 @@ async fn media(state: &ServerState, peer: PeerId, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sequence_window_accepts_reordering_and_wrap_but_not_stale_frames() {
+        let mut newest = None;
+        assert!(admit_sequence(&mut newest, u32::MAX - 1));
+        assert!(admit_sequence(&mut newest, 1));
+        assert_eq!(newest, Some(1));
+        assert!(admit_sequence(&mut newest, u32::MAX));
+        assert!(admit_sequence(&mut newest, 1u32.wrapping_sub(63)));
+        assert!(!admit_sequence(&mut newest, 1u32.wrapping_sub(64)));
+        assert_eq!(newest, Some(1));
+    }
+
     #[test]
     fn bandwidth_bucket_has_bounded_burst_and_refills() {
         let now = Instant::now();

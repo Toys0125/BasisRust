@@ -1,7 +1,10 @@
 mod admin_runtime;
+#[cfg(feature = "avatar-hosting")]
 mod avatar_host;
 mod avatar_sync;
+mod bee_keys;
 mod benchmark_validation;
+mod content_keys;
 mod content_share_validation;
 mod event_diagnostics;
 #[cfg(feature = "gpu")]
@@ -20,6 +23,8 @@ mod image_tests;
 pub mod memory_reclaim;
 mod p2p;
 mod plugin_catalog;
+mod port_mapping;
+mod predownload;
 mod protection_settings;
 mod protection_sync;
 mod queue_admission;
@@ -112,6 +117,8 @@ pub struct ConnectedPeer {
     /// Whether this connection completed the connection-bound DID proof.
     pub identity_verified: bool,
     pub(crate) capabilities: u8,
+    pub(crate) protocol_version: u16,
+    pub(crate) connected_at: Instant,
     // A fresh counter per authenticated connection. Clones share admission work;
     // old in-flight permits cannot decrement a replacement connection's quota.
     pub(crate) scene_pending: Arc<AtomicU64>,
@@ -122,6 +129,7 @@ struct PendingIdentity {
     session: PeerSession,
     ready: ReadyMessage,
     capabilities: u8,
+    protocol_version: u16,
     challenge: Vec<u8>,
     /// Connection-bound protocol-56 DID signature payload, not just the nonce.
     transcript: Vec<u8>,
@@ -155,17 +163,39 @@ impl Drop for AdmissionSlot {
 }
 
 fn reserve_admission(state: &ServerState, ip: IpAddr) -> Option<AdmissionSlot> {
-    let permit = state.admission_slots.clone().try_acquire_owned().ok()?;
     let ip = match ip {
-        IpAddr::V6(ip) => ip
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(ip)),
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().map(IpAddr::V4).unwrap_or_else(|| {
+            if ip.is_loopback() {
+                IpAddr::V6(ip)
+            } else {
+                IpAddr::V6(Ipv6Addr::from(u128::from(ip) & (u128::MAX << 64)))
+            }
+        }),
         ip => ip,
     };
+    let config = state.config.read();
     let mut counts = state.admissions_per_ip.lock();
+    // Preserve the hard resource ceiling even if the configurable limits are disabled.
+    if !ip.is_loopback() && config.max_pending_logins > 0 {
+        let total: usize = counts
+            .iter()
+            .filter(|(ip, _)| !ip.is_loopback())
+            .map(|(_, count)| *count)
+            .sum();
+        if total >= config.max_pending_logins as usize {
+            return None;
+        }
+    }
+    let permit = state.admission_slots.clone().try_acquire_owned().ok()?;
     let count = counts.entry(ip).or_default();
-    if *count >= MAX_PENDING_PER_IP {
+    let limit = if ip.is_loopback() {
+        MAX_PENDING_PER_IP
+    } else if config.max_pending_logins_per_address > 0 {
+        (config.max_pending_logins_per_address as usize).min(MAX_PENDING_ADMISSIONS)
+    } else {
+        MAX_PENDING_ADMISSIONS
+    };
+    if *count >= limit {
         return None;
     }
     *count += 1;
@@ -516,7 +546,11 @@ pub struct ServerState {
     image_governor: Arc<image_governor::ImageBandwidthGovernor<PeerSession>>,
     image_cache: Arc<Mutex<image_cache::ImageCache>>,
     video_clip_cache: Arc<Mutex<video_clip::VideoClipCache>>,
+    media_persistence: Arc<Mutex<HashSet<PeerId>>>,
     screen_share: Arc<Mutex<screen_share::Ledger>>,
+    content_keys: Arc<Mutex<content_keys::Ledger>>,
+    predownload: Arc<Mutex<predownload::Ledger>>,
+    #[cfg(feature = "avatar-hosting")]
     avatar_host: Arc<Mutex<avatar_host::Ledger>>,
     protection_sync: Arc<Mutex<protection_sync::Pending>>,
     jiggle_buckets: Arc<Mutex<HashMap<PeerId, JiggleTokenBucket>>>,
@@ -751,7 +785,11 @@ impl ServerState {
             image_governor: Arc::new(image_governor::ImageBandwidthGovernor::default()),
             image_cache: Arc::new(Mutex::new(image_cache::ImageCache::default())),
             video_clip_cache: Arc::new(Mutex::new(video_clip::VideoClipCache::default())),
+            media_persistence: Arc::new(Mutex::new(HashSet::new())),
             screen_share: Arc::new(Mutex::new(screen_share::Ledger::default())),
+            content_keys: Arc::new(Mutex::new(content_keys::Ledger::default())),
+            predownload: Arc::new(Mutex::new(predownload::Ledger::default())),
+            #[cfg(feature = "avatar-hosting")]
             avatar_host: Arc::new(Mutex::new(avatar_host::Ledger::default())),
             protection_sync: Arc::new(Mutex::new(protection_sync::Pending::default())),
             jiggle_buckets: Arc::new(Mutex::new(HashMap::new())),
@@ -781,6 +819,7 @@ impl ServerState {
                 return Err(error.context("starting scene relay"));
             }
         };
+        admin_runtime::refresh_library_wire(&state);
         let tick_thread = state
             .avatar_sync
             .spawn_tick_loop(state.transport.clone(), state.shutdown.clone(), {
@@ -801,7 +840,10 @@ impl ServerState {
             spawn_leave_broadcast_loop(state.clone()),
             spawn_image_replay_loop(state.clone()),
             spawn_video_clip_replay_loop(state.clone()),
+            #[cfg(feature = "avatar-hosting")]
             avatar_host::spawn_pump(state.clone()),
+            content_keys::spawn_pump(state.clone()),
+            predownload::spawn_pump(state.clone()),
             protection_sync::spawn_pump(state.clone()),
             spawn_content_expiry_loop(state.clone()),
             admin_runtime::spawn_permission_updates(state.clone()),
@@ -818,6 +860,15 @@ impl ServerState {
             // lifecycle tests intentionally control worker index zero.
             spawn_p2p_lifecycle_loop(state.clone()),
         ]);
+        // Never open a router mapping for an ephemeral or loopback test listener.
+        if config.port_mapping && config.set_port != 0 {
+            if let Ok(addr) = state.transport.local_addr() {
+                state
+                    .workers
+                    .lock()
+                    .push(port_mapping::spawn(addr, state.shutdown.clone()));
+            }
+        }
         Ok((state, shutdown_tx))
     }
 
@@ -1166,7 +1217,11 @@ impl ServerState {
         self.image_cache.lock().reset();
         self.video_clip_cache.lock().reset();
         *self.screen_share.lock() = screen_share::Ledger::default();
-        *self.avatar_host.lock() = avatar_host::Ledger::default();
+        #[cfg(feature = "avatar-hosting")]
+        {
+            *self.avatar_host.lock() = avatar_host::Ledger::default();
+        }
+        *self.content_keys.lock() = content_keys::Ledger::default();
         protection_sync::reset(self);
         let final_save = self.flush_shutdown_state();
         if let Err(err) = &final_save {
@@ -1234,13 +1289,25 @@ impl ServerState {
         payload: &[u8],
         except: Option<PeerId>,
     ) {
+        let direct_camera = channel == channels::CAMERA_PIP_POSITION
+            && except.is_some_and(|sender| {
+                self.authenticated_peers.get(&sender).is_some_and(|p| {
+                    p.capabilities & basis_protocol::version::CAPABILITY_DIRECT_CAMERA_PIP != 0
+                })
+            });
         for peer in self.authenticated_peers.iter() {
             let target = *peer.key();
             if Some(target) == except {
                 continue;
             }
             if let Some(sender) = except {
-                if is_p2p_offload_channel(channel) && self.p2p_broker.is_offloaded(sender, target) {
+                if (is_p2p_offload_channel(channel)
+                    || (direct_camera
+                        && peer.capabilities
+                            & basis_protocol::version::CAPABILITY_DIRECT_CAMERA_PIP
+                            != 0))
+                    && self.p2p_broker.is_offloaded(sender, target)
+                {
                     continue;
                 }
             }
@@ -2686,7 +2753,7 @@ async fn handle_connection_request(
             return Ok(());
         }
     };
-    if client_version != SERVER_VERSION {
+    if !basis_protocol::version::accepts_client(client_version) {
         let guidance = if client_version < SERVER_VERSION {
             "Update your Basis client to match the server."
         } else {
@@ -2913,6 +2980,7 @@ async fn handle_connection_request(
                 session: session.clone(),
                 ready,
                 capabilities,
+                protocol_version: client_version,
                 challenge: challenge.clone(),
                 transcript,
                 expires_at,
@@ -2974,7 +3042,7 @@ async fn handle_connection_request(
             )
             .await?;
     } else {
-        finalize_accept(state, &session, ready, false, capabilities).await?;
+        finalize_accept(state, &session, ready, false, capabilities, client_version).await?;
     }
     Ok(())
 }
@@ -3001,25 +3069,28 @@ async fn disconnect_admission(state: &ServerState, session: &PeerSession, reason
 /// Remove the exact connection and defer keyed cleanup until its message leases drain.
 /// This function may be called by a message handler that holds the session's own lease,
 /// so it must never await `wait_for_read_leases` itself.
-pub(crate) async fn request_disconnect(
-    state: &ServerState,
-    session: &PeerSession,
-    reason: &str,
-) -> Result<()> {
-    if !state.transport.disconnect_session(session, reason).await? {
-        return Ok(());
-    }
-    let disconnect_tasks = state.disconnect_tasks.clone();
-    let cleanup_state = state.clone();
-    let session = session.clone();
-    let task = tokio::spawn(async move {
-        session.wait_for_read_leases().await;
-        handle_disconnect(&cleanup_state, &session, DisconnectReason::Remote).await;
-    });
-    let mut tasks = disconnect_tasks.lock();
-    tasks.retain(|task| !task.is_finished());
-    tasks.push(task);
-    Ok(())
+pub(crate) fn request_disconnect<'a>(
+    state: &'a ServerState,
+    session: &'a PeerSession,
+    reason: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+    Box::pin(async move {
+        if !state.transport.disconnect_session(session, reason).await? {
+            return Ok(());
+        }
+        let disconnect_tasks = state.disconnect_tasks.clone();
+        let cleanup_state = state.clone();
+        let session = session.clone();
+        let reason = DisconnectReason::Rejected(reason.to_owned());
+        let task = tokio::spawn(async move {
+            session.wait_for_read_leases().await;
+            handle_disconnect(&cleanup_state, &session, reason).await;
+        });
+        let mut tasks = disconnect_tasks.lock();
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(task);
+        Ok(())
+    })
 }
 
 async fn finalize_accept(
@@ -3028,6 +3099,7 @@ async fn finalize_accept(
     ready: ReadyMessage,
     identity_verified: bool,
     capabilities: u8,
+    protocol_version: u16,
 ) -> Result<()> {
     let peer_id = session.peer_id();
     let uuid = ready.player_meta_data_message.player_uuid.clone();
@@ -3055,6 +3127,8 @@ async fn finalize_accept(
         session: Some(session.clone()),
         identity_verified,
         capabilities,
+        protocol_version,
+        connected_at: Instant::now(),
         scene_pending: Arc::new(AtomicU64::new(0)),
         upload_bucket: Arc::new(Mutex::new(upload_budget::Bucket::default())),
     };
@@ -3096,6 +3170,7 @@ async fn finalize_accept(
         uplink_delta_enabled: config.enable_uplink_avatar_delta,
         image_share_egress_megabits_per_second: config.image_share_egress_megabits_per_second,
         image_pickup_range_meters: config.image_pickup_range_meters.max(0.0),
+        server_uuid: config.server_uuid.clone(),
     };
     let mut writer = NetWriter::new();
     server_meta.serialize(&mut writer)?;
@@ -3265,7 +3340,11 @@ async fn replay_late_join_state(state: &ServerState, peer_id: PeerId) {
     }
     for resource in state.resources.all_resources() {
         let mut resource = resource;
-        if resource.load_strategy == 2 {
+        if resource.load_strategy == 2
+            && !state
+                .resources
+                .add_preload_peer(&resource.loaded_net_id, peer_id)
+        {
             resource.load_strategy = 0;
         }
         let mut writer = NetWriter::new();
@@ -3365,15 +3444,83 @@ async fn handle_disconnect(state: &ServerState, session: &PeerSession, reason: D
     state.pending_identity.remove(&peer);
     state.voice_recipients.remove(&peer);
     state.voice_recipient_sessions.remove(&peer);
+    #[cfg(feature = "avatar-hosting")]
     avatar_host::remove_peer(state, peer).await;
+    content_keys::remove_peer(state, session);
+    predownload::remove_peer(state, peer);
     protection_sync::remove_peer(state, peer);
     screen_share::remove_peer(state, peer).await;
     state.message_subscriptions.remove(&peer);
     state.uplink_delta_states.remove(&peer);
     state.scene_egress.remove(&peer);
     state.image_governor.remove_peer(peer, session);
-    state.image_cache.lock().remove_player(peer);
-    state.video_clip_cache.lock().remove_player(peer);
+    let personal_persistence = state.media_persistence.lock().remove(&peer);
+    let preserve = matches!(reason, DisconnectReason::Remote | DisconnectReason::Timeout)
+        && (personal_persistence || state.global_state.read().keep_shared_media_on_leave);
+    let mut remaining: Vec<_> = state
+        .authenticated_peers
+        .iter()
+        .filter(|entry| *entry.key() != peer)
+        .filter_map(|entry| {
+            entry
+                .session
+                .clone()
+                .filter(|s| state.transport.is_current_session(s))
+                .map(|s| (entry.connected_at, s))
+        })
+        .collect();
+    remaining.sort_by_key(|(at, session)| (*at, session.peer_id()));
+    let successor = preserve
+        .then(|| remaining.first().map(|(_, s)| s.peer_id()))
+        .flatten();
+    let recipients: Vec<_> = remaining.iter().map(|(_, s)| s.peer_id()).collect();
+    let images = state
+        .image_cache
+        .lock()
+        .handover_player(peer, successor, &recipients);
+    let clips = state
+        .video_clip_cache
+        .lock()
+        .handover_player(peer, successor);
+    if state.authenticated_peers.contains_key(&peer) {
+        for (identifier, opcode, channel) in [
+            (image_cache::IMAGE_MANAGER_IDENTIFIER, 11, channels::SCENE),
+            (
+                video_clip::CLIP_MANAGER_IDENTIFIER,
+                10,
+                channels::DIRECT_SCENE_SERVER,
+            ),
+        ] {
+            if let Some(message_index) = state.net_ids.find(identifier) {
+                let mut payload = vec![opcode];
+                payload.extend_from_slice(&peer.to_le_bytes());
+                payload.extend_from_slice(&successor.unwrap_or(u16::MAX).to_le_bytes());
+                for (_, recipient) in &remaining {
+                    let message = ServerSceneDataMessage {
+                        player_id: recipient.peer_id(),
+                        scene_data_message: RemoteSceneDataMessage {
+                            message_index,
+                            payload: payload.clone(),
+                        },
+                    };
+                    let mut writer = NetWriter::new();
+                    if message.serialize(&mut writer).is_ok() {
+                        let _ = state
+                            .transport
+                            .send_session(
+                                recipient,
+                                channel,
+                                DeliveryMethod::ReliableOrdered,
+                                writer.as_slice(),
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+    deliver_image_cache_sends(state, images.sends).await;
+    deliver_video_clip_cache_sends(state, clips).await;
     state.jiggle_buckets.lock().remove(&peer);
     if !departed_uuid.is_empty() {
         state.error_report_hashes.remove(&departed_uuid);
@@ -3715,7 +3862,15 @@ async fn handle_message(
                     .await;
                     return Ok(());
                 }
-                finalize_accept(state, session, pending.ready, true, pending.capabilities).await?;
+                finalize_accept(
+                    state,
+                    session,
+                    pending.ready,
+                    true,
+                    pending.capabilities,
+                    pending.protocol_version,
+                )
+                .await?;
             }
         }
         channels::PLAYER_AVATAR_HIGH | channels::PLAYER_AVATAR_HIGH_ADDITIONAL => {
@@ -4054,6 +4209,7 @@ async fn handle_message(
             if resource_locked(state, &resource, peer) {
                 return Ok(());
             }
+            content_keys::take_resource_custody(state, &mut resource, peer);
             let max_loaded_resources = {
                 let configured = state.config.read().max_loaded_resources_per_player;
                 if configured > 0 {
@@ -4062,16 +4218,35 @@ async fn handle_message(
                     16_384
                 }
             };
-            let should_broadcast = if resource.load_strategy == 2 {
-                let peers: Vec<u16> = state.authenticated_peers.iter().map(|p| *p.key()).collect();
-                state
-                    .resources
-                    .start_preload(resource.clone(), &peers, max_loaded_resources)
-            } else {
-                state
-                    .resources
-                    .load_resource_with_limit(resource.clone(), max_loaded_resources)
+            let should_broadcast = match resource.load_strategy {
+                2 | 4 | 5 => {
+                    let swap = match resource.load_strategy {
+                        4 => 1,
+                        5 => 2,
+                        _ => 0,
+                    };
+                    resource.load_strategy = 2;
+                    let peers: Vec<u16> =
+                        state.authenticated_peers.iter().map(|p| *p.key()).collect();
+                    state.resources.start_preload_with_options(
+                        resource.clone(),
+                        &peers,
+                        max_loaded_resources,
+                        peer,
+                        swap,
+                    )
+                }
+                3 => predownload::start(state, peer, &resource),
+                _ => {
+                    resource.load_strategy = 0;
+                    state
+                        .resources
+                        .load_resource_with_limit(resource.clone(), max_loaded_resources)
+                }
             };
+            if should_broadcast && resource.load_strategy != 3 {
+                predownload::fulfil(state, &resource);
+            }
             if should_broadcast {
                 let mut writer = NetWriter::new();
                 resource.serialize(&mut writer)?;
@@ -4150,29 +4325,6 @@ async fn handle_message(
             let mut reader = NetReader::new(&payload);
             let ready = PreloadReadyMessage::deserialize(&mut reader)?;
             if let Some(spawn) = state.resources.mark_preload_ready(peer, ready) {
-                if let Some(resource) =
-                    state
-                        .resources
-                        .all_resources()
-                        .into_iter()
-                        .find(|resource| {
-                            resource.loaded_net_id == spawn.loaded_net_id && resource.mode == 1
-                        })
-                {
-                    let _ = resource;
-                    for unload in state.resources.all_scene_unloads() {
-                        let mut writer = NetWriter::new();
-                        unload.serialize(&mut writer)?;
-                        state
-                            .broadcast(
-                                channels::UNLOAD_RESOURCE,
-                                DeliveryMethod::ReliableOrdered,
-                                writer.as_slice(),
-                                None,
-                            )
-                            .await;
-                    }
-                }
                 broadcast_spawn_preloaded(state, spawn).await;
             }
         }
@@ -4559,17 +4711,32 @@ async fn handle_message(
                     .message_subscriptions
                     .insert(peer, subscription.ids.into_iter().collect());
                 screen_share::subscribed_peer(state, peer).await;
+                predownload::subscribed(state, peer).await;
             }
         }
-        channels::PLUGIN_RELIABLE => {
-            if delivery == DeliveryMethod::ReliableOrdered {
-                let mut reader = NetReader::new(&payload);
-                let id = reader.get_u16()?;
+        channels::PLUGIN_RELIABLE | channels::PLUGIN_SEQUENCED | channels::PLUGIN_UNRELIABLE => {
+            let mut reader = NetReader::new(&payload);
+            let id = reader.get_u16()?;
+            if id == basis_protocol::screen_share::MEDIA_ID {
+                screen_share::handle_media_packet(
+                    state,
+                    peer,
+                    channel,
+                    delivery,
+                    reader.remaining_slice(),
+                )
+                .await?;
+            } else if channel == channels::PLUGIN_RELIABLE
+                && delivery == DeliveryMethod::ReliableOrdered
+            {
                 if id == basis_protocol::avatar_host::MESSAGE_ID {
+                    #[cfg(feature = "avatar-hosting")]
                     avatar_host::handle(state, peer, reader.remaining_slice()).await?;
-                } else if id == basis_protocol::screen_share::CONTROL_ID
-                    || id == basis_protocol::screen_share::MEDIA_ID
-                {
+                } else if id == basis_protocol::content_keys::MESSAGE_ID {
+                    content_keys::handle(state, peer, reader.remaining_slice())?;
+                } else if id == predownload::ID {
+                    predownload::handle(state, peer, reader.remaining_slice()).await?;
+                } else if id == basis_protocol::screen_share::CONTROL_ID {
                     screen_share::handle(state, peer, id, reader.remaining_slice()).await?;
                 }
             }
@@ -4655,6 +4822,25 @@ async fn relay_scene_generic(
         state.net_ids.find(image_cache::IMAGE_MANAGER_IDENTIFIER) == Some(scene.message_index);
     let is_video_clip_traffic =
         state.net_ids.find(video_clip::CLIP_MANAGER_IDENTIFIER) == Some(scene.message_index);
+    if (is_image_traffic && scene.payload.first() == Some(&12))
+        || (is_video_clip_traffic && scene.payload.first() == Some(&11))
+    {
+        if scene.recipients.as_slice() == [peer] && scene.payload.len() == 18 {
+            let mut persistence = state.media_persistence.lock();
+            if scene.payload[17] != 0 {
+                persistence.insert(peer);
+            } else {
+                persistence.remove(&peer);
+            }
+        }
+        return Ok(());
+    }
+    // Handover is a server-generated control, never a client relay.
+    if (is_image_traffic && scene.payload.first() == Some(&11))
+        || (is_video_clip_traffic && scene.payload.first() == Some(&10))
+    {
+        return Ok(());
+    }
     // Live uploads must pass moderation before either cache observation or relay.
     // The sender-supplied bypass flag is descriptive data, never authority.
     if is_video_clip_traffic
@@ -5440,6 +5626,55 @@ fn has_protection_permission(state: &ServerState, peer: PeerId) -> bool {
 }
 
 async fn broadcast_spawn_preloaded(state: &ServerState, spawn: SpawnPreloadedMessage) {
+    let Some(resource) = state
+        .resources
+        .all_resources()
+        .into_iter()
+        .find(|r| r.loaded_net_id == spawn.loaded_net_id)
+    else {
+        return;
+    };
+    let moderator = state.permissions.has(
+        &resource.uuid_of_creator,
+        basis_server_permissions::nodes::PROTECTION,
+    );
+    let locked = state.global_state.read().content_removal_locked;
+    for other in state.resources.all_resources() {
+        if other.loaded_net_id == spawn.loaded_net_id || other.mode > 1 {
+            continue;
+        }
+        let remove = (spawn.swap == 0 && resource.mode == 1 && other.mode == 1)
+            || (spawn.swap == 1
+                && (moderator
+                    || (!other.is_admin_locked
+                        && (!locked || other.uuid_of_creator == resource.uuid_of_creator))));
+        if remove
+            && state
+                .resources
+                .unload_resource(&other.loaded_net_id)
+                .is_some()
+        {
+            let mut w = NetWriter::new();
+            if (UnloadResource {
+                mode: other.mode,
+                loaded_net_id: other.loaded_net_id.clone(),
+            })
+            .serialize(&mut w)
+            .is_ok()
+            {
+                state
+                    .broadcast(
+                        channels::UNLOAD_RESOURCE,
+                        DeliveryMethod::ReliableOrdered,
+                        w.as_slice(),
+                        None,
+                    )
+                    .await;
+                predownload::closed(state, &other.loaded_net_id, 2).await;
+            }
+        }
+    }
+    predownload::closed(state, &spawn.loaded_net_id, 2).await;
     let mut writer = NetWriter::new();
     if let Err(err) = spawn.serialize(&mut writer) {
         warn!("failed to serialize broadcast_spawn_preloaded: {err}");
@@ -5808,6 +6043,22 @@ async fn handle_admin_message(state: &ServerState, peer: PeerId, payload: &[u8])
             )
             .await;
         }
+        AdminRequestMode::GlobalToggleKeepSharedMediaOnLeave => {
+            toggle_simple_lock(
+                state,
+                |s| &mut s.keep_shared_media_on_leave,
+                |c| &mut c.keep_shared_media_on_leave,
+            )
+            .await;
+        }
+        AdminRequestMode::GlobalToggleAvatarShareRequests => {
+            toggle_simple_lock(
+                state,
+                |s| &mut s.avatar_share_requests_locked,
+                |c| &mut c.avatar_share_requests_locked,
+            )
+            .await;
+        }
         AdminRequestMode::GlobalToggleVideoClips => {
             toggle_simple_lock(
                 state,
@@ -6114,14 +6365,31 @@ async fn handle_admin_message(state: &ServerState, peer: PeerId, payload: &[u8])
         AdminRequestMode::SetServerMotd => {
             state.config.write().server_motd = reader.get_string()?;
         }
+        AdminRequestMode::GetAllowlist => {
+            send_allowlist(state, peer).await?;
+        }
+        AdminRequestMode::AddAllowlistEveryone => {
+            // A claimed identity from an unauthenticated connection must not be
+            // granted future authenticated admission.
+            let identities: Vec<_> = state
+                .authenticated_peers
+                .iter()
+                .filter(|p| p.identity_verified)
+                .map(|p| p.metadata.player_uuid.clone())
+                .collect();
+            state.moderation.add_whitelist_many(identities)?;
+            send_allowlist(state, peer).await?;
+        }
         AdminRequestMode::AddAllowlist => {
             if let Ok(uuid) = reader.get_string() {
                 state.moderation.add_whitelist(uuid)?;
+                send_allowlist(state, peer).await?;
             }
         }
         AdminRequestMode::RemoveAllowlist => {
             if let Ok(uuid) = reader.get_string() {
                 let _ = state.moderation.remove_whitelist(&uuid)?;
+                send_allowlist(state, peer).await?;
             }
         }
         _ => {
@@ -6130,6 +6398,51 @@ async fn handle_admin_message(state: &ServerState, peer: PeerId, payload: &[u8])
     }
     if admin_mode_persists_config(request.mode) && state.config.read().has_file_support {
         state.config.read().save(&state.config_path)?;
+    }
+    Ok(())
+}
+
+async fn send_allowlist(state: &ServerState, peer: PeerId) -> Result<()> {
+    let mut entries = state.moderation.whitelist();
+    entries.sort_unstable();
+    entries.dedup();
+    let names: HashMap<_, _> = state
+        .authenticated_peers
+        .iter()
+        .map(|p| {
+            (
+                p.metadata.player_uuid.clone(),
+                p.metadata.player_display_name.clone(),
+            )
+        })
+        .collect();
+    let total = i32::try_from(entries.len())?;
+    // Bound each response rather than creating a single large reliable packet.
+    let mut offset = 0;
+    loop {
+        let mut page = NetWriter::new();
+        let mut count = 0;
+        for uuid in entries.iter().skip(offset).take(64) {
+            let mut row = NetWriter::new();
+            row.put_string(uuid)?;
+            row.put_string(names.get(uuid).map(String::as_str).unwrap_or(""))?;
+            if count > 0 && page.len() + row.len() > 16 * 1024 {
+                break;
+            }
+            page.put_bytes(row.as_slice());
+            count += 1;
+        }
+        let mut w = NetWriter::new();
+        w.put_u8(AdminRequestMode::AllowlistResult as u8);
+        w.put_i32(total);
+        w.put_i32(i32::try_from(offset)?);
+        w.put_u16(count as u16);
+        w.put_bytes(page.as_slice());
+        send_admin_payload_to_peer(state, peer, w.into_vec()).await?;
+        offset += count;
+        if offset >= entries.len() {
+            break;
+        }
     }
     Ok(())
 }
@@ -6518,23 +6831,38 @@ async fn send_lock_state_to_peer(state: &ServerState, peer_id: PeerId) -> Result
     }
     .serialize(&mut writer)?;
     write_lock_state_fields(&mut writer, &locks);
+    let mut payload = writer.into_vec();
+    if peer_protocol(state, peer_id) < basis_protocol::version::SHARE_ASK_VERSION {
+        payload.pop();
+    }
     state
         .transport
         .send(
             peer_id,
             channels::ADMIN,
             DeliveryMethod::ReliableOrdered,
-            writer.as_slice(),
+            &payload,
         )
         .await?;
     Ok(())
 }
 
+fn peer_protocol(state: &ServerState, peer: PeerId) -> u16 {
+    state
+        .authenticated_peers
+        .get(&peer)
+        .map_or(SERVER_VERSION, |p| p.protocol_version)
+}
+
 async fn send_initial_admin_state_to_peer(state: &ServerState, peer_id: PeerId) {
     let globals = state.global_state.read().clone();
     let config = state.config.read().clone();
+    let mut lock_payload = encode_lock_state_payload(&globals);
+    if peer_protocol(state, peer_id) < basis_protocol::version::SHARE_ASK_VERSION {
+        lock_payload.pop();
+    }
     let mut payloads = vec![
-        encode_lock_state_payload(&globals),
+        lock_payload,
         encode_bool_admin_state_payload(
             AdminRequestMode::GlobalGetHeadlessAudioState,
             globals.headless_audio_off,
@@ -6665,6 +6993,8 @@ fn write_lock_state_fields(writer: &mut NetWriter, locks: &GlobalState) {
     writer.put_u8(locks.image_max_resolution_k);
     writer.put_u16(locks.video_clip_max_megabytes);
     writer.put_u8(locks.video_clip_max_per_player);
+    writer.put_bool(locks.keep_shared_media_on_leave);
+    writer.put_bool(locks.avatar_share_requests_locked);
 }
 
 fn encode_bool_admin_state_payload(mode: AdminRequestMode, value: bool) -> Vec<u8> {
@@ -7056,6 +7386,8 @@ fn admin_mode_persists_config(mode: AdminRequestMode) -> bool {
             | AdminRequestMode::GlobalToggleExternalLinks
             | AdminRequestMode::GlobalToggleAvatarHosting
             | AdminRequestMode::GlobalToggleVideoClips
+            | AdminRequestMode::GlobalToggleKeepSharedMediaOnLeave
+            | AdminRequestMode::GlobalToggleAvatarShareRequests
             | AdminRequestMode::SetGlobalImageMaxResolution
             | AdminRequestMode::SetGlobalVideoClipMaxSize
             | AdminRequestMode::SetGlobalVideoClipMaxPerPlayer
@@ -7128,6 +7460,8 @@ fn admin_mode_required_permission(mode: AdminRequestMode) -> Option<&'static str
         | AdminRequestMode::GlobalToggleExternalLinks
         | AdminRequestMode::GlobalToggleAvatarHosting
         | AdminRequestMode::GlobalToggleVideoClips
+        | AdminRequestMode::GlobalToggleKeepSharedMediaOnLeave
+        | AdminRequestMode::GlobalToggleAvatarShareRequests
         | AdminRequestMode::SetGlobalImageMaxResolution
         | AdminRequestMode::SetGlobalVideoClipMaxSize
         | AdminRequestMode::SetGlobalVideoClipMaxPerPlayer => nodes::MODERATION_GLOBAL_LOCK,
@@ -7149,9 +7483,10 @@ fn admin_mode_required_permission(mode: AdminRequestMode) -> Option<&'static str
         | AdminRequestMode::SetGlobalPeerLimit
         | AdminRequestMode::AddDefaultLibraryItem
         | AdminRequestMode::RemoveDefaultLibraryItem => nodes::CONFIGURATION_EDITOR,
-        AdminRequestMode::AddAllowlist | AdminRequestMode::RemoveAllowlist => {
-            nodes::MODERATION_WHITELIST
-        }
+        AdminRequestMode::AddAllowlist
+        | AdminRequestMode::RemoveAllowlist
+        | AdminRequestMode::GetAllowlist
+        | AdminRequestMode::AddAllowlistEveryone => nodes::MODERATION_WHITELIST,
         AdminRequestMode::RequestAllLogs | AdminRequestMode::DeleteAllLogs => nodes::ADMIN_LOGS,
         _ => return None,
     })
@@ -7173,18 +7508,32 @@ async fn toggle_simple_lock(
 }
 
 async fn broadcast_lock_state(state: &ServerState) {
-    let locks = state.global_state.read().clone();
-    let mut writer = NetWriter::new();
-    writer.put_u8(AdminRequestMode::GlobalGetLockState as u8);
-    write_lock_state_fields(&mut writer, &locks);
-    state
-        .broadcast(
-            channels::ADMIN,
-            DeliveryMethod::ReliableOrdered,
-            writer.as_slice(),
-            None,
-        )
-        .await;
+    let payload = encode_lock_state_payload(&state.global_state.read());
+    let recipients: Vec<_> = state
+        .authenticated_peers
+        .iter()
+        .filter_map(|p| {
+            p.session
+                .clone()
+                .map(|session| (session, p.protocol_version))
+        })
+        .collect();
+    for (session, version) in recipients {
+        let data = if version < basis_protocol::version::SHARE_ASK_VERSION {
+            &payload[..payload.len() - 1]
+        } else {
+            &payload
+        };
+        let _ = state
+            .transport
+            .send_session(
+                &session,
+                channels::ADMIN,
+                DeliveryMethod::ReliableOrdered,
+                data,
+            )
+            .await;
+    }
 }
 
 pub fn migrate_legacy_resource_dirs(base_dir: &Path) -> Result<()> {
@@ -7954,6 +8303,8 @@ mod tests {
             session: None,
             identity_verified: false,
             capabilities: 0,
+            protocol_version: SERVER_VERSION,
+            connected_at: Instant::now(),
             scene_pending: Arc::new(AtomicU64::new(0)),
             upload_bucket: Arc::new(Mutex::new(upload_budget::Bucket::default())),
         }

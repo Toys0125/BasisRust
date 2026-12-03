@@ -528,7 +528,17 @@ impl ImageCache {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn remove_player(&mut self, peer: u16) -> CacheEffects {
+        self.handover_player(peer, None, &[])
+    }
+
+    pub(crate) fn handover_player(
+        &mut self,
+        peer: u16,
+        successor: Option<u16>,
+        recipients: &[u16],
+    ) -> CacheEffects {
         let mut effects = CacheEffects::default();
         let owned: Vec<_> = self
             .images
@@ -537,7 +547,24 @@ impl ImageCache {
             .map(|(id, _)| *id)
             .collect();
         for id in owned {
-            self.drop_image(id, &mut effects);
+            if let Some(successor) = successor.filter(|_| self.images[&id].still_complete()) {
+                let image = self.images.get_mut(&id).unwrap();
+                image.owner = successor;
+                for payload in image.replay_payloads.drain(..).filter_map(|p| p.upgrade()) {
+                    payload.write().take();
+                }
+                image.offered.clear();
+                image.delivered.clear();
+                image.animation_delivered.clear();
+                effects.sends.push(cache_state_send(successor, id, true));
+                for &recipient in recipients {
+                    if let Some(offer) = self.mark_offered(id, recipient) {
+                        effects.sends.push(offer);
+                    }
+                }
+            } else {
+                self.drop_image(id, &mut effects);
+            }
         }
         for image in self.images.values_mut() {
             image.offered.remove(&peer);

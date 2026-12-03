@@ -1,9 +1,10 @@
 <?xml version='1.0' encoding='utf-8'?>
 <Configuration>
-  <ConfigVersion>17</ConfigVersion>
+  <ConfigVersion>20</ConfigVersion>
   <PeerLimit>65535</PeerLimit>
   <NetworkStackId />
   <SetPort>4296</SetPort>
+  <PortMapping>false</PortMapping>
   <ServerName>Basis Avatar Performance Test</ServerName>
   <ServerMotd />
   <CompanyName>Basis Unity</CompanyName>
@@ -56,6 +57,8 @@
   <BasisUserRestrictionMode>None</BasisUserRestrictionMode>
   <HowManyDuplicateAuthCanExist>2</HowManyDuplicateAuthCanExist>
   <AuthValidationTimeOutMiliseconds>9000</AuthValidationTimeOutMiliseconds>
+  <MaxPendingLoginsPerAddress>32</MaxPendingLoginsPerAddress>
+  <MaxPendingLogins>4096</MaxPendingLogins>
   <EnableConsole>false</EnableConsole>
   <DisableWriteUnlessAdminPersistentFlag>true</DisableWriteUnlessAdminPersistentFlag>
   <DisableReadUnlessAdminPersistentFlag>false</DisableReadUnlessAdminPersistentFlag>
@@ -116,4 +119,6 @@
   <ApiHost>localhost</ApiHost>
   <ApiPort>10667</ApiPort>
   <ApiKey />
+  <KeepSharedMediaOnLeave>false</KeepSharedMediaOnLeave>
+  <AvatarShareRequestsLocked>false</AvatarShareRequestsLocked>
 </Configuration>

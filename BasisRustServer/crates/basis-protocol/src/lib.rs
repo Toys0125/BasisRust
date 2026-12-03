@@ -5,6 +5,7 @@ pub mod avatar_delta;
 pub mod avatar_host;
 pub mod channels;
 pub mod config;
+pub mod content_keys;
 pub mod did;
 pub mod io;
 pub mod login;

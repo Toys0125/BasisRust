@@ -2,7 +2,7 @@
 use super::*;
 use crate::queue_admission::Outcome;
 use basis_protocol::avatar_host::{
-    chunk_packet, AvatarHostFailure as Failure, AvatarId, AvatarRange, ClientMessage,
+    self as wire, chunk_packet, AvatarHostFailure as Failure, AvatarId, AvatarRange, ClientMessage,
     ServerControl, CHUNK_BYTES, MAX_FILE_BYTES, MAX_OFFERS_PER_OWNER, MAX_REQUESTS_PER_REQUESTER,
 };
 use std::collections::VecDeque;
@@ -110,7 +110,16 @@ struct RequestBudget<C> {
     tokens: f64,
     updated: Instant,
 }
+struct ShareAsk<C> {
+    requester: C,
+    owner: C,
+    url: String,
+    started: Instant,
+    answer: Option<Vec<u8>>,
+}
 pub(crate) struct Ledger<C = PeerSession> {
+    direct_owners: HashMap<PeerId, C>,
+    share_asks: Vec<ShareAsk<C>>,
     offers: HashMap<AvatarId, HostedAvatar<C>>,
     fetches: HashMap<u32, Fetch<C>>,
     cache: VecDeque<(AvatarRange, Bytes)>,
@@ -126,6 +135,8 @@ pub(crate) struct Ledger<C = PeerSession> {
 impl<C> Default for Ledger<C> {
     fn default() -> Self {
         Self {
+            direct_owners: HashMap::new(),
+            share_asks: Vec::new(),
             offers: HashMap::new(),
             fetches: HashMap::new(),
             cache: VecDeque::new(),
@@ -593,6 +604,16 @@ impl<C: Connection> Ledger<C> {
         }
     }
     fn remove_session(&mut self, io: &impl HostIo<C>, connection: &C) {
+        if self
+            .direct_owners
+            .get(&connection.peer_id())
+            .is_some_and(|c| c.same_connection(connection))
+        {
+            self.direct_owners.remove(&connection.peer_id());
+        }
+        self.share_asks.retain(|ask| {
+            !ask.requester.same_connection(connection) && !ask.owner.same_connection(connection)
+        });
         let avatars: Vec<_> = self
             .offers
             .iter()
@@ -761,9 +782,14 @@ pub(crate) async fn handle(state: &ServerState, peer: PeerId, payload: &[u8]) ->
                 peer,
                 basis_server_permissions::nodes::MODERATION_GLOBAL_LOCK,
             ));
-    let Some(message) = ClientMessage::read(&mut NetReader::new(payload))? else {
+    let mut reader = NetReader::new(payload);
+    if matches!(payload.first().copied(), Some(5 | 6)) {
+        return handle_share_ask(state, &connection, &mut reader, limits.max_range_bytes > 0);
+    }
+    let Some(message) = ClientMessage::read(&mut reader)? else {
         return Ok(());
     };
+    let direct = reader.get_u8().unwrap_or(0) & wire::FLAG_DIRECT != 0;
     let disconnects = {
         let io = ServerIo(state);
         let mut ledger = state.avatar_host.lock();
@@ -771,12 +797,23 @@ pub(crate) async fn handle(state: &ServerState, peer: PeerId, payload: &[u8]) ->
             ClientMessage::Offer {
                 avatar_id,
                 length_bytes,
-            } => ledger.offer(&io, &connection, avatar_id, length_bytes, enabled),
+            } => {
+                ledger.offer(&io, &connection, avatar_id, length_bytes, enabled);
+                if direct
+                    && ledger.offers.get(&avatar_id).is_some_and(|offer| {
+                        offer.owners.iter().any(|c| c.same_connection(&connection))
+                    })
+                {
+                    ledger.direct_owners.insert(peer, connection.clone());
+                }
+            }
             ClientMessage::Withdraw { avatar_id } => {
                 ledger.withdraw(&io, &connection, avatar_id, Failure::OwnerLeft)
             }
             ClientMessage::Request { request_id, range } => {
-                ledger.request(&io, &connection, request_id, range, limits)
+                if !direct || !try_direct(state, &ledger, &connection, request_id, range, limits)? {
+                    ledger.request(&io, &connection, request_id, range, limits);
+                }
             }
             ClientMessage::OwnerChunk {
                 fetch_id,
@@ -801,6 +838,198 @@ pub(crate) async fn handle(state: &ServerState, peer: PeerId, payload: &[u8]) ->
     }
     Ok(())
 }
+fn share_packet(op: wire::Opcode, f: impl FnOnce(&mut NetWriter) -> Result<()>) -> Result<Vec<u8>> {
+    let mut w = NetWriter::new();
+    w.put_u16(MESSAGE_ID);
+    w.put_u8(op as u8);
+    f(&mut w)?;
+    Ok(w.into_vec())
+}
+
+fn answered(owner: PeerId, url: &str, accepted: Option<(AvatarId, bool)>) -> Result<Vec<u8>> {
+    share_packet(wire::Opcode::ShareAnswered, |w| {
+        w.put_u16(owner);
+        w.put_string(url)?;
+        w.put_bool(accepted.is_some());
+        if let Some((id, vrm)) = accepted {
+            w.put_bytes(&id.0);
+            w.put_bool(vrm);
+        }
+        Ok(())
+    })
+}
+
+fn try_direct(
+    state: &ServerState,
+    ledger: &Ledger,
+    requester: &PeerSession,
+    request_id: u32,
+    range: AvatarRange,
+    limits: Limits,
+) -> Result<bool> {
+    let Some(avatar) = ledger.offers.get(&range.avatar_id) else {
+        return Ok(false);
+    };
+    if range.start_offset < 0
+        || range.length_bytes == 0
+        || range.length_bytes > limits.max_range_bytes
+        || range.start_offset
+            > avatar
+                .length_bytes
+                .saturating_sub(range.length_bytes as i64)
+    {
+        return Ok(false);
+    }
+    let Some(owner) = avatar.owners.iter().find(|owner| {
+        owner.peer_id() != requester.peer_id()
+            && ledger
+                .direct_owners
+                .get(&owner.peer_id())
+                .is_some_and(|c| c.same_connection(owner))
+            && state.transport.is_current_session(owner)
+            && state
+                .p2p_broker
+                .is_offloaded(requester.peer_id(), owner.peer_id())
+            && (!state.global_state.read().avatar_hosting_locked
+                || peer_has_permission(
+                    state,
+                    owner.peer_id(),
+                    basis_server_permissions::nodes::MODERATION_GLOBAL_LOCK,
+                ))
+    }) else {
+        return Ok(false);
+    };
+    let packet = share_packet(wire::Opcode::UseDirect, |w| {
+        w.put_u32(request_id);
+        w.put_u16(owner.peer_id());
+        Ok(())
+    })?;
+    Ok(ServerIo(state).admit(requester, &packet) == Outcome::Queued)
+}
+
+fn handle_share_ask(
+    state: &ServerState,
+    connection: &PeerSession,
+    r: &mut NetReader<'_>,
+    hosting_enabled: bool,
+) -> Result<()> {
+    let peer = connection.peer_id();
+    if state
+        .authenticated_peers
+        .get(&peer)
+        .is_none_or(|p| p.protocol_version < basis_protocol::version::SHARE_ASK_VERSION)
+    {
+        return Ok(());
+    }
+    let op = r.get_u8()?;
+    let other = r.get_u16()?;
+    let url = r.get_string()?;
+    if other == peer || url.is_empty() || url.encode_utf16().count() > wire::MAX_ASK_URL_CHARS {
+        return Ok(());
+    }
+    let mut io = ServerIo(state);
+    let mut ledger = state.avatar_host.lock();
+    let now = Instant::now();
+    ledger
+        .share_asks
+        .retain(|a| now.duration_since(a.started) <= Duration::from_millis(wire::ASK_TIMEOUT_MS));
+    if op == wire::Opcode::AskShare as u8 {
+        let owner = current_connection(state, other);
+        let bypass = |id| {
+            peer_has_permission(
+                state,
+                id,
+                basis_server_permissions::nodes::MODERATION_GLOBAL_LOCK,
+            )
+        };
+        let locks = state.global_state.read();
+        let may_ask = !locks.avatar_share_requests_locked || bypass(peer);
+        let may_share = !locks.avatar_hosting_locked || bypass(other);
+        drop(locks);
+        let owner_supports_ask = state
+            .authenticated_peers
+            .get(&other)
+            .is_some_and(|p| p.protocol_version >= basis_protocol::version::SHARE_ASK_VERSION);
+        let Some(owner) =
+            owner.filter(|_| hosting_enabled && may_ask && may_share && owner_supports_ask)
+        else {
+            let _ = io.admit(connection, &answered(other, &url, None)?);
+            return Ok(());
+        };
+        if ledger
+            .share_asks
+            .iter()
+            .filter(|a| a.requester.same_connection(connection))
+            .count()
+            >= wire::MAX_PENDING_ASKS_PER_REQUESTER
+            || ledger.share_asks.iter().any(|a| {
+                a.requester.same_connection(connection)
+                    && a.owner.same_connection(&owner)
+                    && a.url == url
+            })
+        {
+            return Ok(());
+        }
+        let packet = share_packet(wire::Opcode::ShareAsked, |w| {
+            w.put_u16(peer);
+            w.put_string(&url)?;
+            Ok(())
+        })?;
+        if io.admit(&owner, &packet) == Outcome::Queued {
+            ledger.share_asks.push(ShareAsk {
+                requester: connection.clone(),
+                owner,
+                url,
+                started: now,
+                answer: None,
+            });
+        } else {
+            let _ = io.admit(connection, &answered(other, &url, None)?);
+        }
+    } else if op == wire::Opcode::ShareAnswer as u8 {
+        let accept = r.get_bool()?;
+        let offered = if accept {
+            let id = AvatarId(r.get_bytes(16)?.try_into().expect("fixed id"));
+            let vrm = r.get_bool()?;
+            ledger
+                .offers
+                .get(&id)
+                .is_some_and(|offer| offer.owners.iter().any(|c| c.same_connection(connection)))
+                .then_some((id, vrm))
+        } else {
+            None
+        };
+        if let Some(ask) = ledger.share_asks.iter_mut().find(|a| {
+            a.requester.peer_id() == other
+                && a.owner.same_connection(connection)
+                && a.url == url
+                && a.answer.is_none()
+        }) {
+            ask.answer = Some(answered(peer, &url, offered)?);
+        }
+        pump_share_asks(state, &mut ledger);
+    }
+    Ok(())
+}
+
+fn pump_share_asks(state: &ServerState, ledger: &mut Ledger) {
+    let now = Instant::now();
+    let mut io = ServerIo(state);
+    ledger.share_asks.retain(|ask| {
+        if now.duration_since(ask.started) > Duration::from_millis(wire::ASK_TIMEOUT_MS)
+            || !io.available(&ask.requester)
+            || !io.available(&ask.owner)
+        {
+            return false;
+        }
+        if let Some(answer) = ask.answer.as_ref() {
+            io.admit(&ask.requester, answer) == Outcome::Backpressured
+        } else {
+            true
+        }
+    });
+}
+
 pub(crate) async fn remove_peer(state: &ServerState, peer: PeerId) {
     let connection = state
         .authenticated_peers
@@ -858,6 +1087,7 @@ pub(crate) fn spawn_pump(state: ServerState) -> tokio::task::JoinHandle<()> {
             let disconnects = {
                 let mut ledger = state.avatar_host.lock();
                 ledger.trim(limits.cache_limit_bytes);
+                pump_share_asks(&state, &mut ledger);
                 ledger.pump(&mut ServerIo(&state));
                 std::mem::take(&mut ledger.disconnects)
             };

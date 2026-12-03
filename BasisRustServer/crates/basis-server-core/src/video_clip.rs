@@ -178,6 +178,11 @@ impl VideoClipCache {
         }
     }
     pub(crate) fn remove_player(&mut self, peer: u16) {
+        self.handover_player(peer, None);
+    }
+
+    pub(crate) fn handover_player(&mut self, peer: u16, successor: Option<u16>) -> Vec<CacheSend> {
+        let mut sends = Vec::new();
         self.ready.remove(&peer);
         self.sessions.remove(&peer);
         let ids: Vec<_> = self
@@ -186,11 +191,24 @@ impl VideoClipCache {
             .filter_map(|(id, e)| (e.owner == peer).then_some(*id))
             .collect();
         for id in ids {
-            self.remove(&id);
+            if let Some(successor) = successor.filter(|_| self.entries[&id].complete()) {
+                self.entries.get_mut(&id).unwrap().owner = successor;
+                self.deliveries.retain(|d| d.id != id);
+                self.controls.retain(|s| s.id() != id);
+                sends.push(self.state_send(successor, id, CacheState::Held));
+                for &recipient in &self.ready {
+                    if recipient != successor {
+                        sends.push(self.offer_send(recipient, &self.entries[&id]));
+                    }
+                }
+            } else {
+                self.remove(&id);
+            }
         }
         self.deliveries.retain(|d| d.target.recipient != peer);
         self.controls.retain(|s| s.recipient() != peer);
         self.state_revisions.retain(|(p, _), _| *p != peer);
+        sends
     }
     fn remove(&mut self, id: &ClipId) -> Option<u16> {
         let e = self.entries.remove(id)?;

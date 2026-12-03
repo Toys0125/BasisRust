@@ -12,17 +12,29 @@ recipient turns. Avatar pose/delta input uses a separate thread; avatar downlink
 retain their tick and flush workers. See the
 [voice processing and load-test report](../docs/performance/voice-isolation.md).
 
-## BasisVR protocol v57
+## BasisVR protocol v59
 
-Targets [BasisVR `2e6b44de394d`](https://github.com/BasisVR/Basis/tree/2e6b44de394d73a17ebba5a58ec4812464e120e8).
-The server advertises protocol 57 and retains the connection-bound DID login and
-sealed uplink introduced in 56. The headless client defaults to 57; its existing
-explicit v55 fallback remains available.
+Targets [BasisVR `c7acad7a46`](https://github.com/BasisVR/Basis/tree/c7acad7a462e70cc13ee42e13f918b18cbcb3992).
+The server advertises protocol 59, accepts v58 clients, and retains the
+connection-bound DID login and sealed uplink introduced in 56. The headless
+client defaults to 59; its explicit v55 fallback remains available.
 
 The v57 integration adds avatar hosting through `basis.avatarhost`, screen sharing
 through `basis.screenshare.control` / `basis.screenshare.media`, video clip scene
 caching, and the expanded admin lock-state suffix and media limits. Plugin IDs are
 supplied in the registry manifest; clients subscribe before receiving plugin data.
+Avatar file transfers are opt-in at compile time. Default builds do not advertise
+`basis.avatarhost`, run its worker, or allocate its relay/cache state. Enable the
+feature for local avatar-file hosting, share requests and direct P2P file transfers:
+
+```sh
+cargo build --release -p basis-server-console --features avatar-hosting
+cargo test -p basis-server-core --features avatar-hosting
+```
+
+Ordinary avatar poses, URL loading and `basis.contentkeys` remain available in both
+builds. Runtime avatar hosting settings apply when the feature is enabled.
+
 Avatar range requests validate ownership and bounds, share pending fetches, and
 use bounded caches and per-connection queues with fair request scheduling. Fetches
 become pending only when their owner command is retained; backpressure can return

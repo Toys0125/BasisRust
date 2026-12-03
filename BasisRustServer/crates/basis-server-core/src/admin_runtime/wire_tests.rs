@@ -10,6 +10,7 @@ use tokio::net::UdpSocket;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 mod screen_share_regressions;
+mod v59;
 mod week_sim;
 
 struct Client {
@@ -217,17 +218,27 @@ impl Client {
         let mut writer = NetWriter::new();
         if reliable {
             writer.put_u8(PacketProperty::Channeled as u8);
-            let sequence = self.sequences.entry(channel).or_default();
+            let channel_id = DeliveryMethod::channel_id(channel, DeliveryMethod::ReliableOrdered);
+            let sequence = self.sequences.entry(channel_id).or_default();
             writer.put_u16(*sequence);
             *sequence += 1;
-            writer.put_u8(DeliveryMethod::channel_id(
-                channel,
-                DeliveryMethod::ReliableOrdered,
-            ));
+            writer.put_u8(channel_id);
         } else {
             writer.put_u8(PacketProperty::Unreliable as u8);
             writer.put_u8(channel);
         }
+        writer.put_bytes(payload);
+        self.send_datagram(writer.as_slice()).await;
+    }
+
+    async fn send_reliable_unordered(&mut self, channel: u8, payload: &[u8]) {
+        let mut writer = NetWriter::new();
+        writer.put_u8(PacketProperty::Channeled as u8);
+        let channel_id = DeliveryMethod::channel_id(channel, DeliveryMethod::ReliableUnordered);
+        let sequence = self.sequences.entry(channel_id).or_default();
+        writer.put_u16(*sequence);
+        *sequence += 1;
+        writer.put_u8(channel_id);
         writer.put_bytes(payload);
         self.send_datagram(writer.as_slice()).await;
     }
@@ -1487,7 +1498,7 @@ async fn password_rejection_creates_no_challenge_and_valid_identity_keeps_wire_f
         );
     }
     for (version, application) in [
-        (SERVER_VERSION - 1, None),
+        (basis_protocol::version::OLDEST_CLIENT_VERSION - 1, None),
         (SERVER_VERSION, Some(("wrong-company", "wrong-product"))),
     ] {
         let mut rejected = Client::connect_pending_with_contract(
@@ -2870,6 +2881,7 @@ async fn screen_share_routes_only_watched_keyframes_and_replays_sessions() {
     let _ = shutdown.send(());
 }
 
+#[cfg(feature = "avatar-hosting")]
 #[tokio::test]
 async fn v57_avatar_host_relay_validates_owners_and_serves_cached_ranges() {
     let (state, shutdown, dir) = super::tests::test_server(false).await;

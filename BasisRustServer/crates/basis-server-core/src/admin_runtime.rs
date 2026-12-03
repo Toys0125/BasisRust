@@ -24,6 +24,7 @@ impl AdminRuntime {
         } else {
             DefaultLibrary::default()
         };
+        // Initial wire image is replaced with content-key references at server startup.
         let wire = match library.encode_library() {
             Ok(wire) => Some(wire),
             Err(error) => {
@@ -216,6 +217,7 @@ async fn send_permission_metadata(state: &ServerState, peer: PeerId) -> Result<(
         uplink_delta_enabled: config.enable_uplink_avatar_delta,
         image_share_egress_megabits_per_second: config.image_share_egress_megabits_per_second,
         image_pickup_range_meters: config.image_pickup_range_meters.max(0.0),
+        server_uuid: config.server_uuid.clone(),
     };
     let mut writer = NetWriter::new();
     message.serialize(&mut writer)?;
@@ -684,6 +686,16 @@ async fn handle_rename(
     Ok(())
 }
 
+pub(super) fn refresh_library_wire(state: &ServerState) -> Option<Vec<u8>> {
+    let mut library = state.admin_runtime.library.read().clone();
+    for entry in &mut library.entries {
+        entry.password = content_keys::serve_from_server(state, &entry.url, &entry.password);
+    }
+    let wire = library.encode_library().ok();
+    *state.admin_runtime.library_wire.write() = wire.clone();
+    wire
+}
+
 async fn handle_library(
     state: &ServerState,
     peer: PeerId,
@@ -725,8 +737,8 @@ async fn handle_library(
         }
     })();
     match result {
-        Ok(wire) => {
-            *state.admin_runtime.library_wire.write() = wire.clone();
+        Ok(_) => {
+            let wire = refresh_library_wire(state);
             if let Some(wire) = wire {
                 state
                     .broadcast(
@@ -853,6 +865,8 @@ mod tests {
                 session: None,
                 identity_verified: false,
                 capabilities: 0,
+                protocol_version: SERVER_VERSION,
+                connected_at: Instant::now(),
                 scene_pending: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 upload_bucket: Arc::new(Mutex::new(crate::upload_budget::Bucket::default())),
             },
@@ -979,6 +993,8 @@ mod tests {
         for (mode, payload) in [
             (AdminRequestMode::GlobalToggleAvatarHosting, vec![]),
             (AdminRequestMode::GlobalToggleVideoClips, vec![]),
+            (AdminRequestMode::GlobalToggleKeepSharedMediaOnLeave, vec![]),
+            (AdminRequestMode::GlobalToggleAvatarShareRequests, vec![]),
             (AdminRequestMode::SetGlobalImageMaxResolution, vec![16]),
             (AdminRequestMode::SetGlobalVideoClipMaxSize, vec![0, 2]),
             (AdminRequestMode::SetGlobalVideoClipMaxPerPlayer, vec![8]),
@@ -987,6 +1003,8 @@ mod tests {
         }
         assert!(!state.config.read().avatar_hosting_locked);
         assert!(!state.config.read().video_clips_locked);
+        assert!(!state.config.read().keep_shared_media_on_leave);
+        assert!(!state.config.read().avatar_share_requests_locked);
         assert_eq!(state.config.read().image_max_resolution_k, 4);
         assert_eq!(state.config.read().video_clip_max_megabytes, 96);
         assert_eq!(state.config.read().video_clip_max_per_player, 3);
@@ -998,6 +1016,20 @@ mod tests {
         )
         .await;
         request(&state, 2, AdminRequestMode::GlobalToggleVideoClips, |_| {}).await;
+        request(
+            &state,
+            2,
+            AdminRequestMode::GlobalToggleKeepSharedMediaOnLeave,
+            |_| {},
+        )
+        .await;
+        request(
+            &state,
+            2,
+            AdminRequestMode::GlobalToggleAvatarShareRequests,
+            |_| {},
+        )
+        .await;
         request(
             &state,
             2,
@@ -1022,12 +1054,14 @@ mod tests {
         let saved = ServerConfig::load_or_create(&dir.join("config/config.xml")).unwrap();
         assert!(saved.avatar_hosting_locked);
         assert!(saved.video_clips_locked);
+        assert!(saved.keep_shared_media_on_leave);
+        assert!(saved.avatar_share_requests_locked);
         assert_eq!(saved.image_max_resolution_k, 1);
         assert_eq!(saved.video_clip_max_megabytes, 1024);
         assert_eq!(saved.video_clip_max_per_player, 16);
         assert_eq!(
             crate::encode_lock_state_payload(&state.global_state.read())[23..],
-            [1, 1, 1, 0, 4, 16]
+            [1, 1, 1, 0, 4, 16, 1, 1]
         );
         state.shutdown().await.unwrap();
         let _ = shutdown.send(());

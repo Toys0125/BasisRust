@@ -45,6 +45,7 @@ pub struct ServerConfig {
     pub peer_limit: i32,
     pub network_stack_id: String,
     pub set_port: u16,
+    pub port_mapping: bool,
     pub server_name: String,
     pub server_motd: String,
     /// Signed into the protocol-56 DID login transcript (BasisVR ServerUUID).
@@ -116,6 +117,8 @@ pub struct ServerConfig {
     pub basis_user_restriction_mode: BasisUserRestrictionMode,
     pub how_many_duplicate_auth_can_exist: i32,
     pub auth_validation_time_out_miliseconds: i32,
+    pub max_pending_logins_per_address: i32,
+    pub max_pending_logins: i32,
     pub enable_console: bool,
     pub disable_write_unless_admin_persistent_flag: bool,
     pub disable_read_unless_admin_persistent_flag: bool,
@@ -199,6 +202,8 @@ pub struct ServerConfig {
     pub external_links_locked: bool,
     pub avatar_hosting_locked: bool,
     pub video_clips_locked: bool,
+    pub keep_shared_media_on_leave: bool,
+    pub avatar_share_requests_locked: bool,
     pub image_max_resolution_k: u8,
     pub video_clip_max_megabytes: u16,
     pub video_clip_max_per_player: u8,
@@ -227,10 +232,11 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            config_version: 17,
+            config_version: Self::CURRENT_CONFIG_VERSION,
             peer_limit: u16::MAX as i32,
             network_stack_id: String::new(),
             set_port: 4296,
+            port_mapping: true,
             server_name: "Basis Server".to_string(),
             server_motd: String::new(),
             server_uuid: String::new(),
@@ -288,6 +294,8 @@ impl Default for ServerConfig {
             basis_user_restriction_mode: BasisUserRestrictionMode::None,
             how_many_duplicate_auth_can_exist: 2,
             auth_validation_time_out_miliseconds: 9000,
+            max_pending_logins_per_address: 32,
+            max_pending_logins: 4096,
             enable_console: true,
             disable_write_unless_admin_persistent_flag: true,
             disable_read_unless_admin_persistent_flag: false,
@@ -358,6 +366,8 @@ impl Default for ServerConfig {
             external_links_locked: false,
             avatar_hosting_locked: false,
             video_clips_locked: false,
+            keep_shared_media_on_leave: false,
+            avatar_share_requests_locked: false,
             image_max_resolution_k: 4,
             video_clip_max_megabytes: 96,
             video_clip_max_per_player: 3,
@@ -386,7 +396,7 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
-    pub const CURRENT_CONFIG_VERSION: i32 = 17;
+    pub const CURRENT_CONFIG_VERSION: i32 = 20;
     pub const CONFIG_FOLDER_NAME: &'static str = "config";
     pub const LOGS_FOLDER_NAME: &'static str = "logs";
     pub const INITIAL_RESOURCES_FOLDER_NAME: &'static str = "initialresources";
@@ -473,6 +483,13 @@ impl ServerConfig {
         override_field!("PeerLimit", peer_limit, i32);
         override_string!("NetworkStackId", network_stack_id);
         override_field!("SetPort", set_port, u16);
+        override_field!("PortMapping", port_mapping, bool);
+        override_field!(
+            "MaxPendingLoginsPerAddress",
+            max_pending_logins_per_address,
+            i32
+        );
+        override_field!("MaxPendingLogins", max_pending_logins, i32);
         override_string!("ServerName", server_name);
         override_string!("ServerMotd", server_motd);
         override_string!("CompanyName", company_name);
@@ -740,6 +757,12 @@ impl ServerConfig {
         override_field!("ExternalLinksLocked", external_links_locked, bool);
         override_field!("AvatarHostingLocked", avatar_hosting_locked, bool);
         override_field!("VideoClipsLocked", video_clips_locked, bool);
+        override_field!("KeepSharedMediaOnLeave", keep_shared_media_on_leave, bool);
+        override_field!(
+            "AvatarShareRequestsLocked",
+            avatar_share_requests_locked,
+            bool
+        );
         override_field!("ImageMaxResolutionK", image_max_resolution_k, u8);
         override_field!("VideoClipMaxMegabytes", video_clip_max_megabytes, u16);
         override_field!("VideoClipMaxPerPlayer", video_clip_max_per_player, u8);
@@ -859,6 +882,7 @@ impl ServerConfig {
     pub fn set_live_field(&mut self, name: &str, value: &str) -> Result<()> {
         anyhow::ensure!(
             ![
+                "PortMapping",
                 "StorageEnabled",
                 "StorageBackend",
                 "StorageConnectionString",
@@ -1195,6 +1219,33 @@ mod tests {
         let restored: ServerConfig = quick_xml::de::from_str(&xml).unwrap();
         assert_eq!(restored.max_upload_bytes_per_second_per_player, 0);
         assert_eq!(restored.max_scene_relay_megabits_per_second_per_player, 0);
+    }
+
+    #[test]
+    fn v59_configuration_fields_support_xml_and_environment_overrides() {
+        let mut config: ServerConfig = quick_xml::de::from_str("<Configuration/>").unwrap();
+        assert!(config.port_mapping);
+        assert_eq!(config.max_pending_logins_per_address, 32);
+        assert_eq!(config.max_pending_logins, 4096);
+        assert!(!config.keep_shared_media_on_leave);
+        assert!(!config.avatar_share_requests_locked);
+        config
+            .process_environment_overrides_with(|name| match name {
+                "PortMapping" => Ok("false".into()),
+                "MaxPendingLoginsPerAddress" => Ok("12".into()),
+                "MaxPendingLogins" => Ok("1024".into()),
+                "KeepSharedMediaOnLeave" | "AvatarShareRequestsLocked" => Ok("true".into()),
+                _ => Err(env::VarError::NotPresent),
+            })
+            .unwrap();
+        let xml = quick_xml::se::to_string(&config).unwrap();
+        let restored: ServerConfig = quick_xml::de::from_str(&xml).unwrap();
+        assert!(!restored.port_mapping);
+        assert_eq!(restored.max_pending_logins_per_address, 12);
+        assert_eq!(restored.max_pending_logins, 1024);
+        assert!(restored.keep_shared_media_on_leave);
+        assert!(restored.avatar_share_requests_locked);
+        assert!(config.set_live_field("PortMapping", "true").is_err());
     }
 
     #[test]
@@ -1561,7 +1612,7 @@ mod tests {
         let xml = std::fs::read_to_string(&path).unwrap();
         assert!(xml.starts_with("<Configuration>\n"));
         assert!(
-            xml.contains("\n  <ConfigVersion>17</ConfigVersion>\n  <PeerLimit>65535</PeerLimit>\n")
+            xml.contains("\n  <ConfigVersion>20</ConfigVersion>\n  <PeerLimit>65535</PeerLimit>\n")
         );
         assert!(xml.contains(
             "\n  <CompanyName>Basis Unity</CompanyName>\n  <ProductName>Basis Unity</ProductName>\n"

@@ -271,6 +271,30 @@ impl ModerationLists {
         Ok(())
     }
 
+    pub fn whitelist(&self) -> Vec<String> {
+        self.state.read().whitelist.clone()
+    }
+
+    pub fn add_whitelist_many(&self, identities: impl IntoIterator<Item = String>) -> Result<()> {
+        let mut state = self.state.write();
+        let mut values = state.whitelist.clone();
+        for identity in identities {
+            if !identity.trim().is_empty() {
+                let identity = normalize_identity(&identity);
+                if !values.contains(&identity) {
+                    values.push(identity);
+                }
+            }
+        }
+        if values != state.whitelist {
+            if let Some(paths) = &self.paths {
+                write_line_list(&paths.whitelist, &values)?;
+            }
+            state.whitelist = values;
+        }
+        Ok(())
+    }
+
     pub fn add_whitelist(&self, uuid: impl Into<String>) -> Result<()> {
         self.change_list(uuid.into(), true, true).map(|_| ())
     }
@@ -636,6 +660,8 @@ pub struct GlobalState {
     pub external_links_locked: bool,
     pub avatar_hosting_locked: bool,
     pub video_clips_locked: bool,
+    pub keep_shared_media_on_leave: bool,
+    pub avatar_share_requests_locked: bool,
     pub image_max_resolution_k: u8,
     pub video_clip_max_megabytes: u16,
     pub video_clip_max_per_player: u8,
@@ -673,6 +699,8 @@ impl From<&ServerConfig> for GlobalState {
             external_links_locked: config.external_links_locked,
             avatar_hosting_locked: config.avatar_hosting_locked,
             video_clips_locked: config.video_clips_locked,
+            keep_shared_media_on_leave: config.keep_shared_media_on_leave,
+            avatar_share_requests_locked: config.avatar_share_requests_locked,
             image_max_resolution_k: config.image_max_resolution_k.clamp(1, 16),
             video_clip_max_megabytes: config.video_clip_max_megabytes.clamp(16, 1024),
             video_clip_max_per_player: config.video_clip_max_per_player.clamp(1, 16),

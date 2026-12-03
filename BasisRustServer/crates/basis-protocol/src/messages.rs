@@ -562,6 +562,7 @@ pub struct ServerMetaDataMessage {
     pub uplink_delta_enabled: bool,
     pub image_share_egress_megabits_per_second: i32,
     pub image_pickup_range_meters: f32,
+    pub server_uuid: String,
 }
 
 impl BasisSerialize for ServerMetaDataMessage {
@@ -582,6 +583,7 @@ impl BasisSerialize for ServerMetaDataMessage {
         writer.put_u8(u8::from(self.uplink_delta_enabled));
         writer.put_i32(self.image_share_egress_megabits_per_second);
         writer.put_f32(self.image_pickup_range_meters);
+        write_compact_id(writer, &self.server_uuid)?;
         Ok(())
     }
 }
@@ -1619,11 +1621,13 @@ impl BasisDeserialize for PreloadReadyMessage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpawnPreloadedMessage {
     pub loaded_net_id: String,
+    pub swap: u8,
 }
 
 impl BasisSerialize for SpawnPreloadedMessage {
     fn serialize(&self, writer: &mut NetWriter) -> WriteResult<()> {
         writer.put_string(&self.loaded_net_id)?;
+        writer.put_u8(self.swap);
         Ok(())
     }
 }
@@ -1632,6 +1636,11 @@ impl BasisDeserialize for SpawnPreloadedMessage {
     fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
         Ok(Self {
             loaded_net_id: reader.get_string()?,
+            swap: if reader.remaining() > 0 {
+                reader.get_u8()?
+            } else {
+                0
+            },
         })
     }
 }
@@ -2355,6 +2364,11 @@ pub enum AdminRequestMode {
     SetGlobalImageMaxResolution = 103,
     SetGlobalVideoClipMaxSize = 104,
     SetGlobalVideoClipMaxPerPlayer = 105,
+    GetAllowlist = 106,
+    AllowlistResult = 107,
+    AddAllowlistEveryone = 108,
+    GlobalToggleKeepSharedMediaOnLeave = 109,
+    GlobalToggleAvatarShareRequests = 110,
     Unknown = 255,
 }
 
@@ -2486,6 +2500,11 @@ impl From<u8> for AdminRequestMode {
             103 => Self::SetGlobalImageMaxResolution,
             104 => Self::SetGlobalVideoClipMaxSize,
             105 => Self::SetGlobalVideoClipMaxPerPlayer,
+            106 => Self::GetAllowlist,
+            107 => Self::AllowlistResult,
+            108 => Self::AddAllowlistEveryone,
+            109 => Self::GlobalToggleKeepSharedMediaOnLeave,
+            110 => Self::GlobalToggleAvatarShareRequests,
             _ => Self::Unknown,
         }
     }
@@ -3269,6 +3288,7 @@ mod tests {
             uplink_delta_enabled: false,
             image_share_egress_megabits_per_second: 0,
             image_pickup_range_meters: 0.0,
+            server_uuid: "00000000-0000-0000-0000-000000000001".into(),
         };
         let mut writer = NetWriter::new();
         message.serialize(&mut writer).unwrap();
@@ -3466,7 +3486,7 @@ mod admin_parity_tests {
 
     #[test]
     fn admin_mode_ids_cover_pinned_basisvr_catalog() {
-        for id in 0..=105 {
+        for id in 0..=110 {
             assert_ne!(AdminRequestMode::from(id), AdminRequestMode::Unknown);
             assert_eq!(AdminRequestMode::from(id) as u8, id);
         }
@@ -3487,7 +3507,15 @@ mod admin_parity_tests {
         assert_eq!(AdminRequestMode::SetGlobalImageMaxResolution as u8, 103);
         assert_eq!(AdminRequestMode::SetGlobalVideoClipMaxSize as u8, 104);
         assert_eq!(AdminRequestMode::SetGlobalVideoClipMaxPerPlayer as u8, 105);
-        assert_eq!(AdminRequestMode::from(106), AdminRequestMode::Unknown);
+        assert_eq!(AdminRequestMode::GetAllowlist as u8, 106);
+        assert_eq!(AdminRequestMode::AllowlistResult as u8, 107);
+        assert_eq!(AdminRequestMode::AddAllowlistEveryone as u8, 108);
+        assert_eq!(
+            AdminRequestMode::GlobalToggleKeepSharedMediaOnLeave as u8,
+            109
+        );
+        assert_eq!(AdminRequestMode::GlobalToggleAvatarShareRequests as u8, 110);
+        assert_eq!(AdminRequestMode::from(111), AdminRequestMode::Unknown);
         assert_eq!(
             AdminPermissionQueryKind::try_from(0),
             Ok(AdminPermissionQueryKind::Node)

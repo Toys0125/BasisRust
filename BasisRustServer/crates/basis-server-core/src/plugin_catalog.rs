@@ -1,15 +1,21 @@
 //! Built-in server plugins share one discovery catalog.
 use basis_protocol::{
-    avatar_host, channels,
+    channels, content_keys,
     messages::{BasisMessageDescriptor, BasisMessageSupply},
     screen_share,
 };
 
 pub(crate) fn add_descriptors(supply: &mut BasisMessageSupply) {
     for (id, name) in [
-        (avatar_host::MESSAGE_ID, avatar_host::MESSAGE_NAME),
+        #[cfg(feature = "avatar-hosting")]
+        (
+            basis_protocol::avatar_host::MESSAGE_ID,
+            basis_protocol::avatar_host::MESSAGE_NAME,
+        ),
         (screen_share::CONTROL_ID, screen_share::CONTROL_MESSAGE),
         (screen_share::MEDIA_ID, screen_share::MEDIA_MESSAGE),
+        (content_keys::MESSAGE_ID, content_keys::MESSAGE_NAME),
+        (crate::predownload::ID, crate::predownload::NAME),
     ] {
         supply.descriptors.push(BasisMessageDescriptor {
             id,
@@ -30,6 +36,11 @@ mod tests {
         add_descriptors(&mut supply);
         let mut ids = std::collections::HashSet::new();
         assert!(supply.descriptors.iter().all(|d| ids.insert(d.id)));
+        assert_eq!(
+            ids.contains(&basis_protocol::avatar_host::MESSAGE_ID),
+            cfg!(feature = "avatar-hosting")
+        );
+        assert!(ids.contains(&content_keys::MESSAGE_ID));
         for descriptor in supply.descriptors.iter().filter(|d| d.id >= 64) {
             assert_eq!(descriptor.channel, channels::PLUGIN_RELIABLE);
             assert_eq!(descriptor.flags, 1);

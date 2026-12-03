@@ -198,7 +198,12 @@
     "GlobalToggleVideoClips",
     "SetGlobalImageMaxResolution",
     "SetGlobalVideoClipMaxSize",
-    "SetGlobalVideoClipMaxPerPlayer"
+    "SetGlobalVideoClipMaxPerPlayer",
+    "GetAllowlist",
+    "AllowlistResult",
+    "AddAllowlistEveryone",
+    "GlobalToggleKeepSharedMediaOnLeave",
+    "GlobalToggleAvatarShareRequests"
   ],
   "required_permissions": {
     "AddAllowlist": "basis.moderation.whitelist",
@@ -280,6 +285,11 @@
     "SetGlobalImageMaxResolution": "basis.moderation.globallock",
     "SetGlobalVideoClipMaxSize": "basis.moderation.globallock",
     "SetGlobalVideoClipMaxPerPlayer": "basis.moderation.globallock",
+    "GetAllowlist": "basis.moderation.whitelist",
+    "AllowlistResult": null,
+    "AddAllowlistEveryone": "basis.moderation.whitelist",
+    "GlobalToggleKeepSharedMediaOnLeave": "basis.moderation.globallock",
+    "GlobalToggleAvatarShareRequests": "basis.moderation.globallock",
     "GlobalToggleContentRemoval": "basis.moderation.globallock",
     "GlobalToggleExternalLinks": "basis.moderation.globallock"
   },

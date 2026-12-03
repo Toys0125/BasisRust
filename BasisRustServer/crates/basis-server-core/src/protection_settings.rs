@@ -164,10 +164,12 @@ pub(crate) fn apply(config: &mut ServerConfig, changes: Vec<(String, f64)>) {
 mod tests {
     use super::*;
     #[test]
-    fn v57_lock_state_appends_hosting_video_and_limits_in_upstream_order() {
+    fn v59_lock_state_appends_hosting_video_limits_and_new_flags_in_upstream_order() {
         let config = ServerConfig {
             avatar_hosting_locked: true,
             video_clips_locked: true,
+            keep_shared_media_on_leave: true,
+            avatar_share_requests_locked: true,
             image_max_resolution_k: 8,
             video_clip_max_megabytes: 512,
             video_clip_max_per_player: 7,
@@ -175,9 +177,9 @@ mod tests {
         };
         let state = basis_server_admin::GlobalState::from(&config);
         let payload = crate::encode_lock_state_payload(&state);
-        assert_eq!(payload.len(), 29);
+        assert_eq!(payload.len(), 31);
         assert_eq!(payload[0], AdminRequestMode::GlobalGetLockState as u8);
-        assert_eq!(&payload[23..], &[1, 1, 8, 0, 2, 7]);
+        assert_eq!(&payload[23..], &[1, 1, 8, 0, 2, 7, 1, 1]);
         let mut outside = config;
         outside.image_max_resolution_k = 0;
         outside.video_clip_max_megabytes = 0;
@@ -193,6 +195,8 @@ mod tests {
         for mode in [
             AdminRequestMode::GlobalToggleAvatarHosting,
             AdminRequestMode::GlobalToggleVideoClips,
+            AdminRequestMode::GlobalToggleKeepSharedMediaOnLeave,
+            AdminRequestMode::GlobalToggleAvatarShareRequests,
             AdminRequestMode::SetGlobalImageMaxResolution,
             AdminRequestMode::SetGlobalVideoClipMaxSize,
             AdminRequestMode::SetGlobalVideoClipMaxPerPlayer,

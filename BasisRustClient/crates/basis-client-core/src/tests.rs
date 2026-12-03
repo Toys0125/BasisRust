@@ -928,7 +928,7 @@ fn connection_payload_starts_with_v57_application_auth_key_and_ready() {
     let config = Config::default();
     let ready = ready_message(&config, [0.0, 0.0, 0.0]).unwrap();
     let payload = build_connection_payload(&config, &ready, &[7; 32]).unwrap();
-    assert_eq!(SERVER_VERSION, 57);
+    assert_eq!(SERVER_VERSION, 59);
     assert_eq!(&payload[0..2], &SERVER_VERSION.to_le_bytes());
     assert_eq!(payload[2], 1);
     let auth_len = u16::from_le_bytes([payload[3], payload[4]]) as usize;

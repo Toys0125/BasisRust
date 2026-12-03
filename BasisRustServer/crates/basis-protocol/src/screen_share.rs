@@ -26,6 +26,17 @@ pub const ANNOUNCE: u8 = 12;
 pub const ENDED: u8 = 13;
 pub const VIEWERS: u8 = 16;
 pub const POLICY: u8 = 17;
+pub const CONGESTION: u8 = 18;
+pub const REORDER_FRAMES: usize = 64;
+pub const VIDEO_LANES: [u8; 3] = [
+    crate::channels::PLUGIN_RELIABLE,
+    crate::channels::PLUGIN_SEQUENCED,
+    crate::channels::PLUGIN_UNRELIABLE,
+];
+pub const AUDIO_CHANNEL: u8 = crate::channels::PLUGIN_UNRELIABLE;
+pub fn video_lane(index: u16) -> u8 {
+    VIDEO_LANES[usize::from(index) % VIDEO_LANES.len()]
+}
 pub const REFUSED_NO_PERMISSION: u8 = 1;
 pub const REFUSED_TOO_MANY: u8 = 2;
 pub const REFUSED_INVALID: u8 = 3;
