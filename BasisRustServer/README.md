@@ -55,9 +55,10 @@ it does not advertise upstream protection knobs with no matching implementation.
 Initial settings and later coalesced updates go only to capability-enabled editors
 with configuration permission. Screen lock enforcement proceeds even if saving the
 configuration fails; disabling file support avoids persistence entirely.
-The headless client connects with the new protocol but does not generate screen
-or video media workloads. Validation uses Rust wire vectors and UDP loopback tests;
-a live Unity client interoperability run has not been performed.
+The opt-in headless `media-load-client` example generates video-cache and live
+screen-share transport workloads; see `docs/performance/media-workload.txt` for
+the 500-client matrix. It checks encoded bytes and complete reassembly without
+playback or rendering. A live Unity client interoperability run has not been performed.
 
 ## Run
 

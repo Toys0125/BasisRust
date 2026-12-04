@@ -244,10 +244,15 @@ fn shared_receiver_process_raw(client: &BasisClient, bytes: &[u8]) -> bool {
                     channel,
                     basis_protocol::channels::SCENE | basis_protocol::channels::DIRECT_SCENE_SERVER
                 ) && client.image_benchmark.is_some())
+                || (matches!(channel,
+                    basis_protocol::channels::SCENE | basis_protocol::channels::DIRECT_SCENE_SERVER
+                        | basis_protocol::channels::PLUGIN_RELIABLE | basis_protocol::channels::PLUGIN_SEQUENCED
+                        | basis_protocol::channels::PLUGIN_UNRELIABLE
+                ) && client.media_benchmark.is_some())
             {
                 // Do not mark this here: handle_channeled must see a new packet to apply it.
                 // Assignment replies update per-client state, and reliable scene/cache payloads
-                // feed only the explicitly enabled scene/image observers. All other reliable
+                // feed the explicitly enabled scene/image/media observers. All other reliable
                 // load-sink traffic needs the receive window and ACK bookkeeping only.
                 true
             } else {

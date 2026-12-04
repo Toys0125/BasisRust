@@ -1,0 +1,70 @@
+Media fanout transport benchmark
+
+Run from the repository root. The media-load-client example is opt-in: regular
+clients have no media workload or media timestamps enabled.
+
+Workloads
+  clip: BasisMediaClipShare registration, private server-addressed Offer/upload,
+    bounded Offer admission retries, Held confirmation, CacheOffer, CacheRequest, and
+    bounded missing-chunk Need retries. Each source uploads one complete MP4.
+    This measures whole-file cache distribution, not video playback startup.
+  live: subscribe to screen-share control/media, START each source, WATCH every
+    other source from every client, and wait for each source to report all viewers.
+    Cycle a real VP8 IVF fixture at 30 fps, GOP 30, using the production striped
+    ReliableUnordered media transport. Keyframe requests and congestion are counted;
+    the prerecorded encoder keeps its fixed GOP. Run 60 seconds plus 10 seconds drain.
+
+Every share has clients-1 receivers, including other sharers: 500 clients and
+250 shares means 124,750 source/viewer pairs. Each received chunk is compared
+against its encoded source bytes. Per-frame/per-file bitmaps count unique chunks,
+complete deliveries and pair coverage; duplicate replay cannot inflate completion.
+One received clip and the first source's received live frames are saved for decode
+verification. There is no 500-way decode, Unity playback, rendering, or audio.
+
+Latency uses the same process monotonic clock at source enqueue and complete
+receiver reassembly. For clip mode this includes upload, cache admission, control
+request, replay and reassembly. First requests poll at 100 ms, missing chunks retry
+every 5 seconds. Live latency includes sender queue, server transport and receiver
+reassembly. Quantiles have 1 ms bins and an explicit 180-second overflow bin.
+Latency is conditional on completion: always read it alongside delivery coverage.
+
+Live acceptance requires at least 95% of nominal frames from EACH source, and 99% of
+submitted frame/viewer deliveries for EACH source/viewer pair, all clients
+connected, and zero integrity, malformed, refusal, self-relay or send errors.
+Clip acceptance requires all source/viewer files complete and all uploads Held,
+with the same error and population checks. Explicit missing-chunk replay duplicates
+are recorded separately, not treated as extra deliveries or corruption.
+
+The runner changes only isolated server configuration: unlock media, permit 250
+simultaneous live shares, remove per-stream egress and cache replay rate caps, and
+disable generic upload/scene rate caps. Production queue, cache-delivery, reliable
+window, and replay-pump bounds remain intact. Cache storage stays bounded at 1 GiB;
+server/client processes each have a 4 GiB RSS guard. Source reliable queues are
+bounded and skipped live frames explicitly reduce source coverage. Memory for
+completion bitmaps is bounded by the maximum 60-second window and 500 clients.
+
+At approximately 2 Mbps/source, nominal fanout demand is 0.998, 4.99, 49.9 and
+249.5 Gbps for 1, 5, 50 and 250 shares. These localhost, shared-host tests include
+both the server and all clients competing for CPU. They are not WAN tests or a
+measurement of server-only capacity. Run one case at a time, without builds.
+
+Build
+  cargo build --locked --release --manifest-path BasisRustServer/Cargo.toml --bin basis-server-console
+  cargo build --locked --release --manifest-path BasisRustClient/Cargo.toml --example media-load-client
+
+Generate deterministic source recipes (ffmpeg/lib versions can change the bytes)
+  mkdir -p captures/media-fixtures
+  ffmpeg -y -f lavfi -i testsrc2=size=1280x720:rate=30 -t 1 -c:v libx264 -preset veryfast -tune zerolatency -b:v 2M -maxrate 2M -bufsize 2M -g 30 -bf 0 -pix_fmt yuv420p -movflags +faststart -threads 2 captures/media-fixtures/clip.mp4
+  ffmpeg -y -f lavfi -i testsrc2=size=1280x720:rate=30 -t 3 -c:v libvpx -deadline realtime -cpu-used 6 -b:v 2M -minrate 2M -maxrate 2M -bufsize 2M -g 30 -lag-in-frames 0 -auto-alt-ref 0 -pix_fmt yuv420p -threads 2 -f ivf captures/media-fixtures/live.ivf
+
+Run
+  python3 scripts/perf/run-media-workload.py --output captures/media-matrix --clip captures/media-fixtures/clip.mp4 --live captures/media-fixtures/live.ivf
+  # Small preflight: append --clients 4 --shares 1 2 --window-seconds 3 --timeout-seconds 20
+  # Override --server and --client when using a shared target directory or frozen binaries.
+
+Each case records input/binary/config hashes, exact commands, effective server
+configuration, health, CPU/RSS samples, JSONL workload counters, latency and errors.
+The matrix saves the source revision and dirty patch including new source files.
+Setup, runtime/guard and capacity failures are distinct; failures do not skip
+later cases. Clip delivery is bounded to 180 seconds. Results from a single run
+are observations; repeat matched workloads before attributing small differences.

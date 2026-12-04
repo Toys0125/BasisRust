@@ -60,7 +60,7 @@ pub async fn run(
     worker_threads: usize,
     start_console: impl FnOnce() -> mpsc::UnboundedReceiver<ConsoleCommand>,
 ) -> Result<()> {
-    run_internal(args, worker_threads, start_console, None).await
+    run_internal(args, worker_threads, start_console, None, None).await
 }
 
 pub async fn run_image_benchmark(
@@ -78,7 +78,28 @@ pub async fn run_image_benchmark(
         no_movement: true,
         ..ClientOptions::default()
     };
-    run_internal(args, worker_threads, || rx, Some(options)).await
+    run_internal(args, worker_threads, || rx, Some(options), None).await
+}
+
+pub async fn run_media_benchmark(
+    options: crate::media_benchmark::MediaBenchmarkOptions,
+    worker_threads: usize,
+) -> Result<()> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    drop(tx);
+    let args = ClientOptions {
+        config: options.config_path.clone(),
+        ip: Some(options.ip.clone()),
+        port: Some(options.port),
+        clients: Some(options.clients),
+        no_reconnect: true,
+        no_movement: true,
+        connect_batch_size: 25,
+        connect_batch_delay_ms: 250,
+        connect_timeout_ms: 60000,
+        ..ClientOptions::default()
+    };
+    run_internal(args, worker_threads, || rx, None, Some(options)).await
 }
 
 async fn run_internal(
@@ -86,6 +107,7 @@ async fn run_internal(
     worker_threads: usize,
     start_console: impl FnOnce() -> mpsc::UnboundedReceiver<ConsoleCommand>,
     image_options: Option<crate::image_benchmark::ImageBenchmarkOptions>,
+    media_options: Option<crate::media_benchmark::MediaBenchmarkOptions>,
 ) -> Result<()> {
     anyhow::ensure!(
         args.unity_frame_rate > 0,
@@ -168,6 +190,9 @@ async fn run_internal(
             args.clients.unwrap_or(config.client_count),
         ))
     });
+    config.media_benchmark = media_options
+        .map(crate::media_benchmark::MediaBenchmarkSession::new)
+        .transpose()?;
     config.image_benchmark = image_options
         .map(crate::image_benchmark::ImageBenchmarkSession::new)
         .transpose()?;
@@ -428,6 +453,14 @@ async fn run_internal(
         None
     };
 
+    let media_task = config.media_benchmark.clone().map(|session| {
+        tokio::spawn(crate::media_benchmark::run_workload(
+            managed_clients.clone(),
+            session,
+            shutdown.clone(),
+        ))
+    });
+
     if !args.no_reconnect && !shutdown.load(Ordering::Relaxed) {
         tokio::spawn(failure_reconnect_loop(
             managed_clients.clone(),
@@ -656,6 +689,13 @@ async fn run_internal(
         (&args.observe_persistence_csv, &config.persistence_session)
     {
         shutdown_result = shutdown_result.and(session.write_csv(path));
+    }
+    if let Some(task) = media_task {
+        shutdown_result = shutdown_result.and(
+            task.await
+                .context("media benchmark worker failed")
+                .and_then(|result| result),
+        );
     }
     if let Some(task) = image_task {
         let image_result = task

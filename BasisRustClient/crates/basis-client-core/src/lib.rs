@@ -7,6 +7,7 @@ mod config;
 mod diagnostics;
 mod identity;
 mod image_benchmark;
+mod media_benchmark;
 mod net;
 mod observer;
 mod observer_sequence;
@@ -31,3 +32,6 @@ pub use config::{ClientOptions, Config};
 pub use image_benchmark::ImageBenchmarkOptions;
 pub use runtime::run_image_benchmark;
 pub use runtime::{run, ConsoleCommand};
+
+pub use media_benchmark::MediaBenchmarkOptions;
+pub use runtime::run_media_benchmark;

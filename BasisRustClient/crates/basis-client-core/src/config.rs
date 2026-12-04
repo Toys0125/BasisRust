@@ -182,6 +182,8 @@ pub struct Config {
     pub(crate) scene_session: Option<Arc<crate::scene::SceneSession>>,
     #[serde(skip)]
     pub(crate) image_benchmark: Option<Arc<crate::image_benchmark::ImageBenchmarkSession>>,
+    #[serde(skip)]
+    pub(crate) media_benchmark: Option<Arc<crate::media_benchmark::MediaBenchmarkSession>>,
 }
 
 impl std::fmt::Debug for Config {
@@ -295,6 +297,7 @@ impl Default for Config {
             additional_avatar_bytes: 0,
             scene_session: None,
             image_benchmark: None,
+            media_benchmark: None,
         }
     }
 }
@@ -407,6 +410,7 @@ impl Config {
             additional_avatar_bytes: 0,
             scene_session: None,
             image_benchmark: None,
+            media_benchmark: None,
         }
     }
 

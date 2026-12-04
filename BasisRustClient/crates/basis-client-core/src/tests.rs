@@ -689,6 +689,7 @@ async fn test_client_with_voice_diagnostics(
         scene_session: None,
         persistence_session: None,
         image_benchmark: None,
+        media_benchmark: None,
         image_network_id: AtomicU16::new(u16::MAX),
         packet_diagnostics: PacketDiagnostics::default(),
         avatar_diagnostics: None,
@@ -4274,4 +4275,35 @@ fn persistence_xml_options_round_trip_and_strict_validation() {
         assert!(Config::from_xml(&format!("<Configuration><PersistenceUploadIntervalSeconds>{value}</PersistenceUploadIntervalSeconds></Configuration>"),path,true).is_err());
     }
     assert!(!Config::default().persistence_upload_enabled);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shared_receive_forwards_media_channels_only_for_opt_in_benchmark() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut client = test_client(1, server.local_addr().unwrap()).await;
+    let dir = std::env::temp_dir().join(format!("basis-shared-media-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fixture = dir.join("clip.mp4");
+    std::fs::write(&fixture, [1, 2, 3]).unwrap();
+    let session = crate::media_benchmark::MediaBenchmarkSession::new(crate::media_benchmark::MediaBenchmarkOptions {
+        config_path: Default::default(), ip: "127.0.0.1".into(), port: 4296,
+        clients: 4, shares: 1, mode: "clip".into(), fixture,
+        output: dir.join("events.jsonl"), start_file: dir.join("start"),
+        window_seconds: 3, timeout_seconds: 10,
+    }).unwrap();
+    for channel in [channels::SCENE, channels::DIRECT_SCENE_SERVER, channels::PLUGIN_RELIABLE, channels::PLUGIN_SEQUENCED, channels::PLUGIN_UNRELIABLE] {
+        let mut wire = vec![PacketProperty::Channeled as u8, 0, 0, DeliveryMethod::channel_id(channel, DeliveryMethod::ReliableUnordered)];
+        wire.extend([65, 0, 17, 0]);
+        let mut merged = vec![PacketProperty::Merged as u8];
+        merged.extend((wire.len() as u16).to_le_bytes());
+        merged.extend(&wire);
+        Arc::get_mut(&mut client).unwrap().media_benchmark = Some(session.clone());
+        assert_eq!(shared_receiver_process_merged(&client, -1, &merged), vec![wire.as_slice()]);
+        // Forwarded packets must still be new when normal dispatch applies them.
+        assert!(client.reliable_receive_state().unwrap().mark_new(wire[3], 0));
+        Arc::get_mut(&mut client).unwrap().media_benchmark = None;
+        assert!(shared_receiver_process_merged(&client, -1, &merged).is_empty());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

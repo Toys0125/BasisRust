@@ -113,6 +113,7 @@ pub(crate) struct BasisClient {
     pub(crate) scene_session: Option<Arc<crate::scene::SceneSession>>,
     pub(crate) persistence_session: Option<Arc<crate::persistence::PersistenceSession>>,
     pub(crate) image_benchmark: Option<Arc<crate::image_benchmark::ImageBenchmarkSession>>,
+    pub(crate) media_benchmark: Option<Arc<crate::media_benchmark::MediaBenchmarkSession>>,
     pub(crate) image_network_id: AtomicU16,
     pub(crate) packet_diagnostics: PacketDiagnostics,
     pub(crate) avatar_diagnostics: Option<Arc<ClientAvatarDiagnostics>>,
@@ -178,6 +179,13 @@ impl std::fmt::Debug for BasisClient {
 
 impl BasisClient {
     fn observe_image_network_id(&self, message: ServerNetIdMessage) {
+        if let Some(session) = &self.media_benchmark {
+            session.note_net_id(
+                self.index,
+                &message.net_id_message.player_id,
+                message.ushort_unique_id_message.unique_id_ushort,
+            );
+        }
         if message.net_id_message.player_id != crate::image_benchmark::IMAGE_MANAGER_IDENTIFIER {
             return;
         }
@@ -243,6 +251,7 @@ impl BasisClient {
             scene_session: (index == 0).then(|| config.scene_session.clone()).flatten(),
             persistence_session: config.persistence_session.clone(),
             image_benchmark: config.image_benchmark.clone(),
+            media_benchmark: config.media_benchmark.clone(),
             image_network_id: AtomicU16::new(u16::MAX),
             packet_diagnostics: PacketDiagnostics::default(),
             avatar_diagnostics: ClientAvatarDiagnostics::enabled_from_env()
@@ -553,11 +562,28 @@ impl BasisClient {
     }
 
     pub(crate) async fn send_reliable_ordered(&self, channel: u8, payload: &[u8]) -> Result<()> {
+        self.send_reliable_message(channel, payload, DeliveryMethod::ReliableOrdered)
+            .await
+    }
+
+    pub(crate) async fn send_reliable_message(
+        &self,
+        channel: u8,
+        payload: &[u8],
+        delivery: DeliveryMethod,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            matches!(
+                delivery,
+                DeliveryMethod::ReliableOrdered | DeliveryMethod::ReliableUnordered
+            ),
+            "unsupported reliable delivery method"
+        );
         if !self.connected.load(Ordering::Relaxed) {
             return Ok(());
         }
 
-        let channel_id = DeliveryMethod::channel_id(channel, DeliveryMethod::ReliableOrdered);
+        let channel_id = DeliveryMethod::channel_id(channel, delivery);
         let mut packets = Vec::new();
         if payload.len() + LITENETLIB_CHANNELED_HEADER_SIZE <= LITENETLIB_INITIAL_MTU {
             let mut packet = Vec::with_capacity(LITENETLIB_CHANNELED_HEADER_SIZE + payload.len());
@@ -941,6 +967,9 @@ impl BasisClient {
     }
 
     pub(crate) async fn observe_avatar_channel(&self, channel: u8, payload: &[u8]) {
+        if let Some(session) = &self.media_benchmark {
+            session.observe(self.index, channel, payload);
+        }
         if matches!(channel, channels::SCENE | channels::DIRECT_SCENE_SERVER) {
             let image_network_id = self.image_network_id.load(Ordering::Acquire);
             if let (Some(session), true) = (&self.image_benchmark, image_network_id != u16::MAX) {
@@ -1099,6 +1128,10 @@ impl BasisClient {
             }
         }
         let payload = assembled.as_deref().unwrap_or(packet_payload);
+
+        if let Some(session) = &self.media_benchmark {
+            session.observe(self.index, channel, payload);
+        }
 
         // Count reliable voice only after its transport sequence has passed the
         // existing duplicate/window checks. Unreliable receive paths are counted
