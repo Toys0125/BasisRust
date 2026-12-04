@@ -232,7 +232,17 @@ impl VoiceDiagnostics {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn receive(&self, channel: u8, payload: &[u8]) {
+        self.receive_with_timestamp(channel, payload, &mut None);
+    }
+
+    pub(super) fn receive_with_timestamp(
+        &self,
+        channel: u8,
+        payload: &[u8],
+        received_at: &mut Option<std::time::Instant>,
+    ) {
         if !matches!(
             channel,
             channels::VOICE | channels::VOICE_LARGE | channels::SHOUT_VOICE
@@ -277,7 +287,11 @@ impl VoiceDiagnostics {
                 .expect("voice sequence tracker mutex poisoned")
                 .entry(peer)
                 .or_default()
-                .receive(sequence, duration as u8, std::time::Instant::now());
+                .receive(
+                    sequence,
+                    duration as u8,
+                    *received_at.get_or_insert_with(std::time::Instant::now),
+                );
         }
         if let Some(observer) = &self.observer {
             observer
@@ -288,9 +302,16 @@ impl VoiceDiagnostics {
                     sequence,
                     opus,
                     duration as u8,
-                    std::time::Instant::now(),
+                    *received_at.get_or_insert_with(std::time::Instant::now),
                 );
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observer_time_for_test(&self, peer: u16) -> Option<(std::time::Instant, u64)> {
+        let observer = self.observer.as_ref()?.lock().unwrap();
+        let peer = observer.peers.get(&peer)?;
+        Some((peer.last?.1, peer.max_gap_us))
     }
 
     #[cfg(test)]

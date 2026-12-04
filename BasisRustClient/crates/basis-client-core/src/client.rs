@@ -641,6 +641,18 @@ impl BasisClient {
     }
 
     pub(crate) async fn handle_packet(&self, bytes: &[u8]) -> Result<()> {
+        let mut voice_received_at = None;
+        self.handle_packet_with_timestamp(bytes, &mut voice_received_at)
+            .await
+    }
+
+    // Lazily timestamp the first voice frame, then reuse it for the remaining
+    // frames in this transport datagram. Non-voice traffic needs no extra clock read.
+    pub(crate) async fn handle_packet_with_timestamp(
+        &self,
+        bytes: &[u8],
+        voice_received_at: &mut Option<std::time::Instant>,
+    ) -> Result<()> {
         let packet = match parse_packet(bytes) {
             Some(packet) => packet,
             None => {
@@ -763,6 +775,7 @@ impl BasisClient {
                         packet.sequence.unwrap_or(0),
                         packet.payload,
                         bytes[0] & 0x80 != 0,
+                        voice_received_at,
                     )
                     .await?;
                 }
@@ -770,7 +783,7 @@ impl BasisClient {
             PacketProperty::Unreliable => {
                 if let (Some(channel), Some(payload)) = (bytes.get(1).copied(), bytes.get(2..)) {
                     if let Some(diagnostics) = &self.voice_diagnostics {
-                        diagnostics.receive(channel, payload);
+                        diagnostics.receive_with_timestamp(channel, payload, voice_received_at);
                     }
                     self.observe_avatar_channel(channel, payload).await;
                 }
@@ -802,10 +815,11 @@ impl BasisClient {
                     // the CompactMerged arm. Anything else (Channeled/Ack for
                     // the ACK window, Ping, ...) keeps the recursive path.
                     if entry.len() >= 2 && entry[0] & 0x1f == PacketProperty::Unreliable as u8 {
-                        self.handle_unreliable_entry(entry[1], &entry[2..]).await;
+                        self.handle_unreliable_entry(entry[1], &entry[2..], voice_received_at)
+                            .await;
                         continue;
                     }
-                    Box::pin(self.handle_packet(entry)).await?;
+                    Box::pin(self.handle_packet_with_timestamp(entry, voice_received_at)).await?;
                 }
                 if pos != bytes.len() {
                     self.packet_diagnostics
@@ -873,7 +887,8 @@ impl BasisClient {
                                 .record(self.index, DropReason::InvalidMerged);
                             return Ok(());
                         }
-                        Box::pin(self.handle_packet(payload)).await?;
+                        Box::pin(self.handle_packet_with_timestamp(payload, voice_received_at))
+                            .await?;
                     } else {
                         // Zero-alloc dispatch: the entry is already
                         // length-validated above, which is everything
@@ -881,7 +896,8 @@ impl BasisClient {
                         // packet, so run the direct entry dispatch instead
                         // of synthesizing header bytes (one alloc + memcpy
                         // + re-parse + Box::pin per entry).
-                        self.handle_unreliable_entry(channel, payload).await;
+                        self.handle_unreliable_entry(channel, payload, voice_received_at)
+                            .await;
                     }
                 }
             }
@@ -906,7 +922,12 @@ impl BasisClient {
     /// Unreliable body, without re-entering `handle_packet` (no re-parse,
     /// no Box::pin per entry).
     #[inline]
-    async fn handle_unreliable_entry(&self, channel: u8, payload: &[u8]) {
+    async fn handle_unreliable_entry(
+        &self,
+        channel: u8,
+        payload: &[u8],
+        voice_received_at: &mut Option<std::time::Instant>,
+    ) {
         trace!(
             "client {} received {:?}",
             self.index,
@@ -914,7 +935,7 @@ impl BasisClient {
         );
         self.note_received_packet();
         if let Some(diagnostics) = &self.voice_diagnostics {
-            diagnostics.receive(channel, payload);
+            diagnostics.receive_with_timestamp(channel, payload, voice_received_at);
         }
         self.observe_avatar_channel(channel, payload).await;
     }
@@ -1008,7 +1029,7 @@ impl BasisClient {
         sequence: u16,
         payload: &[u8],
     ) -> Result<()> {
-        self.handle_channeled_packet(channel_id, sequence, payload, false)
+        self.handle_channeled_packet(channel_id, sequence, payload, false, &mut None)
             .await
     }
 
@@ -1018,6 +1039,7 @@ impl BasisClient {
         sequence: u16,
         packet_payload: &[u8],
         fragmented: bool,
+        voice_received_at: &mut Option<std::time::Instant>,
     ) -> Result<()> {
         let channel = channel_id / 4;
         let delivery = DeliveryMethod::from_channel_id(channel_id);
@@ -1082,7 +1104,7 @@ impl BasisClient {
         // existing duplicate/window checks. Unreliable receive paths are counted
         // at their dispatch points because they have no transport deduplication.
         if let Some(diagnostics) = &self.voice_diagnostics {
-            diagnostics.receive(channel, payload);
+            diagnostics.receive_with_timestamp(channel, payload, voice_received_at);
         }
 
         if matches!(channel, channels::SCENE | channels::DIRECT_SCENE_SERVER) {

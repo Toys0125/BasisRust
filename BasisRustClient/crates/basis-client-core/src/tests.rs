@@ -800,7 +800,19 @@ async fn reliable_voice_diagnostics_skip_duplicates_on_direct_merged_and_compact
             }
         };
 
-        client.handle_packet(&ingress).await.unwrap();
+        let stamp = std::time::Instant::now() - Duration::from_secs(3)
+            + Duration::from_millis(index as u64 * 20);
+        client
+            .handle_packet_with_timestamp(&ingress, &mut Some(stamp))
+            .await
+            .unwrap();
+        let before_replay = client
+            .voice_diagnostics
+            .as_ref()
+            .unwrap()
+            .observer_time_for_test(7)
+            .unwrap();
+        assert_eq!(before_replay.0, stamp);
         assert_eq!(
             client
                 .voice_diagnostics
@@ -818,7 +830,19 @@ async fn reliable_voice_diagnostics_skip_duplicates_on_direct_merged_and_compact
             .unwrap()
             .take_dirty_channels();
         client.ack_pending.store(false, Ordering::Relaxed);
-        client.handle_packet(&ingress).await.unwrap();
+        client
+            .handle_packet_with_timestamp(&ingress, &mut Some(stamp + Duration::from_secs(1)))
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .voice_diagnostics
+                .as_ref()
+                .unwrap()
+                .observer_time_for_test(7)
+                .unwrap(),
+            before_replay
+        );
         assert!(client.ack_pending.load(Ordering::Relaxed));
         assert_eq!(
             client
@@ -835,6 +859,65 @@ async fn reliable_voice_diagnostics_skip_duplicates_on_direct_merged_and_compact
                 .receive_counts_for_test(7),
             (index as u64 + 1, 0),
             "transport retransmission should not be counted as another voice receive"
+        );
+    }
+}
+
+#[tokio::test]
+async fn voice_frames_share_one_lazy_timestamp_per_transport_datagram() {
+    use crate::voice_diagnostics::WindowActiveTestGuard;
+    let _window = WindowActiveTestGuard::new(true);
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = test_client_with_voice_diagnostics(0, server.local_addr().unwrap(), true).await;
+    let mut stamp = None;
+    client
+        .handle_packet_with_timestamp(
+            &[PacketProperty::Unreliable as u8, channels::AVATAR],
+            &mut stamp,
+        )
+        .await
+        .unwrap();
+    assert!(
+        stamp.is_none(),
+        "non-voice traffic must not request a voice timestamp"
+    );
+    let mut total = 0;
+    for format in 0..3 {
+        let peer = 7 + format;
+        let frames = if format == 0 { 1 } else { 2 };
+        let mut ingress = match format {
+            0 => Vec::new(),
+            1 => vec![PacketProperty::Merged as u8],
+            _ => vec![PacketProperty::CompactMerged as u8],
+        };
+        for sequence in 1..=frames {
+            let payload = [peer, sequence, 0, 0xf8, 0];
+            let mut raw = vec![PacketProperty::Unreliable as u8, channels::VOICE];
+            raw.extend_from_slice(&payload);
+            match format {
+                0 => ingress.extend_from_slice(&raw),
+                1 => {
+                    ingress.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+                    ingress.extend_from_slice(&raw);
+                }
+                _ => {
+                    ingress.extend_from_slice(&[channels::VOICE, payload.len() as u8]);
+                    ingress.extend_from_slice(&payload);
+                }
+            }
+        }
+        let mut stamp = None;
+        client
+            .handle_packet_with_timestamp(&ingress, &mut stamp)
+            .await
+            .unwrap();
+        let diagnostics = client.voice_diagnostics.as_ref().unwrap();
+        total += frames as u64;
+        assert_eq!(diagnostics.receive_counts_for_test(peer as u16), (total, 0));
+        assert_eq!(
+            diagnostics.observer_time_for_test(peer as u16),
+            Some((stamp.unwrap(), 0)),
+            "coalesced voice frames must share the same processing timestamp"
         );
     }
 }

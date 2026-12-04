@@ -126,7 +126,6 @@ struct VoiceGroup {
     session: PeerSession,
     shout: bool,
     voice_recipients: Option<Arc<Vec<PeerSession>>>,
-    targets: Vec<Vec<PeerId>>,
     frames: Vec<(u8, Bytes, Instant)>,
 }
 
@@ -134,6 +133,7 @@ struct VoiceGroup {
 struct VoiceBatch {
     groups: Vec<VoiceGroup>,
     sessions: HashMap<PeerId, PeerSession>,
+    broadcast_recipients: Vec<PeerSession>,
 }
 
 #[derive(Default)]
@@ -220,7 +220,7 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
                     thread::Builder::new()
                         .name(format!("BSR-VoiceSend-{index}"))
                         .spawn(move || {
-                            send_loop(&state, &sender, &lane, index);
+                            send_loop(&state, &sender, &lane, index, lane_count);
                         })?,
                 );
             }
@@ -450,43 +450,6 @@ fn voice_loop(state: &ServerState, inbox: &VoiceInbox, lanes: &[Arc<SendLane>]) 
                 let Some(first) = selected.first() else {
                     continue;
                 };
-                let recipients: Vec<PeerId> = if shout {
-                    state
-                        .authenticated_peers
-                        .iter()
-                        .map(|p| *p.key())
-                        .filter(|p| *p != peer)
-                        .collect()
-                } else {
-                    state
-                        .voice_recipient_sessions
-                        .get(&peer)
-                        .map(|configured| {
-                            configured
-                                .iter()
-                                .filter_map(|recipient| {
-                                    let id = recipient.peer_id();
-                                    sessions
-                                        .get(&id)
-                                        .filter(|current| recipient.same_connection(current))
-                                        .map(|_| id)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                let mut targets = vec![Vec::new(); lanes.len()];
-                for recipient in recipients {
-                    if recipient == peer
-                        || !sessions.contains_key(&recipient)
-                        || !should_relay_voice_to_recipient(shout, || {
-                            state.p2p_broker.is_offloaded(peer, recipient)
-                        })
-                    {
-                        continue;
-                    }
-                    targets[recipient as usize % lanes.len()].push(recipient);
-                }
                 let large = shout || peer > u8::MAX as u16;
                 let channel = if shout {
                     channels::SHOUT_VOICE
@@ -515,13 +478,23 @@ fn voice_loop(state: &ServerState, inbox: &VoiceInbox, lanes: &[Arc<SendLane>]) 
                     session: first.session.clone(),
                     shout,
                     voice_recipients: first.voice_recipients.clone(),
-                    targets,
                     frames,
                 });
             }
         }
         if !groups.is_empty() {
-            let batch = Arc::new(VoiceBatch { groups, sessions });
+            // Share configured recipients without walking every sender/recipient pair
+            // on the single batch thread. Each send lane validates its own recipients.
+            let broadcast_recipients = if groups.iter().any(|group| group.shout) {
+                sessions.values().cloned().collect()
+            } else {
+                Vec::new()
+            };
+            let batch = Arc::new(VoiceBatch {
+                groups,
+                sessions,
+                broadcast_recipients,
+            });
             for lane in lanes {
                 lane.push(batch.clone());
             }
@@ -568,7 +541,39 @@ fn voice_loop(state: &ServerState, inbox: &VoiceInbox, lanes: &[Arc<SendLane>]) 
     }
 }
 
-fn send_loop(state: &ServerState, transport: &TransportHandle, lane: &SendLane, index: usize) {
+fn voice_targets_for_lane<'a>(
+    group: &'a VoiceGroup,
+    batch: &'a VoiceBatch,
+    index: usize,
+    lane_count: usize,
+) -> impl Iterator<Item = &'a PeerSession> {
+    let recipients = if group.shout {
+        batch.broadcast_recipients.as_slice()
+    } else {
+        group
+            .voice_recipients
+            .as_deref()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    };
+    recipients.iter().filter(move |recipient| {
+        let peer = recipient.peer_id();
+        peer != group.peer
+            && peer as usize % lane_count == index
+            && batch
+                .sessions
+                .get(&peer)
+                .is_some_and(|current| recipient.same_connection(current))
+    })
+}
+
+fn send_loop(
+    state: &ServerState,
+    transport: &TransportHandle,
+    lane: &SendLane,
+    index: usize,
+    lane_count: usize,
+) {
     let _priority = set_voice_thread_priority();
     // Reuse recipient buffers. One lane exclusively owns every recipient's voice order.
     let mut packets = (0..=u16::MAX)
@@ -606,6 +611,15 @@ fn send_loop(state: &ServerState, transport: &TransportHandle, lane: &SendLane, 
         // previous batch. Both queued batches and audio age still have hard limits.
         for batch in &batches {
             for group in &batch.groups {
+                let targets = voice_targets_for_lane(group, batch, index, lane_count)
+                    .filter(|recipient| {
+                        should_relay_voice_to_recipient(group.shout, || {
+                            state
+                                .p2p_broker
+                                .is_offloaded(group.peer, recipient.peer_id())
+                        })
+                    })
+                    .collect::<Vec<_>>();
                 let now = Instant::now();
                 let frames = group
                     .frames
@@ -615,7 +629,7 @@ fn send_loop(state: &ServerState, transport: &TransportHandle, lane: &SendLane, 
                     })
                     .collect::<Vec<_>>();
                 lane.expired_deliveries.fetch_add(
-                    ((group.frames.len() - frames.len()) * group.targets[index].len()) as u64,
+                    ((group.frames.len() - frames.len()) * targets.len()) as u64,
                     Ordering::Relaxed,
                 );
                 if frames.is_empty() {
@@ -636,15 +650,10 @@ fn send_loop(state: &ServerState, transport: &TransportHandle, lane: &SendLane, 
                 }
                 let first_frame = frame_refs.len();
                 frame_refs.extend(frames);
-                for recipient in &group.targets[index] {
-                    if !should_relay_voice_to_recipient(group.shout, || {
-                        state.p2p_broker.is_offloaded(group.peer, *recipient)
-                    }) {
-                        continue;
-                    }
-                    let sends = &mut packets[*recipient as usize];
-                    let session = &batch.sessions[recipient];
-                    match sessions.entry(*recipient) {
+                for session in targets {
+                    let recipient = session.peer_id();
+                    let sends = &mut packets[recipient as usize];
+                    match sessions.entry(recipient) {
                         std::collections::hash_map::Entry::Occupied(mut entry) => {
                             if !entry.get().same_connection(session) {
                                 sends.clear();
@@ -1014,5 +1023,34 @@ mod tests {
         assert!(should_relay_voice_to_recipient(true, || panic!(
             "shout must skip P2P lookup"
         )));
+    }
+
+    #[tokio::test]
+    async fn lane_targets_keep_recipient_incarnations_and_shout_routing() {
+        let (_, peer, old) = session().await;
+        let (_, reused_peer, replacement) = session().await;
+        assert_eq!(peer, reused_peer);
+        let mut group = VoiceGroup {
+            peer: peer.wrapping_add(1),
+            session: old.clone(),
+            shout: false,
+            voice_recipients: Some(Arc::new(vec![old.clone()])),
+            frames: Vec::new(),
+        };
+        let mut batch = VoiceBatch::default();
+        batch.sessions.insert(peer, old.clone());
+        assert_eq!(voice_targets_for_lane(&group, &batch, 0, 3).count(), 1);
+        assert_eq!(voice_targets_for_lane(&group, &batch, 1, 3).count(), 0);
+        group.peer = peer;
+        assert_eq!(voice_targets_for_lane(&group, &batch, 0, 3).count(), 0);
+        group.peer = peer.wrapping_add(1);
+        batch.sessions.insert(peer, replacement.clone());
+        assert_eq!(voice_targets_for_lane(&group, &batch, 0, 3).count(), 0);
+        // Broadcast uses the batch's authenticated snapshot, not a stale spatial list.
+        group.shout = true;
+        batch.broadcast_recipients.push(replacement);
+        assert_eq!(voice_targets_for_lane(&group, &batch, 0, 3).count(), 1);
+        batch.broadcast_recipients = vec![old];
+        assert_eq!(voice_targets_for_lane(&group, &batch, 0, 3).count(), 0);
     }
 }
