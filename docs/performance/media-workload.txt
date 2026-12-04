@@ -68,3 +68,5 @@ The matrix saves the source revision and dirty patch including new source files.
 Setup, runtime/guard and capacity failures are distinct; failures do not skip
 later cases. Clip delivery is bounded to 180 seconds. Results from a single run
 are observations; repeat matched workloads before attributing small differences.
+
+Recorded results: docs/performance/results/media-fanout-500-20261204.txt

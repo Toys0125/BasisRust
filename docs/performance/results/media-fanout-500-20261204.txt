@@ -1,0 +1,71 @@
+500-client video and live-share transport results (UTC 2026-12-04)
+
+Harness commit: d22ac7b01b6f036c1f74ef75686046d22a8c0d6d
+Base: 1c722b5 (parallel voice fanout optimization); test/video-live-shares-500
+Every source has all 499 other clients as viewers, including other sharers.
+720p/30 fps, about 2 Mbps/source; encoded transport/reassembly, no 500-way playback.
+
+Clip cache: whole-file completion latency, including upload/admission/request/replay.
+Shares   Held uploads  Completed files        p95 seconds   Server/client CPU cores
+     1     1/1            499/499             4.020       2.91/0.60  PASS
+     5     5/5           2495/2495           15.268       3.09/0.77  PASS
+    50    50/50         24950/24950         157.908       3.40/0.87  PASS
+   250   137/250        27221/124750        173.354       4.25/1.41  FAIL
+
+Live: 60 seconds publication plus 10 seconds drain. Delivery % uses nominal
+30fps from every source; latency is conditional on completed frames only.
+Shares   Source cadence  Complete/nominal frame deliveries      p95 seconds   CPU cores
+     1     38.00%           33932/898200    ( 3.78%)    10.903       3.11/0.51  FAIL
+     5     68.10%          692664/4491000   (15.42%)     4.173       4.41/1.40  FAIL
+    50     66.88%          400818/44910000  ( 0.89%)     4.192       5.15/2.10  FAIL
+   250     25.61%          235380/224550000 ( 0.10%)     7.312       6.21/2.86  FAIL
+
+All eight final cases reached measurement with 500 connected clients and clean
+process exits. All live sources reported 499 viewers. Every case had zero
+send, integrity, malformed, refusal, self-relay and server protocol errors.
+All live cases failed both per-source cadence and per-pair delivery thresholds.
+The 250-clip case failed completed uploads/files within its 180-second budget.
+
+What the results establish
+The clip replay loop admits at most 32 reads per 10ms tick (3,200 chunks/s).
+Each fixture has 18 chunks. Even ideal replay of 124,750 files needs at least
+701.7 seconds, before retries or other work; 180 seconds cannot meet that bound.
+The 50-share case delivered 449,100 unique chunks plus 64,208 duplicate replays
+in 164.0 seconds, about 3,130 received chunks/s, close to this work budget.
+
+Live transport had substantial congestion/retransmission. During the 250-share
+measurement, server counters increased by 8,792,012 retransmits and 89,250 window
+stalls. Combined server/client CPU averaged 9.07 of 16 logical cores (56.7%).
+Test processes averaged 56.7% of logical CPU capacity; host-wide utilization
+was not sampled. These runs do not isolate the server from headless receiver,
+source-queue, reassembly instrumentation or loopback limits.
+No profiling attribution or maximum-capacity claim is made from these captures.
+
+Verification and interpretation
+167 client tests passed (3 ignored); 7 Python runner tests passed. Release Clippy
+with -D warnings, formatting and diff checks passed. The final live capture source
+hashes exactly match the committed Rust/Python sources.
+Saved clip samples in all four cases match the source byte-for-byte and decode
+to 30 H.264 frames. The saved live samples decode to 30, 10 and 1 VP8 frames for
+1, 5 and 50 shares; no complete sample was available for the chosen receiver at
+250 shares. All received chunks were independently checked against source bytes.
+
+Use the JSON report for source/per-pair minima, nominal versus submitted frame
+delivery, p50/p99/max latency, duplicate replay, congestion, retransmits, memory,
+binary hashes and capture paths. Clip and live rows use separate frozen client
+binaries: the final live build fixes add-only viewer-count readiness under late
+control updates; the clip workload is unchanged. Earlier exploratory runs and
+the obsolete 250-share setup failure are excluded.
+
+Limitations: one final observation per case on a shared AMD Ryzen 9 5900HX host
+with 16 logical processors, about 32GB RAM and hpet clocksource. Load generation,
+receiver transport and per-stream reassembly locks compete with the server. Live
+sources replay preencoded VP8 with fixed GOP30; encoding, rendering and adaptive
+encoder response to keyframe requests are excluded. Backpressure skips whole
+source frames, so the nominal workload was not maintained in failed live cases.
+No system tuning or privileges were changed. These are capacity observations,
+not a matched comparison with main or proof that all optimizations are exhausted.
+
+Reproduce: docs/performance/media-workload.txt
+Raw local captures: captures/media-500-20261204/{final-matrix,final-live-matrix}/
+Full structured report: docs/performance/results/media-fanout-500-20261204.json
