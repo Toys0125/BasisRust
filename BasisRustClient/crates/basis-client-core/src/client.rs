@@ -200,7 +200,7 @@ impl BasisClient {
         let local_peer_id = index as i32;
         let identity = Identity::random();
         ready.player_meta_data_message.player_uuid = identity.did_key();
-        let secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let secret = StaticSecret::random();
         let connection_public = PublicKey::from(&secret).to_bytes();
         let connection_secret = secret.to_bytes();
         let client = Arc::new(Self {
