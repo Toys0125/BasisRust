@@ -20,7 +20,8 @@ import sys
 import tempfile
 
 from avatar_benchmark import add_mixed_options, validate_mixed_options, workload_metadata, ROOT, cpu_list, relevant_env, run_workload, select_port, write_json
-from avatar_tuning import csv_rows, rank, report, run_order, sha256, summarize, validate_series, xml_values
+from avatar_tuning import (csv_rows, measurement_window_errors, rank, report, run_order, sha256,
+                           summarize, udp_byte_delta, validate_series, xml_values)
 
 FIXTURES = ROOT / 'docs/performance/fixtures'
 PRESETS = {'quick': (5, 15, 2), 'screen': (15, 60, 2), 'confirm': (30, 60, 4)}
@@ -139,28 +140,6 @@ def resolve_client_selection(args):
     return args
 
 
-def interpolate_health_counter(samples, boundary, group, key):
-    """Interpolate one cumulative health counter at a monotonic boundary."""
-    section = 'transport' if group == 'transport' else 'extended'
-
-    def value(sample):
-        data = sample['health'][section]
-        if section == 'extended':
-            data = data[group]
-        return float(data[key])
-
-    for first, last in zip(samples, samples[1:]):
-        start, end = float(first['monotonic_seconds']), float(last['monotonic_seconds'])
-        if start <= boundary <= end:
-            if not math.isfinite(start) or not math.isfinite(end) or end <= start:
-                raise ValueError('Health samples have a nonpositive monotonic interval')
-            first_value, last_value = value(first), value(last)
-            if not math.isfinite(first_value) or not math.isfinite(last_value):
-                raise ValueError(f'Invalid health counter: {group}.{key}')
-            return first_value + (last_value - first_value) * (boundary - start) / (end - start)
-    raise ValueError('Health samples do not bracket the calibration measurement window')
-
-
 def clean_environment(server_config, client_config):
     # Server supports PascalCase overrides, including fields absent in fixtures.
     source = ROOT / 'BasisRustServer/crates/basis-protocol/src/config.rs'
@@ -219,19 +198,9 @@ def calibrate_clients(args, server_env, client_env, output, maximum):
             if not meta['completed'] or meta['error'] is not None or meta['client_exit_code'] != 0 or meta['server_exit_code'] not in (0, -2, 3221225786):
                 raise RuntimeError(f"Calibration run {index} did not complete cleanly; evidence retained in {run_dir}")
             samples = [json.loads(line) for line in (run_dir / 'samples.jsonl').read_text().splitlines()]
-            begin = interpolate_health_counter(samples, meta['window_start_monotonic'], 'rawUdp', 'bytesOut')
-            end = interpolate_health_counter(samples, meta['window_end_monotonic'], 'rawUdp', 'bytesOut')
-            if end < begin:
-                raise ValueError('rawUdp.bytesOut reset during calibration')
-            measured = calibration_tx_mbps(end - begin, meta['window_start_monotonic'], meta['window_end_monotonic'])
-            pilot_errors = {}
-            for group, key in (('appMessages', 'protocolErrors'), ('rawUdp', 'wouldBlock'),
-                               ('reliable', 'retransmits'), ('transport', 'nonReliableDroppedDatagrams')):
-                first = interpolate_health_counter(samples, meta['window_start_monotonic'], group, key)
-                last = interpolate_health_counter(samples, meta['window_end_monotonic'], group, key)
-                if last < first:
-                    raise ValueError(f'{group}.{key} reset during calibration')
-                pilot_errors[key] = last - first
+            start, end = meta['window_start_monotonic'], meta['window_end_monotonic']
+            measured = calibration_tx_mbps(udp_byte_delta(samples, start, end, 'bytesOut'), start, end)
+            pilot_errors = measurement_window_errors(samples, start, end)
             senders = csv_rows(run_dir / 'observer.sender.csv')
             minimum_sent = min((int(row['socket_sent_full']) + int(row['socket_sent_delta']) for row in senders), default=0)
             attempt = {'run': run_dir.name, 'clients': candidate, 'server_tx_mbps': measured,
@@ -242,7 +211,7 @@ def calibrate_clients(args, server_env, client_env, output, maximum):
                                                                 'attempts': attempts, 'selected_clients': None})
             if len(senders) != candidate or any(int(row['send_errors']) for row in senders) or minimum_sent < 10 * 50 * .9:
                 raise RuntimeError(f"Calibration sender workload failed at {candidate} clients; evidence retained in {run_dir}")
-            if any(count > .01 for count in pilot_errors.values()):
+            if any(pilot_errors.values()):
                 raise RuntimeError(f"Calibration had transport errors in its measured window at {candidate} clients; evidence retained in {run_dir}")
             if abs(measured / target - 1) <= .10:
                 selection = {'mode': 'auto_server_tx', 'selected_clients': candidate, 'target_tx_mbps': target,

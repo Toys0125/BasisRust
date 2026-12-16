@@ -1,3 +1,4 @@
+import copy
 import csv
 import json
 import pathlib
@@ -5,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from avatar_tuning import interpolate_health_counter, server_udp_metrics
+from avatar_tuning import interpolate_health_counter, measurement_window_errors, server_udp_metrics, summarize
 
 
 def sample(time, bytes_in, bytes_out):
@@ -40,6 +41,27 @@ class ServerTransmitMetricsTests(unittest.TestCase):
             server_udp_metrics(samples, 0, 2, 0, 1000)
         with self.assertRaisesRegex(ValueError, 'capacity'):
             server_udp_metrics(samples, 0, 2, 2, 0)
+
+    def test_error_window_charges_overlapping_intervals_and_rejects_resets(self):
+        def samples(counts):
+            return [{'monotonic_seconds': t,
+                     'health': {'extended': {'rawUdp': {'wouldBlock': n}, 'appMessages': {'protocolErrors': n},
+                                             'reliable': {'retransmits': n}},
+                                'transport': {'nonReliableDroppedDatagrams': n}}}
+                    for t, n in enumerate(counts)]
+
+        rows = samples([0, 2, 3, 4, 8])
+        # Count both intervals touching a fractional boundary, excluding setup and teardown.
+        for start, end in [(1, 3), (1.9, 2.1)]:
+            self.assertEqual(measurement_window_errors(rows, start, end), {
+                'protocolErrors': 2, 'wouldBlock': 2, 'retransmits': 2, 'nonReliableDroppedDatagrams': 2})
+        with self.assertRaisesRegex(ValueError, 'counter reset'):
+            measurement_window_errors(samples([0, 4, 0, 4, 4]), 1, 3)
+        with self.assertRaisesRegex(ValueError, 'bracket'):
+            measurement_window_errors(rows, 0, 5)
+        for invalid in (-1, True, float('nan')):
+            with self.subTest(value=invalid), self.assertRaisesRegex(ValueError, 'Invalid health counter'):
+                measurement_window_errors(samples([0, 0, invalid, 0]), 1, 3)
 
     def test_summarize_reports_rates_and_accepts_matching_capacity_provenance(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -88,14 +110,39 @@ class ServerTransmitMetricsTests(unittest.TestCase):
             (capture / 'samples.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in samples))
             frozen = {'server': {'sha256': 'same'}, 'client': {'sha256': 'same'},
                       'server_config': {'sha256': 'same'}, 'client_config': {'sha256': 'same'}}
-            experiment = {'workload': workload, 'frozen': frozen, 'os_name': 'posix'}
+            experiment = {'comparison_kind': 'settings', 'workload': workload, 'frozen': frozen, 'os_name': 'posix'}
             entry = {'name': 'case', 'lanes': 0, 'round': 0,
                      'server_settings': {'BASIS_AVATAR_FLUSH_LANES': '0'}, 'client_settings': {}}
             commands = {'server': ['/server'], 'client': ['/client', '--x', '/client-config'],
                         'server_environment': entry['server_settings'], 'client_environment': {}}
             (capture / 'commands.json').write_text(json.dumps(commands))
             with patch('avatar_tuning.sha256', return_value='same'):
-                result = __import__('avatar_tuning').summarize(capture, experiment, entry)
+                result = summarize(capture, experiment, entry)
+
+            def check_capture(rows, kind='settings', **observer_changes):
+                (capture / 'samples.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+                with patch('avatar_tuning.sha256', return_value='same'), \
+                     patch('avatar_tuning.observer_metrics', return_value=dict(obs, **observer_changes)):
+                    return summarize(capture, dict(experiment, comparison_kind=kind), dict(entry, variant='control'))
+
+            retries = copy.deepcopy(samples)
+            for row in retries:
+                row['health']['extended']['reliable']['retransmits'] = 1
+            clean = check_capture(retries)
+            self.assertTrue(clean['valid'], clean['checks'])
+            self.assertEqual(clean['measurement_window_errors']['retransmits'], 0)
+            self.assertFalse(check_capture(retries, 'revisions')['checks']['zero_retransmits'])
+            retries[-1]['health']['extended']['reliable']['retransmits'] += 1
+            self.assertFalse(check_capture(retries)['checks']['zero_retransmits'])
+
+            reset = copy.deepcopy(samples[1])
+            reset['monotonic_seconds'] = 6
+            reset['health']['extended']['rawUdp']['bytesOut'] = 0
+            with self.assertRaisesRegex(ValueError, 'counter reset'):
+                check_capture([*samples[:2], reset, samples[-1]])
+            for field, gate in [('window_ms', 'observer_window'), ('near_segment_ms', 'uninterrupted_observer')]:
+                self.assertTrue(check_capture(samples, **{field: '5900'})['checks'][gate])
+                self.assertFalse(check_capture(samples, **{field: '5600'})['checks'][gate])
 
             # One moving peer stays outside the observation radius for the whole window.
             far = dict(obs, near_peers='0', missing_expected_peers='1', gap_p50_ms='0',
@@ -110,7 +157,7 @@ class ServerTransmitMetricsTests(unittest.TestCase):
             with patch('avatar_tuning.sha256', return_value='same'), patch('avatar_tuning.observer_metrics', return_value=far):
                 for mode in ('fixed', 'random-walk'):
                     scoped = dict(experiment, workload=dict(workload, avatar_motion=mode))
-                    checks = __import__('avatar_tuning').summarize(capture, scoped, entry)['checks']
+                    checks = summarize(capture, scoped, entry)['checks']
                     for check in ('coverage', 'zero_missing_expected_peers', 'positive_metrics'):
                         self.assertEqual(checks[check], mode == 'random-walk', check)
 
@@ -139,7 +186,7 @@ class ServerTransmitMetricsTests(unittest.TestCase):
                 with (capture / 'scene.csv').open('w', newline='') as stream:
                     csv.writer(stream).writerows([['metric', 'value'], *changed.items()])
                 with self.subTest(scene_metric=key), patch('avatar_tuning.sha256', return_value='same'):
-                    mixed = __import__('avatar_tuning').summarize(capture, experiment, entry)
+                    mixed = summarize(capture, experiment, entry)
                     self.assertEqual(mixed['valid'], key is None, mixed['checks'])
                     self.assertTrue(mixed['checks']['positive_metrics'])
                     self.assertEqual(mixed['scene']['metrics'], changed)
@@ -151,6 +198,7 @@ class ServerTransmitMetricsTests(unittest.TestCase):
         self.assertTrue(result['checks']['setting_provenance'])
         self.assertAlmostEqual(result['metrics']['server_receive_mbps'], 0.88)
         self.assertAlmostEqual(result['metrics']['server_transmit_mbps'], 1.6)
+        self.assertAlmostEqual(result['metrics']['server_total_mbps'], 2.48)
         self.assertAlmostEqual(result['metrics']['server_transmit_capacity_percent'], 0.16)
 
 

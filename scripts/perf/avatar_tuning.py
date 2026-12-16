@@ -90,6 +90,50 @@ def interpolate_health_counter(samples, boundary, group, key):
     raise ValueError('Health samples do not bracket the fixed measurement window')
 
 
+def udp_byte_delta(samples, start, end, counter):
+    """Reject interior resets even when the final counter has recovered."""
+    for first, last in zip(samples, samples[1:]):
+        t0, t1 = float(first['monotonic_seconds']), float(last['monotonic_seconds'])
+        if not math.isfinite(t0) or not math.isfinite(t1) or t1 <= t0:
+            raise ValueError('Health samples have a nonpositive monotonic interval')
+        if t1 < start or t0 > end:
+            continue
+        before = float(first['health']['extended']['rawUdp'][counter])
+        after = float(last['health']['extended']['rawUdp'][counter])
+        if not math.isfinite(before) or not math.isfinite(after) or min(before, after) < 0:
+            raise ValueError(f'Invalid health counter: rawUdp.{counter}')
+        if after < before:
+            raise ValueError(f'rawUdp.{counter} counter reset during measurement window')
+    begin = interpolate_health_counter(samples, start, 'rawUdp', counter)
+    finish = interpolate_health_counter(samples, end, 'rawUdp', counter)
+    return finish - begin
+
+
+def measurement_window_errors(samples, start, end):
+    """Charge a whole event if its sampling interval overlaps either boundary."""
+    times = [float(sample['monotonic_seconds']) for sample in samples]
+    if not times or not times[0] <= start < end <= times[-1]:
+        raise ValueError('Health samples do not bracket the measurement window')
+    if not all(map(math.isfinite, times)) or any(a >= b for a, b in zip(times, times[1:])):
+        raise ValueError('Health samples have a nonpositive monotonic interval')
+    first = max(i for i, t in enumerate(times) if t <= start)
+    last = next(i for i, t in enumerate(times) if t >= end)
+    errors = {}
+    for group, key in (('appMessages', 'protocolErrors'), ('rawUdp', 'wouldBlock'),
+                       ('reliable', 'retransmits'), ('transport', 'nonReliableDroppedDatagrams')):
+        values = []
+        for sample in samples[first:last + 1]:
+            health = sample['health']
+            value = (health if group == 'transport' else health['extended'])[group][key]
+            if type(value) is not int or value < 0:
+                raise ValueError(f'Invalid health counter: {group}.{key}')
+            if values and value < values[-1]:
+                raise ValueError(f'{group}.{key} counter reset during measurement window')
+            values.append(value)
+        errors[key] = values[-1] - values[0]
+    return errors
+
+
 def server_udp_metrics(samples, window_start, window_end, window_seconds, network_capacity_mbps):
     """Measure raw UDP byte rates over the fixed window from cumulative counters."""
     if not math.isfinite(window_seconds) or window_seconds <= 0:
@@ -101,24 +145,9 @@ def server_udp_metrics(samples, window_start, window_end, window_seconds, networ
         raise ValueError('Network capacity must be finite and positive')
     metrics = {}
     for direction, counter in (('receive', 'bytesIn'), ('transmit', 'bytesOut')):
-        section = 'extended'
-        for first, last in zip(samples, samples[1:]):
-            start, end = float(first['monotonic_seconds']), float(last['monotonic_seconds'])
-            if not math.isfinite(start) or not math.isfinite(end) or end <= start:
-                raise ValueError('Health samples have a nonpositive monotonic interval')
-            if end < window_start or start > window_end:
-                continue
-            first_value = float(first['health'][section]['rawUdp'][counter])
-            last_value = float(last['health'][section]['rawUdp'][counter])
-            if not math.isfinite(first_value) or not math.isfinite(last_value):
-                raise ValueError(f'Invalid health counter: rawUdp.{counter}')
-            if last_value < first_value:
-                raise ValueError(f'rawUdp.{counter} counter reset during measurement window')
-        begin = interpolate_health_counter(samples, window_start, 'rawUdp', counter)
-        finish = interpolate_health_counter(samples, window_end, 'rawUdp', counter)
-        if finish < begin:
-            raise ValueError(f'rawUdp.{counter} counter reset during measurement window')
-        metrics[f'server_{direction}_mbps'] = (finish - begin) * 8 / window_seconds / 1_000_000
+        delta_bytes = udp_byte_delta(samples, window_start, window_end, counter)
+        metrics[f'server_{direction}_mbps'] = delta_bytes * 8 / window_seconds / 1_000_000
+    metrics['server_total_mbps'] = metrics['server_receive_mbps'] + metrics['server_transmit_mbps']
     metrics['server_transmit_capacity_percent'] = metrics['server_transmit_mbps'] / network_capacity_mbps * 100
     return metrics
 
@@ -309,8 +338,7 @@ def summarize(path, experiment, entry):
     metrics['combined_cpu_cores'] = metrics['server_cpu_cores'] + metrics['client_cpu_cores']
     metrics['sender_socket_items_per_second'] = sum(int(r['socket_sent_full']) + int(r['socket_sent_delta']) for r in senders) / window
     metrics['sender_generated_items_per_second'] = sum(int(r['generated_full']) + int(r['generated_delta']) for r in senders) / window
-    metrics.update(server_udp_metrics(samples, meta['window_start_monotonic'], meta['window_end_monotonic'],
-                                      window, experiment['workload'].get('network_capacity_mbps', 1000)))
+    metrics.update(server_udp_metrics(samples, start, end, window, experiment['workload'].get('network_capacity_mbps', 1000)))
     minimum = min(int(r['socket_sent_full']) + int(r['socket_sent_delta']) for r in senders)
     coverage = (int(obs['motion_observed_peers']) == clients - 1 if moving_mode else
                 int(obs['near_peers']) == int(obs['expected_near_peers']) == clients - 1)
@@ -341,9 +369,16 @@ def summarize(path, experiment, entry):
                 'sequence_resyncs', 'sequence_order_unknown_gaps'):
         checks['zero_' + key] = int(obs[key]) == 0
     checks.update(stale_peer_qualification(obs, moving_mode))
-    for group, key in [('appMessages', 'protocolErrors'), ('rawUdp', 'wouldBlock'), ('reliable', 'retransmits')]:
-        checks['zero_' + key] = all(s['health']['extended'][group][key] == 0 for s in samples)
-    checks['zero_transport_drops'] = all(s['health']['transport']['nonReliableDroppedDatagrams'] == 0 for s in samples)
+    window_errors = measurement_window_errors(samples, start, end)
+    if experiment.get('comparison_kind', 'settings') == 'settings':
+        for key in ('protocolErrors', 'wouldBlock', 'retransmits'):
+            checks['zero_' + key] = window_errors[key] == 0
+        checks['zero_transport_drops'] = window_errors['nonReliableDroppedDatagrams'] == 0
+    else:
+        # Revision comparisons (including PGO qualification) still require a clean startup.
+        for group, key in [('appMessages', 'protocolErrors'), ('rawUdp', 'wouldBlock'), ('reliable', 'retransmits')]:
+            checks['zero_' + key] = all(s['health']['extended'][group][key] == 0 for s in samples)
+        checks['zero_transport_drops'] = all(s['health']['transport']['nonReliableDroppedDatagrams'] == 0 for s in samples)
     # Validate fixed controls separately from the optional settings dimension.
     commands = json.loads((path / 'commands.json').read_text())
     dynamic = {'BASIS_STATUS_INTERVAL_SECS', 'BASIS_AVATAR_DIAGNOSTIC_OBSERVER_ID', 'BASIS_AVATAR_DIAGNOSTIC_START_FILE',
@@ -375,6 +410,7 @@ def summarize(path, experiment, entry):
         metrics.update(scene_metrics)
     return {'name': entry['name'], **identity, 'round': entry['round'], 'valid': all(checks.values()),
             'checks': checks, 'metrics': metrics, 'observer': obs, 'minimum_sender_socket_items': minimum,
+            'measurement_window_errors': window_errors,
             **({'scene': scene} if scene is not None else {}),
             'started_unix_seconds': meta['started_unix_seconds'], 'finished_unix_seconds': meta['finished_unix_seconds'],
             'sender_errors': sum(int(r['send_errors']) for r in senders), 'exits': {k: meta[k] for k in ('client_exit_code', 'server_exit_code')}}
@@ -456,17 +492,38 @@ def rank(runs, lanes, repeats):
 
 
 def report(experiment, runs, ranking):
-    lines = ['# Local avatar settings tuning', '', f"Mode: {experiment['mode']}; {experiment['repeats']} repeats/setting; {experiment['workload']['clients']} clients; warmup/window {experiment['workload']['warmup_seconds']}/{experiment['workload']['window_seconds']}s; platform default flush lanes: {experiment['platform_default_flush_lanes']}.", '',
-             '| Run | lanes | valid | applied p50/p95 ms | built work/s | applied items/s | input/s | server/client CPU cores | server RSS peak MiB |',
-             '|---|---:|---|---|---:|---:|---:|---|---:|']
+    selection = experiment.get('client_selection', {})
+    automatic = selection.get('mode') == 'auto_server_tx'
+    capacity = experiment['workload'].get('network_capacity_mbps', 1000)
+    population = 'auto-calibrated' if automatic else 'fixed'
+    if automatic and selection.get('selected_clients') is None:
+        population = 'calibration failed'
+    lines = ['# Local avatar settings tuning', '',
+             f"Mode {experiment['mode']} with {experiment['repeats']} repeats per setting, "
+             f"{experiment['workload']['clients']} clients ({population}), "
+             f"{experiment['workload']['warmup_seconds']}s warmup and {experiment['workload']['window_seconds']}s measurement. "
+             f"Platform default flush lanes are {experiment['platform_default_flush_lanes']}.", '',
+             f"Server RX/TX measures loopback UDP traffic. TX percentage uses a nominal {capacity:g} Mbps capacity.", '',
+             '| Run | lanes | valid | applied p50/p95 ms | server RX/TX Mbps | TX capacity | built work/s | applied items/s | input/s | server/client CPU cores | server RSS peak MiB |',
+             '|---|---:|---|---|---:|---:|---:|---:|---:|---|---:|']
+    failures = []
     for r in runs:
         m = r.get('metrics', {})
         def value(k, fmt='.2f'):
             return format(m[k], fmt) if k in m else '—'
-        lines.append(f"| {r['name']} | {r['lanes']} | {r.get('valid', False)} | {value('gap_p50_ms')}/{value('gap_p95_ms')} | {value('built_logical_avatar_work_per_second', '.0f')} | {value('observer_applied_items_per_second', '.0f')} | {value('inbound_updates_per_second', '.0f')} | {value('server_cpu_cores')}/{value('client_cpu_cores')} | {value('server_rss_peak_mib')} |")
+        tx = value('server_transmit_capacity_percent') + '%' if 'server_transmit_capacity_percent' in m else '—'
+        lines.append(f"| {r['name']} | {r['lanes']} | {r.get('valid', False)} | {value('gap_p50_ms')}/{value('gap_p95_ms')} "
+                     f"| {value('server_receive_mbps')}/{value('server_transmit_mbps')} | {tx} "
+                     f"| {value('built_logical_avatar_work_per_second', '.0f')} | {value('observer_applied_items_per_second', '.0f')} "
+                     f"| {value('inbound_updates_per_second', '.0f')} | {value('server_cpu_cores')}/{value('client_cpu_cores')} | {value('server_rss_peak_mib')} |")
         failed = [k for k, v in r.get('checks', {}).items() if not v]
         if r.get('error') or failed:
-            lines.extend(['', f"{r['name']}: {r.get('error') or ', '.join(failed)}", ''])
+            failures.append(f"- {r['name']} — {r.get('error') or ', '.join(failed)}")
+    if failures:
+        lines.extend(['', *failures])
+    if automatic and selection.get('attempts'):
+        lines.extend(['', '| Calibration clients | Measured server TX Mbps |', '|---:|---:|'])
+        lines.extend(f"| {a['clients']} | {a['server_tx_mbps']:.1f} |" for a in selection['attempts'])
     lines.extend(['', f"Result: **{ranking['status']}**. {ranking['reason']}", '',
                   'Applied gaps are intervals between applied updates at one observer, not end-to-end latency. Built logical work counts recipient avatar items before transport, not delivered items. CPU cores = process CPU seconds / wall seconds (1 core = 100%). RSS is sampled working set, not allocator usage.', '',
                   'All raw runs, errors, exit codes, readiness, sender progress, commands and provenance are retained. No outliers are removed. Min/median/max and per-round changes are in summary.json; repeats are process runs, not independent receiver updates.', '',

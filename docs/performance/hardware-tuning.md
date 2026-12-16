@@ -3,9 +3,9 @@
 [`tune-avatar-settings.py`](../../scripts/perf/tune-avatar-settings.py) runs a
 local Linux or Windows **settings comparison**: one frozen server executable,
 one frozen client executable, fixed XML fixtures and fixed offered workload.
-It compares flush lanes `0,6` by default. It never changes your live config and
-never runs two experiments concurrently. A preference applies to this host and
-synthetic workload; six lanes is not a universal recommendation.
+By default it compares flush lanes `0,6` with 250 clients. The tool leaves your
+live configuration untouched and runs one experiment at a time. Results apply
+to the tested host and synthetic workload.
 
 ## Requirements and quick start
 
@@ -58,11 +58,12 @@ start a separate experiment, keep its load fixed, and confirm that experiment.
 | Mode | Warmup / window | Repeats per setting | Default two-setting time, excluding builds | Establishes |
 |---|---|---:|---|---|
 | `quick` | 5 / 15 seconds | 2 | about 2 minutes at 250 clients | Plumbing/readiness check and short shortlist; sensitive to startup and tail noise |
-| `screen` (default) | 15 / 60 seconds | 2 | about 5–6 minutes | Longer forward/reverse screening on this workload |
+| `screen` (default) | 15 / 60 seconds | 2 | about 5–6 minutes at 250 clients | Longer forward/reverse screening on this workload |
 | `confirm` | 30 / 60 seconds | 4 | about 13 minutes | More process-run evidence and longer warmup; still not statistical proof or production prediction |
 
 These estimates include fresh processes for every run; connection ramp and
-shutdown add time. At 1,500 clients allow roughly another 15 seconds per run for
+shutdown add time. Each additional calibration attempt adds its own startup and
+10-second measurement. At 1,500 clients allow roughly another 15 seconds per run for
 joins. A failed readiness wait is bounded by `--ready-timeout` (360 seconds),
 server startup by `--startup-timeout` (30 seconds), and shutdown/diagnostic waits
 are bounded. `--warmup-seconds`, `--window-seconds` (>=2) and `--repeats` (even,
@@ -71,12 +72,25 @@ window is useful for a smoke check, not a tuning conclusion.
 
 ## Controls, defaults and workload
 
-The default workload stays fixed at 250 clients. Use `--auto-calibrate` to opt
-into calibration toward `--network-capacity-mbps` (1,000 Mbps by default);
-it cannot be combined with `--clients`. Calibration adds up to four pilot
-runs before the comparison, and the selected population stays fixed across
-settings. Rates use the recorded monotonic window endpoints; invalid
-intervals fail calibration.
+Use `--clients 2000` for a fixed population of 2,000. To select a population
+based on measured server transmit traffic, run the following command instead.
+
+```sh
+python3 scripts/perf/tune-avatar-settings.py --auto-calibrate --output captures/tune-1gbe
+```
+
+Calibration starts at 1,000 clients or the fixture's peer limit, whichever is
+lower. Each pilot measures server TX for 10 seconds after a 5-second warmup.
+The tool adjusts the population for up to four attempts, then uses the first
+count within 10% of the target across all settings. If no pilot qualifies, the
+comparison stops and retains the evidence. For a repeatable confirmation,
+pass the selected count explicitly with `--clients`. The two population options
+are mutually exclusive.
+
+The target defaults to 1,000 Mbps. Set `--network-capacity-mbps 2500` for
+2.5 Gbps. The report shows each pilot, server RX/TX rates and TX as a percentage
+of the target. These loopback rates describe generated UDP traffic. Physical
+network capacity must be measured separately.
 
 Use `--help` for all controls. `--lanes 0,6` includes the existing Rayon flush
 scheduling (`0`) and bounded flush jobs (`1..8`). Values outside `0..8`, duplicate
@@ -148,14 +162,20 @@ environment. Loader/library environment still applies to native binaries.
 
 Each run waits for **all requested authenticated players and active avatar
 states**, then checks readiness during warmup and the complete measured window.
-CPU counter samples bracket that fixed marker window and are interpolated to
-its endpoints. RSS is sampled every roughly half second. Observer windows can
-start up to 50ms after the marker due to existing client polling. Server
-cumulative diagnostic windows use their actual first/last elapsed times;
-logical sends and input rates are **last minus first**, never a sum of rows.
-Diagnostic window duration must match within max(0.5 seconds, 5%); exact durations
-and phase tick means are reported. Health samples gate protocol, transport and
-retransmit errors. Instrumentation overhead is present and matched in all runs.
+The tool interpolates CPU and UDP byte counters at the measurement boundaries.
+RSS is sampled about twice a second. The observer can start up to 50 ms after
+the marker. Its window and uninterrupted segment must each match the requested
+duration within 100 ms. Server diagnostics use the actual elapsed time between
+their first and last rows, with a tolerance of 0.5 seconds or 5%, whichever is
+larger. Logical sends and input rates use the difference between those rows.
+
+For settings runs and calibration, `measurement_window_errors` records increases
+in protocol errors, would-block events, retransmits and dropped datagrams.
+Any increase in a sampling interval that overlaps the measurement invalidates
+the run, including an interval that straddles a boundary. Earlier setup retries
+remain visible in the raw samples. A counter reset during measurement invalidates
+the run even if the counter recovers. [PGO qualification](server-pgo.md)
+continues to require zero errors across the entire capture, including setup.
 
 The report and JSON distinguish:
 
@@ -167,8 +187,9 @@ The report and JSON distinguish:
 - Input updates/s, generated and socket-sent sender items/s, per-sender progress,
   coverage, stale/missing peers, decode/sequence/send/protocol/transport errors,
   process exits, separate/combined CPU cores, mean/peak sampled RSS, and
-  tick/build/flush means. One CPU core means 100% of one logical CPU, not 100%
-  of the machine.
+  tick/build/flush means. Server RX/TX Mbps and TX utilization against the
+  configured network capacity are also reported. One CPU core means 100% of one
+  logical CPU, not 100% of the machine.
 
 Every sender must remain connected, preserve its peer identity, have zero send
 errors and send at least 90% of the fixed policy's nominal 50 items/s over the
