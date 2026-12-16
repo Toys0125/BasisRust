@@ -400,6 +400,44 @@ async fn actual_clients_forward_avatar_state_and_exact_opus_payload_to_other_pee
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_listener_hears_the_original_speaker_before_the_clip_restarts() {
+    Live::start("default_password", 1, true, Fault::None)
+        .await
+        .run(|live| {
+            Box::pin(async move {
+                let first = live
+                    .until(|p| {
+                        !p.from_server
+                            && p.property() == PacketProperty::Unreliable
+                            && p.bytes[1] == channels::VOICE
+                    })
+                    .await;
+                live.child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(b"add 1\n")
+                    .await
+                    .unwrap();
+
+                let forwarded = live
+                    .until(|p| {
+                        p.from_server
+                            && p.client != first.client
+                            && p.property() == PacketProperty::Unreliable
+                            && p.bytes[1] == channels::VOICE
+                    })
+                    .await;
+                // The fixture has 100 frames. Sequence numbers continue across clips.
+                assert!(forwarded.bytes[3] < 100, "listener missed the first clip");
+                assert_eq!(&forwarded.bytes[5..], SILENCE);
+                live.finish().await;
+            })
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn observer_csv_failures_disconnect_clients_before_error_exit() {
     for (csv_flag, csv_path) in [
         ("--observe-scene-csv", "scene.csv"),
