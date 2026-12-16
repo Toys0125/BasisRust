@@ -73,7 +73,7 @@ impl Client {
         .serialize(&mut writer)
         .unwrap();
         let payload_start = writer.len();
-        let secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let secret = StaticSecret::random();
         let public = PublicKey::from(&secret).to_bytes();
         BytesMessage {
             data: public.to_vec(),

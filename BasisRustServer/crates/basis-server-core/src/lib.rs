@@ -2562,7 +2562,7 @@ async fn handle_connection_request(
     // Prepare the server's ephemeral key before accepting, so low-order client
     // points can be rejected without creating a live transport session.
     let login_key = if config.use_auth_identity {
-        let secret = EphemeralSecret::random_from_rng(rand::rngs::OsRng);
+        let secret = EphemeralSecret::random();
         let server_public_key = PublicKey::from(&secret).to_bytes();
         let shared = secret
             .diffie_hellman(&PublicKey::from(client_public_key))
