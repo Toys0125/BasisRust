@@ -350,7 +350,13 @@ pub(super) async fn handle_request(
                         } else {
                             None
                         };
-                        state.moderation.add_ban_with_details(&uuid, &reason, ip)?;
+                        let moderation = state.moderation.clone();
+                        let ban_uuid = uuid.clone();
+                        let ban_reason = reason.clone();
+                        run_moderation_persistence(move || {
+                            moderation.add_ban_with_details(ban_uuid, ban_reason, ip)
+                        })
+                        .await?;
                     }
                     request_disconnect(state, &target_session, &reason).await?;
                     drop(target_lease);
@@ -378,11 +384,16 @@ pub(super) async fn handle_request(
             } else if moderation_target_protected(state, &uuid) {
                 send_admin_text(state, peer, "Target is protected").await?;
             } else {
-                if mode == AdminRequestMode::SetVoiceMute {
-                    state.moderation.set_voice_mute(&uuid, muted)?;
-                } else {
-                    state.moderation.set_text_mute(&uuid, muted)?;
-                }
+                let moderation = state.moderation.clone();
+                let mute_uuid = uuid.clone();
+                run_moderation_persistence(move || {
+                    if mode == AdminRequestMode::SetVoiceMute {
+                        moderation.set_voice_mute(&mute_uuid, muted)
+                    } else {
+                        moderation.set_text_mute(&mute_uuid, muted)
+                    }
+                })
+                .await?;
                 send_mute_to_target(state, &uuid).await?;
                 send_admin_text(
                     state,
@@ -484,6 +495,14 @@ pub(super) async fn handle_request(
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+pub(super) async fn run_moderation_persistence<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(operation)
+        .await
+        .context("moderation persistence worker failed")?
 }
 
 fn set_restriction_mode(state: &ServerState, mode: BasisUserRestrictionMode) {

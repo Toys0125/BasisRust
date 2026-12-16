@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use flate2::{write::DeflateEncoder, Compression};
-use lz4_flex::{compress, decompress};
+use lz4_flex::{block, decompress};
 use std::{cell::RefCell, io::Write};
 
 use crate::{
@@ -593,85 +593,204 @@ pub fn try_encode_avatar_bundle_slices_with_compression(
     items: &[AvatarBundleSlice<'_>],
     compression: AvatarBundleCompression,
 ) -> Result<EncodedAvatarBundle> {
-    let mut raw = NetWriter::new();
-    // v50+ bundles are grouped by channel. Keep each channel's original item order while grouping
-    // runs together; group counts are bytes, so runs longer than 255 continue as another group.
-    let mut channels = items
+    BUNDLE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let BundleScratch { raw, lz4, indices } = &mut *scratch;
+        raw.clear();
+        build_bundle_raw(raw, indices, items)?;
+        let (flags, compressed): (u8, &[u8]);
+        let zstd;
+        match compression {
+            AvatarBundleCompression::Lz4 => {
+                let bound = block::get_maximum_output_size(raw.len());
+                if lz4.len() < bound {
+                    lz4.resize(bound, 0);
+                }
+                let n = block::compress_into(raw, &mut lz4[..bound])
+                    .context("compressing LZ4 avatar bundle")?;
+                flags = BUNDLE_CODEC_LZ4;
+                compressed = &lz4[..n];
+            }
+            AvatarBundleCompression::ZstdDictionary { level } => {
+                zstd = compress_avatar_bundle_zstd(raw, level)?;
+                flags = BUNDLE_CODEC_ZSTD_DICTIONARY
+                    | (avatar_bundle_dictionary::GENERATION << BUNDLE_DICTIONARY_SHIFT);
+                compressed = &zstd;
+            }
+        }
+        let mut frame = NetWriter::with_capacity(compressed.len() + 3);
+        frame.put_u8(flags);
+        frame.put_u16(raw.len() as u16);
+        frame.put_bytes(compressed);
+        Ok(EncodedAvatarBundle {
+            bytes: frame.into_vec(),
+            raw_len: raw.len(),
+            compressed_len: compressed.len(),
+        })
+    })
+}
+
+#[derive(Default)]
+struct BundleScratch {
+    raw: Vec<u8>,
+    lz4: Vec<u8>,
+    indices: Vec<u16>,
+}
+
+thread_local! {
+    static BUNDLE_SCRATCH: RefCell<BundleScratch> = RefCell::default();
+}
+
+fn build_bundle_raw(
+    raw: &mut Vec<u8>,
+    indices: &mut Vec<u16>,
+    items: &[AvatarBundleSlice<'_>],
+) -> Result<()> {
+    let Some(first) = items.first() else {
+        return Ok(());
+    };
+    let mut homogeneous = true;
+    let mut content_len = 0usize;
+    for item in items {
+        anyhow::ensure!(
+            item.payload.len() <= u16::MAX as usize,
+            "bundle item payload too large"
+        );
+        content_len += 2 + item.payload.len();
+        anyhow::ensure!(
+            content_len <= u16::MAX as usize,
+            "bundle raw payload too large"
+        );
+        homogeneous &= item.original_channel == first.original_channel;
+    }
+    if homogeneous {
+        let raw_len = content_len + 2 * items.len().div_ceil(255);
+        anyhow::ensure!(raw_len <= u16::MAX as usize, "bundle raw payload too large");
+        raw.reserve_exact(raw_len);
+        for chunk in items.chunks(255) {
+            write_bundle_group(raw, first.original_channel, chunk.len(), |i| chunk[i]);
+        }
+        return Ok(());
+    }
+
+    // Stable counting sort. Indices fit in u16 since every entry needs two raw length bytes.
+    let mut counts = [0u16; 256];
+    for item in items {
+        counts[usize::from(item.original_channel)] += 1;
+    }
+    let groups: usize = counts
         .iter()
-        .map(|item| item.original_channel)
-        .collect::<Vec<_>>();
-    channels.sort_unstable();
-    channels.dedup();
+        .map(|&count| usize::from(count).div_ceil(255))
+        .sum();
+    let raw_len = content_len + 2 * groups;
+    anyhow::ensure!(raw_len <= u16::MAX as usize, "bundle raw payload too large");
+    raw.reserve_exact(raw_len);
+    let mut cursors = [0u16; 256];
+    let mut offset = 0;
+    for (&count, cursor) in counts.iter().zip(&mut cursors) {
+        *cursor = offset;
+        offset += count;
+    }
+    let mut stack = [0u16; 64];
+    let ordered = if items.len() <= stack.len() {
+        &mut stack[..items.len()]
+    } else {
+        indices.resize(items.len(), 0);
+        indices.as_mut_slice()
+    };
+    for (index, item) in items.iter().enumerate() {
+        let cursor = &mut cursors[usize::from(item.original_channel)];
+        ordered[usize::from(*cursor)] = index as u16;
+        *cursor += 1;
+    }
+    let mut groups = &ordered[..];
+    for (channel, &count) in counts.iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let (members, remaining) = groups.split_at(usize::from(count));
+        groups = remaining;
+        for chunk in members.chunks(255) {
+            write_bundle_group(raw, channel as u8, chunk.len(), |i| {
+                items[usize::from(chunk[i])]
+            });
+        }
+    }
+    Ok(())
+}
 
-    for channel in channels {
-        let matching = items
-            .iter()
-            .filter(|item| item.original_channel == channel)
-            .collect::<Vec<_>>();
-        for chunk in matching.chunks(u8::MAX as usize) {
-            if chunk.is_empty() {
-                continue;
+fn write_bundle_group<'a>(
+    raw: &mut Vec<u8>,
+    channel: u8,
+    count: usize,
+    item: impl Fn(usize) -> AvatarBundleSlice<'a>,
+) {
+    raw.extend_from_slice(&[channel, count as u8]);
+    let mut min_len = usize::MAX;
+    let mut max_len = 0;
+    for i in 0..count {
+        let len = item(i).payload.len();
+        raw.extend_from_slice(&(len as u16).to_le_bytes());
+        min_len = min_len.min(len);
+        max_len = max_len.max(len);
+    }
+    if channel != DELTA_CHANNEL {
+        for i in 0..count {
+            let entry = item(i);
+            let begin = raw.len();
+            raw.extend_from_slice(entry.payload);
+            if let Some((offset, value)) = entry
+                .interval_patch
+                .filter(|&(offset, _)| offset < entry.payload.len())
+            {
+                raw[begin + offset] = value;
             }
-            raw.put_u8(channel);
-            raw.put_u8(chunk.len() as u8);
-            for item in chunk {
-                anyhow::ensure!(
-                    item.payload.len() <= u16::MAX as usize,
-                    "bundle item payload too large"
-                );
-                raw.put_u16(item.payload.len() as u16);
-            }
+        }
+        return;
+    }
 
-            if channel != DELTA_CHANNEL {
-                for item in chunk {
-                    write_bundle_payload(&mut raw, item);
-                }
-            } else {
-                // Current Basis transposes only delta bodies by byte column before compression.
-                let max_len = chunk
-                    .iter()
-                    .map(|item| item.payload.len())
-                    .max()
-                    .unwrap_or(0);
-                for offset in 0..max_len {
-                    for item in chunk {
-                        if offset < item.payload.len() {
-                            let value = item
-                                .interval_patch
-                                .filter(|(patch_offset, _)| *patch_offset == offset)
-                                .map(|(_, value)| value)
-                                .unwrap_or(item.payload[offset]);
-                            raw.put_u8(value);
-                        }
-                    }
-                }
+    // The rectangular prefix has count bytes per column. Take one checked
+    // slice per row, then copy directly into the strided output positions.
+    let begin = raw.len();
+    if min_len != 0 {
+        raw.resize(begin + count * min_len, 0);
+        for row in 0..count {
+            let payload = item(row).payload;
+            for (dst, &src) in raw[begin + row..]
+                .iter_mut()
+                .step_by(count)
+                .zip(&payload[..min_len])
+            {
+                *dst = src;
             }
         }
     }
-
-    let raw = raw.into_vec();
-    anyhow::ensure!(
-        raw.len() <= u16::MAX as usize,
-        "bundle raw payload too large"
-    );
-    let (flags, compressed) = match compression {
-        AvatarBundleCompression::Lz4 => (BUNDLE_CODEC_LZ4, compress(&raw)),
-        AvatarBundleCompression::ZstdDictionary { level } => {
-            let compressed = compress_avatar_bundle_zstd(&raw, level)?;
-            let flags = BUNDLE_CODEC_ZSTD_DICTIONARY
-                | (avatar_bundle_dictionary::GENERATION << BUNDLE_DICTIONARY_SHIFT);
-            (flags, compressed)
+    for column in min_len..max_len {
+        for row in 0..count {
+            if let Some(&byte) = item(row).payload.get(column) {
+                raw.push(byte);
+            }
         }
-    };
-    let mut out = NetWriter::with_capacity(compressed.len() + 3);
-    out.put_u8(flags);
-    out.put_u16(raw.len() as u16);
-    out.put_bytes(&compressed);
-    Ok(EncodedAvatarBundle {
-        bytes: out.into_vec(),
-        raw_len: raw.len(),
-        compressed_len: compressed.len(),
-    })
+    }
+    for row in 0..count {
+        let entry = item(row);
+        let Some((column, value)) = entry
+            .interval_patch
+            .filter(|&(offset, _)| offset < entry.payload.len())
+        else {
+            continue;
+        };
+        let offset = if column < min_len {
+            count * column + row
+        } else {
+            // Ragged columns contain only still-live rows in sender order.
+            (0..count)
+                .map(|i| item(i).payload.len().min(column))
+                .sum::<usize>()
+                + (0..row).filter(|&i| item(i).payload.len() > column).count()
+        };
+        raw[begin + offset] = value;
+    }
 }
 
 struct AvatarBundleZstdContext {
@@ -734,11 +853,12 @@ thread_local! {
     static AVATAR_BUNDLE_ZSTD_CONTEXT: RefCell<Option<AvatarBundleZstdContext>> = const { RefCell::new(None) };
 }
 
-/// Drop this thread's cached avatar-bundle Zstandard workspace.
+/// Drop this thread's cached avatar bundle encoding and Zstandard workspaces.
 ///
 /// Called during settled idle-memory reclamation after burst caches have been
 /// pruned. The next compression lazily creates a fresh context.
 pub fn clear_current_thread_avatar_bundle_zstd_context() {
+    BUNDLE_SCRATCH.with(|scratch| *scratch.borrow_mut() = BundleScratch::default());
     AVATAR_BUNDLE_ZSTD_CONTEXT.with(|cached| {
         cached.borrow_mut().take();
     });
@@ -793,18 +913,6 @@ fn compress_avatar_bundle_zstd_fresh(raw: &[u8], level: i32) -> Result<Vec<u8>> 
         .map_err(|code| zstd_error("compressing avatar bundle with zstd", code))?;
     compressed.truncate(written);
     Ok(compressed)
-}
-
-fn write_bundle_payload(writer: &mut NetWriter, item: &AvatarBundleSlice<'_>) {
-    if let Some((offset, value)) = item.interval_patch {
-        if offset < item.payload.len() {
-            writer.put_bytes(&item.payload[..offset]);
-            writer.put_u8(value);
-            writer.put_bytes(&item.payload[offset + 1..]);
-            return;
-        }
-    }
-    writer.put_bytes(item.payload);
 }
 
 pub fn decode_avatar_bundle(bytes: &[u8]) -> Result<Vec<AvatarBundleItem>> {
@@ -1292,6 +1400,167 @@ mod tests {
             assert_eq!(reader.get_raw_len_string().unwrap(), version);
             assert_eq!(reader.remaining(), 0);
         }
+    }
+
+    fn reference_bundle(
+        items: &[AvatarBundleSlice<'_>],
+        compression: AvatarBundleCompression,
+    ) -> Result<EncodedAvatarBundle> {
+        let mut raw = NetWriter::new();
+        // v50+ bundles are grouped by channel. Keep each channel's original item order while grouping
+        // runs together; group counts are bytes, so runs longer than 255 continue as another group.
+        let mut channels = items
+            .iter()
+            .map(|item| item.original_channel)
+            .collect::<Vec<_>>();
+        channels.sort_unstable();
+        channels.dedup();
+
+        for channel in channels {
+            let matching = items
+                .iter()
+                .filter(|item| item.original_channel == channel)
+                .collect::<Vec<_>>();
+            for chunk in matching.chunks(u8::MAX as usize) {
+                if chunk.is_empty() {
+                    continue;
+                }
+                raw.put_u8(channel);
+                raw.put_u8(chunk.len() as u8);
+                for item in chunk {
+                    anyhow::ensure!(
+                        item.payload.len() <= u16::MAX as usize,
+                        "bundle item payload too large"
+                    );
+                    raw.put_u16(item.payload.len() as u16);
+                }
+
+                if channel != DELTA_CHANNEL {
+                    for item in chunk {
+                        write_bundle_payload(&mut raw, item);
+                    }
+                } else {
+                    // Current Basis transposes only delta bodies by byte column before compression.
+                    let max_len = chunk
+                        .iter()
+                        .map(|item| item.payload.len())
+                        .max()
+                        .unwrap_or(0);
+                    for offset in 0..max_len {
+                        for item in chunk {
+                            if offset < item.payload.len() {
+                                let value = item
+                                    .interval_patch
+                                    .filter(|(patch_offset, _)| *patch_offset == offset)
+                                    .map(|(_, value)| value)
+                                    .unwrap_or(item.payload[offset]);
+                                raw.put_u8(value);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let raw = raw.into_vec();
+        anyhow::ensure!(
+            raw.len() <= u16::MAX as usize,
+            "bundle raw payload too large"
+        );
+        let (flags, compressed) = match compression {
+            AvatarBundleCompression::Lz4 => (BUNDLE_CODEC_LZ4, lz4_flex::compress(&raw)),
+            AvatarBundleCompression::ZstdDictionary { level } => {
+                let compressed = compress_avatar_bundle_zstd_fresh(&raw, level)?;
+                let flags = BUNDLE_CODEC_ZSTD_DICTIONARY
+                    | (avatar_bundle_dictionary::GENERATION << BUNDLE_DICTIONARY_SHIFT);
+                (flags, compressed)
+            }
+        };
+        let mut out = NetWriter::with_capacity(compressed.len() + 3);
+        out.put_u8(flags);
+        out.put_u16(raw.len() as u16);
+        out.put_bytes(&compressed);
+        Ok(EncodedAvatarBundle {
+            bytes: out.into_vec(),
+            raw_len: raw.len(),
+            compressed_len: compressed.len(),
+        })
+    }
+
+    fn write_bundle_payload(writer: &mut NetWriter, item: &AvatarBundleSlice<'_>) {
+        if let Some((offset, value)) = item.interval_patch {
+            if offset < item.payload.len() {
+                writer.put_bytes(&item.payload[..offset]);
+                writer.put_u8(value);
+                writer.put_bytes(&item.payload[offset + 1..]);
+                return;
+            }
+        }
+        writer.put_bytes(item.payload);
+    }
+
+    #[test]
+    fn optimized_bundle_frames_match_reference_on_homogeneous_and_ragged_groups() {
+        let payloads: Vec<_> = (1..=530)
+            .map(|i| {
+                (0..(i * 37 % 113))
+                    .map(|j| (i * 13 + j * 7) as u8)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for homogeneous in [Some(12), Some(DELTA_CHANNEL), None] {
+            for n in [0, 1, 8, 63, 64, 65, 254, 255, 256, 530] {
+                let slices: Vec<_> = payloads[..n]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, body)| AvatarBundleSlice {
+                        original_channel: homogeneous
+                            .unwrap_or([DELTA_CHANNEL, 12, 7, DELTA_CHANNEL, 250][i % 5]),
+                        payload: body,
+                        interval_patch: match i % 5 {
+                            0 => None,
+                            1 => Some((body.len().saturating_sub(1), 17)),
+                            2 => Some((2, 137)),
+                            3 => Some((0, 99)),
+                            _ => Some((usize::MAX, 0)),
+                        },
+                    })
+                    .collect();
+                for codec in [
+                    AvatarBundleCompression::Lz4,
+                    AvatarBundleCompression::ZstdDictionary { level: -2 },
+                ] {
+                    let expected = reference_bundle(&slices, codec).unwrap();
+                    let got =
+                        try_encode_avatar_bundle_slices_with_compression(&slices, codec).unwrap();
+                    assert_eq!(got.bytes, expected.bytes);
+                    assert_eq!(
+                        (got.compressed_len, got.raw_len),
+                        (expected.compressed_len, expected.raw_len)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bundle_raw_limit_includes_run_headers_and_lengths() {
+        let payload = vec![7; u16::MAX as usize - 4];
+        let item = AvatarBundleSlice {
+            original_channel: 7,
+            payload: &payload,
+            interval_patch: None,
+        };
+        assert_eq!(
+            try_encode_avatar_bundle_slices(&[item]).unwrap().raw_len,
+            u16::MAX as usize
+        );
+        let empty = AvatarBundleSlice {
+            original_channel: 1,
+            payload: &[],
+            interval_patch: None,
+        };
+        assert!(try_encode_avatar_bundle_slices(&[item, empty]).is_err());
     }
 
     #[test]

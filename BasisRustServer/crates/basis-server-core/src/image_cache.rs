@@ -15,8 +15,8 @@ pub const IMAGE_MANAGER_IDENTIFIER: &str = "BasisImagePickupManager";
 
 #[derive(Clone, Copy)]
 pub(crate) struct CachePeers<'a> {
-    pub connected: &'a [u16],
-    pub animation_allowed: &'a [u16],
+    pub connected: &'a dyn Fn() -> Vec<u16>,
+    pub animation_allowed: &'a dyn Fn(u16) -> bool,
 }
 
 const OP_SPAWN: u8 = 1;
@@ -198,7 +198,7 @@ impl ImageCache {
         owner: u16,
         payload: &[u8],
         recipients: &[u16],
-        connected: &[u16],
+        connected: &dyn Fn() -> Vec<u16>,
         config: &ServerConfig,
         effects: &mut CacheEffects,
     ) {
@@ -240,7 +240,11 @@ impl ImageCache {
             replay_payloads: Vec::new(),
             bytes: cost,
         };
-        seed_already_held(&mut image, recipients, connected);
+        if recipients.is_empty() {
+            seed_already_held(&mut image, &connected());
+        } else {
+            seed_already_held(&mut image, recipients);
+        }
         self.total_bytes += cost;
         self.images.insert(id, image);
     }
@@ -355,8 +359,8 @@ impl ImageCache {
 
         if !animation && still_complete {
             effects.sends.push(cache_state_send(owner, id, true));
-            for peer in peers.connected {
-                if let Some(offer) = self.mark_offered(id, *peer) {
+            for peer in (peers.connected)() {
+                if let Some(offer) = self.mark_offered(id, peer) {
                     effects.sends.push(offer);
                 }
             }
@@ -371,7 +375,7 @@ impl ImageCache {
                         .iter()
                         .filter(|peer| {
                             **peer != image.owner
-                                && peers.animation_allowed.contains(peer)
+                                && (peers.animation_allowed)(**peer)
                                 && !image.animation_delivered.contains(peer)
                         })
                         .copied()
@@ -746,12 +750,7 @@ pub(crate) fn is_valid_image_upload(payload: &[u8]) -> bool {
     }
 }
 
-fn seed_already_held(image: &mut CachedImage, recipients: &[u16], connected: &[u16]) {
-    let peers = if recipients.is_empty() {
-        connected
-    } else {
-        recipients
-    };
+fn seed_already_held(image: &mut CachedImage, peers: &[u16]) {
     for peer in peers {
         image.offered.insert(*peer);
         image.delivered.insert(*peer);
@@ -947,6 +946,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cache_only_fetches_a_roster_for_broadcast_spawns_and_completed_stills() {
+        for population in [8, 256, 1000] {
+            for enabled in [false, true] {
+                let mut config = config();
+                config.image_cache_enabled = enabled;
+                let mut cache = ImageCache::default();
+                let calls = std::cell::Cell::new(0);
+                let connected = || {
+                    calls.set(calls.get() + 1);
+                    (0..population).collect()
+                };
+                let peers = CachePeers {
+                    connected: &connected,
+                    animation_allowed: &|_| {
+                        panic!("static images do not require animation eligibility")
+                    },
+                };
+                cache.observe(7, &spawn(1, 7, 2, 0.0), &[], peers, true, &config);
+                assert_eq!(calls.get(), usize::from(enabled));
+                cache.observe(7, &transform(1, 2.0), &[], peers, true, &config);
+                cache.observe(7, &chunk(1, 0, 4, OP_CHUNK), &[], peers, true, &config);
+                cache.observe(7, &spawn(2, 7, 2, 0.0), &[7], peers, true, &config);
+                assert_eq!(calls.get(), usize::from(enabled));
+                cache.observe(7, &chunk(1, 1, 4, OP_CHUNK), &[], peers, true, &config);
+                assert_eq!(calls.get(), 2 * usize::from(enabled));
+            }
+        }
+    }
+
     fn observe(
         cache: &mut ImageCache,
         owner: u16,
@@ -959,8 +988,8 @@ mod tests {
             payload,
             &[],
             CachePeers {
-                connected,
-                animation_allowed: connected,
+                connected: &|| connected.to_vec(),
+                animation_allowed: &|peer| connected.contains(&peer),
             },
             true,
             config,
@@ -976,8 +1005,8 @@ mod tests {
             &spawn(1, 7, 2, 12.5),
             &[7],
             CachePeers {
-                connected: &[7, 9],
-                animation_allowed: &[7, 9],
+                connected: &|| vec![7, 9],
+                animation_allowed: &|peer| [7, 9].contains(&peer),
             },
             true,
             &config,
@@ -1023,8 +1052,8 @@ mod tests {
             &spawn(id, 7, 1, 1.0),
             &[7],
             CachePeers {
-                connected: &[7, 9],
-                animation_allowed: &[7, 9],
+                connected: &|| vec![7, 9],
+                animation_allowed: &|peer| [7, 9].contains(&peer),
             },
             true,
             config,
@@ -1170,8 +1199,8 @@ mod tests {
             &spawn(2, 7, 1, 0.0),
             &[9],
             CachePeers {
-                connected: &[7, 9, 11],
-                animation_allowed: &[7, 9, 11],
+                connected: &|| vec![7, 9, 11],
+                animation_allowed: &|peer| [7, 9, 11].contains(&peer),
             },
             true,
             &config,

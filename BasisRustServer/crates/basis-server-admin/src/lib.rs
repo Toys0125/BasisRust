@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use basis_protocol::{config::ServerConfig, NetReader, NetWriter};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -32,6 +32,9 @@ pub fn normalize_ip(ip: &str) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct ModerationLists {
     state: Arc<RwLock<ModerationState>>,
+    // Serialize candidate -> disk -> publication so concurrent mutations cannot
+    // overwrite one another, while readers remain on the last committed state.
+    mutation: Arc<Mutex<()>>,
     paths: Option<Arc<ModerationPaths>>,
 }
 
@@ -122,10 +125,10 @@ impl ModerationLists {
 
     /// Reads every file before replacing state. Invalid files never discard live restrictions.
     pub fn reload(&self) -> Result<()> {
+        let _mutation = self.mutation.lock();
         let Some(paths) = &self.paths else {
             return Ok(());
         };
-        let mut state = self.state.write();
         let mut banned_players: Vec<BannedPlayer> = Vec::new();
         for mut player in
             read_xml::<BannedPlayersXml>(&paths.banned_players, "ArrayOfBannedPlayer")?.players
@@ -188,7 +191,7 @@ impl ModerationLists {
         if !paths.blacklist.exists() {
             write_line_list(&paths.blacklist, &blacklist)?;
         }
-        *state = ModerationState {
+        *self.state.write() = ModerationState {
             banned_players,
             muted_players,
             whitelist,
@@ -238,10 +241,30 @@ impl ModerationLists {
         self.set_mute(uuid, false, muted)
     }
     fn set_mute(&self, uuid: &str, voice: bool, muted: bool) -> Result<()> {
+        self.set_mute_with_persist(uuid, voice, muted, |paths, players| {
+            if let Some(paths) = paths {
+                write_xml(
+                    &paths.muted_players,
+                    &MutedPlayersXml {
+                        players: players.to_vec(),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    fn set_mute_with_persist(
+        &self,
+        uuid: &str,
+        voice: bool,
+        muted: bool,
+        persist: impl FnOnce(Option<&ModerationPaths>, &[MutedPlayer]) -> Result<()>,
+    ) -> Result<()> {
         anyhow::ensure!(!uuid.trim().is_empty(), "UUID invalid");
+        let _mutation = self.mutation.lock();
         let uuid = normalize_identity(uuid);
-        let mut state = self.state.write();
-        let mut players = state.muted_players.clone();
+        let mut players = self.state.read().muted_players.clone();
         let index = players
             .iter()
             .position(|p| p.uuid == uuid)
@@ -259,15 +282,8 @@ impl ModerationLists {
             players[index].text_muted = muted;
         }
         players.retain(|p| p.voice_muted || p.text_muted);
-        if let Some(paths) = &self.paths {
-            write_xml(
-                &paths.muted_players,
-                &MutedPlayersXml {
-                    players: players.clone(),
-                },
-            )?;
-        }
-        state.muted_players = players;
+        persist(self.paths.as_deref(), &players)?;
+        self.state.write().muted_players = players;
         Ok(())
     }
 
@@ -288,7 +304,8 @@ impl ModerationLists {
             return Ok(false);
         }
         let uuid = normalize_identity(&uuid);
-        let mut state = self.state.write();
+        let _mutation = self.mutation.lock();
+        let state = self.state.read();
         let mut values = if whitelist {
             state.whitelist.clone()
         } else {
@@ -305,6 +322,7 @@ impl ModerationLists {
         if values == before {
             return Ok(false);
         }
+        drop(state);
         if let Some(paths) = &self.paths {
             write_line_list(
                 if whitelist {
@@ -315,6 +333,7 @@ impl ModerationLists {
                 &values,
             )?;
         }
+        let mut state = self.state.write();
         if whitelist {
             state.whitelist = values;
         } else {
@@ -378,8 +397,8 @@ impl ModerationLists {
         })
     }
     fn change_bans(&self, change: impl FnOnce(&mut Vec<BannedPlayer>) -> bool) -> Result<bool> {
-        let mut state = self.state.write();
-        let mut players = state.banned_players.clone();
+        let _mutation = self.mutation.lock();
+        let mut players = self.state.read().banned_players.clone();
         if !change(&mut players) {
             return Ok(false);
         }
@@ -391,7 +410,7 @@ impl ModerationLists {
                 },
             )?;
         }
-        state.banned_players = players;
+        self.state.write().banned_players = players;
         Ok(true)
     }
 }
@@ -679,6 +698,40 @@ impl From<&ServerConfig> for GlobalState {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn stalled_mute_persistence_keeps_voice_readers_on_committed_state() {
+        let lists = ModerationLists::default();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer_lists = lists.clone();
+        let writer = std::thread::spawn(move || {
+            writer_lists.set_mute_with_persist("player", true, true, |_, _| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+
+        // This is the state consumed by realtime voice admission. It remains
+        // readable and reflects the last committed mute while disk I/O stalls.
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let reader_lists = lists.clone();
+        std::thread::spawn(move || read_tx.send(reader_lists.mute_state("player")).unwrap());
+        assert_eq!(
+            read_rx
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap(),
+            (false, false)
+        );
+
+        release_tx.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        assert_eq!(lists.mute_state("player"), (true, false));
+    }
 
     #[test]
     fn directory_sync_failure_still_reports_committed_moderation_write() {

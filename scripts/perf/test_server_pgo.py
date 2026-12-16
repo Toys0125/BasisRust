@@ -38,6 +38,7 @@ class PromotionTests(unittest.TestCase):
         for extra in [[], ['--smoke']]:
             args = parse_options(['--output', '/tmp/pgo-options-test', *extra])
             self.assertEqual((args.clients, args.minimum_clients), (300, 100))
+            self.assertEqual(args.avatar_motion, 'random-walk')
         custom = parse_options(['--output', '/tmp/pgo-options-test', '--smoke',
                                 '--clients', '150', '--minimum-clients', '100'])
         self.assertEqual((custom.clients, custom.minimum_clients), (150, 100))

@@ -2,13 +2,6 @@ use crate::observer_session::ObserverSession;
 use crate::packet_diagnostics::{DropReason, PacketDiagnostics};
 pub(crate) const OBSERVER_CANDIDATE_COUNT: usize = 3;
 
-/// Whether non-observer load-sink sockets get the bulk-unreliable receive filter.
-///
-/// The filter drops top-level `Unreliable` and `CompactMerged` datagrams in the kernel, which
-/// makes voice reception depend on how the server frames it. The Rust server frames voice as
-/// `Merged` and slips through; LiteNetLib frames it as `CompactMerged` and does not. Disable
-/// this when measuring all-client voice fanout against a non-Rust server so every leg measures
-/// the same population.
 fn legacy_fallback_enabled() -> bool {
     // Version rejections are unauthenticated LiteNetLib control traffic. Hosts
     // requiring the stronger v56 login can pin it by disabling legacy fallback.
@@ -242,7 +235,11 @@ impl BasisClient {
                 .flatten(),
             scene_session: (index == 0).then(|| config.scene_session.clone()).flatten(),
             persistence_session: config.persistence_session.clone(),
-            image_benchmark: config.image_benchmark.clone(),
+            image_benchmark: config
+                .image_benchmark
+                .as_ref()
+                .filter(|session| index < session.client_count())
+                .cloned(),
             image_network_id: AtomicU16::new(u16::MAX),
             packet_diagnostics: PacketDiagnostics::default(),
             avatar_diagnostics: ClientAvatarDiagnostics::enabled_from_env()
@@ -649,7 +646,8 @@ impl BasisClient {
             }
         };
         trace!("client {} received {:?}", self.index, packet.property);
-        self.note_received_packet();
+        let mut observation_time = None;
+        self.note_received_packet(&mut observation_time);
         match packet.property {
             PacketProperty::ConnectAccept
                 if bytes.len() == 15
@@ -659,8 +657,14 @@ impl BasisClient {
                 // Connection established: v56 no longer needs the prebuilt v55 retry.
                 self.legacy_retry_payload.lock().unwrap().take();
                 *self.remote_peer_id.lock().await = Some(remote_peer);
-                if self.index != 0 && self.avatar_observer.is_none() && load_sink_filter_enabled() {
-                    if let Err(err) = configure_load_sink_socket(&self.socket) {
+                if self.index != 0
+                    && self.avatar_observer.is_none()
+                    && self.image_benchmark.is_none()
+                    && load_sink_filter_enabled()
+                {
+                    if let Err(err) =
+                        configure_load_sink_socket(&self.socket, self.voice_diagnostics.is_some())
+                    {
                         warn!(
                             "client {} failed to enable load-sink receive filter: {err}",
                             self.index
@@ -770,9 +774,10 @@ impl BasisClient {
             PacketProperty::Unreliable => {
                 if let (Some(channel), Some(payload)) = (bytes.get(1).copied(), bytes.get(2..)) {
                     if let Some(diagnostics) = &self.voice_diagnostics {
-                        diagnostics.receive(channel, payload);
+                        diagnostics.receive_with_time(channel, payload, &mut observation_time);
                     }
-                    self.observe_avatar_channel(channel, payload).await;
+                    self.observe_avatar_channel_with_time(channel, payload, &mut observation_time)
+                        .await;
                 }
             }
             PacketProperty::Merged => {
@@ -802,7 +807,8 @@ impl BasisClient {
                     // the CompactMerged arm. Anything else (Channeled/Ack for
                     // the ACK window, Ping, ...) keeps the recursive path.
                     if entry.len() >= 2 && entry[0] & 0x1f == PacketProperty::Unreliable as u8 {
-                        self.handle_unreliable_entry(entry[1], &entry[2..]).await;
+                        self.handle_unreliable_entry(entry[1], &entry[2..], &mut observation_time)
+                            .await;
                         continue;
                     }
                     Box::pin(self.handle_packet(entry)).await?;
@@ -881,7 +887,8 @@ impl BasisClient {
                         // packet, so run the direct entry dispatch instead
                         // of synthesizing header bytes (one alloc + memcpy
                         // + re-parse + Box::pin per entry).
-                        self.handle_unreliable_entry(channel, payload).await;
+                        self.handle_unreliable_entry(channel, payload, &mut observation_time)
+                            .await;
                     }
                 }
             }
@@ -893,10 +900,11 @@ impl BasisClient {
     /// Per-packet observer bookkeeping from `handle_packet`'s prologue, split
     /// out so merged-packet entries can run it without re-entering `handle_packet`.
     #[inline]
-    fn note_received_packet(&self) {
+    fn note_received_packet(&self, observation_time: &mut Option<std::time::Instant>) {
         if self.connected.load(Ordering::Acquire) && self.in_use.load(Ordering::Acquire) {
             if let Some(session) = &self.avatar_observer {
-                session.note_packet((self.index, self.connect_time), std::time::Instant::now());
+                let now = *observation_time.get_or_insert_with(std::time::Instant::now);
+                session.note_packet((self.index, self.connect_time), now);
             }
         }
     }
@@ -906,27 +914,47 @@ impl BasisClient {
     /// Unreliable body, without re-entering `handle_packet` (no re-parse,
     /// no Box::pin per entry).
     #[inline]
-    async fn handle_unreliable_entry(&self, channel: u8, payload: &[u8]) {
+    async fn handle_unreliable_entry(
+        &self,
+        channel: u8,
+        payload: &[u8],
+        observation_time: &mut Option<std::time::Instant>,
+    ) {
         trace!(
             "client {} received {:?}",
             self.index,
             PacketProperty::Unreliable
         );
-        self.note_received_packet();
+        self.note_received_packet(observation_time);
         if let Some(diagnostics) = &self.voice_diagnostics {
-            diagnostics.receive(channel, payload);
+            diagnostics.receive_with_time(channel, payload, observation_time);
         }
-        self.observe_avatar_channel(channel, payload).await;
+        self.observe_avatar_channel_with_time(channel, payload, observation_time)
+            .await;
     }
 
+    #[cfg(test)]
     pub(crate) async fn observe_avatar_channel(&self, channel: u8, payload: &[u8]) {
+        let mut observation_time = None;
+        self.observe_avatar_channel_with_time(channel, payload, &mut observation_time)
+            .await;
+    }
+
+    async fn observe_avatar_channel_with_time(
+        &self,
+        channel: u8,
+        payload: &[u8],
+        observation_time: &mut Option<std::time::Instant>,
+    ) {
+        let mut image_scene = false;
         if matches!(channel, channels::SCENE | channels::DIRECT_SCENE_SERVER) {
             let image_network_id = self.image_network_id.load(Ordering::Acquire);
             if let (Some(session), true) = (&self.image_benchmark, image_network_id != u16::MAX) {
+                image_scene = payload.get(2..4) == Some(image_network_id.to_le_bytes().as_slice());
                 session.observe(self.index, image_network_id, payload);
             }
         }
-        if channel == channels::SCENE {
+        if channel == channels::SCENE && !image_scene {
             if let Some(session) = &self.scene_session {
                 session.observe(payload);
             }
@@ -939,7 +967,7 @@ impl BasisClient {
         }
         let observer_position = self.pose.lock().await.position();
         if let Some(mut state) = session.lock() {
-            let now = std::time::Instant::now();
+            let now = *observation_time.get_or_insert_with(std::time::Instant::now);
             // Check after locking: a deactivated/replaced client must not reclaim ownership.
             if self.connected.load(Ordering::Acquire)
                 && self.in_use.load(Ordering::Acquire)
@@ -1012,6 +1040,29 @@ impl BasisClient {
             .await
     }
 
+    pub(crate) fn accept_channeled_sequence(
+        &self,
+        channel_id: u8,
+        sequence: u16,
+        fragmented: bool,
+    ) -> bool {
+        match DeliveryMethod::from_channel_id(channel_id) {
+            DeliveryMethod::ReliableSequenced if fragmented => return false,
+            DeliveryMethod::ReliableOrdered
+            | DeliveryMethod::ReliableUnordered
+            | DeliveryMethod::ReliableSequenced => {}
+            _ => return true,
+        }
+        let Some(is_new) = self
+            .reliable_receive_state()
+            .map(|mut state| state.mark_reliable(channel_id, sequence))
+        else {
+            return false;
+        };
+        self.ack_pending.store(true, Ordering::Relaxed);
+        is_new
+    }
+
     async fn handle_channeled_packet(
         &self,
         channel_id: u8,
@@ -1020,32 +1071,8 @@ impl BasisClient {
         fragmented: bool,
     ) -> Result<()> {
         let channel = channel_id / 4;
-        let delivery = DeliveryMethod::from_channel_id(channel_id);
-        if matches!(
-            delivery,
-            DeliveryMethod::ReliableOrdered | DeliveryMethod::ReliableUnordered
-        ) {
-            // Record first, then let the ACK flush pick the window up: `ack_window` reports what
-            // has been received so far, so the sequence being handled has to be in the bitmap.
-            // `mark_new` also arms the channel's dirty flag -- for duplicates too, which is
-            // what lets a lost ACK recover -- and the flush sends one datagram per armed
-            // channel rather than one per received packet.
-            let Some(is_new) = self
-                .reliable_receive_state()
-                .map(|mut state| state.mark_new(channel_id, sequence))
-            else {
-                return Ok(());
-            };
-            self.ack_pending.store(true, Ordering::Relaxed);
-            if !is_new {
-                trace!(
-                    "client {} suppressed duplicate reliable packet channel_id={} sequence={}",
-                    self.index,
-                    channel_id,
-                    sequence
-                );
-                return Ok(());
-            }
+        if !self.accept_channeled_sequence(channel_id, sequence, fragmented) {
+            return Ok(());
         }
 
         let mut assembled = None;
@@ -1085,16 +1112,18 @@ impl BasisClient {
             diagnostics.receive(channel, payload);
         }
 
+        let mut image_scene = false;
         if matches!(channel, channels::SCENE | channels::DIRECT_SCENE_SERVER) {
             if let (Some(session), Some(network_id)) = (
                 &self.image_benchmark,
                 (self.image_network_id.load(Ordering::Acquire) != u16::MAX)
                     .then(|| self.image_network_id.load(Ordering::Relaxed)),
             ) {
+                image_scene = payload.get(2..4) == Some(network_id.to_le_bytes().as_slice());
                 session.observe(self.index, network_id, payload);
             }
         }
-        if channel == channels::SCENE {
+        if channel == channels::SCENE && !image_scene {
             if let Some(session) = &self.scene_session {
                 session.observe(payload);
             }
@@ -1230,15 +1259,9 @@ impl BasisClient {
         Ok(())
     }
 
-    /// Acknowledge every channel whose receive window has changed since the last ACK.
-    ///
-    /// This is LiteNetLib's batching: the C# sets `_mustSendAcks` on arrival and flushes the
-    /// accumulated window from `SendNextPackets` on the network update tick, so a burst of
-    /// reliable packets costs one ACK rather than one per packet. The bytes are identical either
-    /// way -- a full window with the same window start -- so this changes volume, not protocol.
-    ///
-    /// Windows are rendered under the lock and sent outside it, so a slow socket write never
-    /// blocks packet reception.
+    /// Flush one ACK per dirty channel: the absolute bitmap for ordered/unordered traffic,
+    /// or just the latest sequence for reliable sequenced traffic. Snapshot under the lock
+    /// so socket writes never block reception.
     pub(crate) async fn flush_acks(&self) -> Result<()> {
         let pending = {
             let Some(mut received) = self.reliable_receive_state() else {
@@ -1249,7 +1272,7 @@ impl BasisClient {
                 .into_iter()
                 .filter_map(|channel_id| {
                     received
-                        .ack_window(channel_id)
+                        .ack_for_channel(channel_id)
                         .map(|window| (channel_id, window))
                 })
                 .collect::<Vec<_>>()

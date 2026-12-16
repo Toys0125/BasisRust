@@ -18,7 +18,7 @@ use std::{
 use tokio::sync::mpsc;
 
 const INBOX_CAPACITY: usize = 1024;
-const FANOUT_LANES: usize = 4;
+const FANOUT_LANES: usize = 8;
 const LANE_CAPACITY: usize = 2;
 const MAX_BATCH_MESSAGES: usize = 128;
 const MAX_BATCH_BYTES: usize = 64 * 1024;
@@ -95,7 +95,7 @@ struct PendingPermit {
 }
 
 impl PendingPermit {
-    fn reserve(pending: Arc<AtomicU64>, limit: u64) -> Option<(Self, u64)> {
+    fn reserve_count(pending: &Arc<AtomicU64>, limit: u64) -> Option<u64> {
         let previous = pending
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 if limit != 0 && count >= limit {
@@ -105,15 +105,23 @@ impl PendingPermit {
                 }
             })
             .ok()?;
-        Some((Self { pending, count: 1 }, previous + 1))
+        Some(previous + 1)
     }
-}
 
-impl PendingPermit {
-    fn absorb(&mut self, mut other: Self) {
-        debug_assert!(Arc::ptr_eq(&self.pending, &other.pending));
-        self.count += other.count;
-        other.count = 0;
+    #[cfg(test)]
+    fn reserve(pending: &Arc<AtomicU64>, limit: u64) -> Option<(Self, u64)> {
+        let depth = Self::reserve_count(pending, limit)?;
+        Some((
+            Self {
+                pending: pending.clone(),
+                count: 1,
+            },
+            depth,
+        ))
+    }
+
+    fn grouped(pending: Arc<AtomicU64>, count: u64) -> Self {
+        Self { pending, count }
     }
 }
 
@@ -125,28 +133,57 @@ impl Drop for PendingPermit {
     }
 }
 
-struct ReservedRecipient {
-    session: PeerSession,
-    permit: PendingPermit,
-}
-
 struct Input {
     payload: Bytes,
-    recipients: Vec<ReservedRecipient>,
+    roster: Arc<Vec<SceneRecipient>>,
+    admitted: Vec<u64>,
+    admitted_count: u64,
     counters: SharedCounters,
+}
+
+impl Input {
+    fn admitted_at(&self, recipient: usize) -> bool {
+        self.admitted
+            .get(recipient / 64)
+            .is_some_and(|word| word & (1u64 << (recipient % 64)) != 0)
+    }
+
+    fn transfer_recipient(&mut self, recipient: usize) {
+        let bit = 1u64 << (recipient % 64);
+        let word = &mut self.admitted[recipient / 64];
+        debug_assert_ne!(*word & bit, 0);
+        *word &= !bit;
+        self.admitted_count -= 1;
+    }
 }
 
 impl Drop for Input {
     fn drop(&mut self) {
-        self.counters
-            .pending
-            .fetch_sub(self.recipients.len() as u64, Ordering::Relaxed);
+        let mut released = 0u64;
+        for (word_index, word) in self.admitted.iter_mut().enumerate() {
+            let mut bits = *word;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if let Some(recipient) = self.roster.get(word_index * 64 + bit) {
+                    recipient.pending.fetch_sub(1, Ordering::Relaxed);
+                    released += 1;
+                }
+            }
+            *word = 0;
+        }
+        debug_assert_eq!(released, self.admitted_count);
+        if released != 0 {
+            self.counters.pending.fetch_sub(released, Ordering::Relaxed);
+        }
+        self.admitted_count = 0;
     }
 }
 
 struct TargetBatch {
     session: PeerSession,
-    packets: Vec<(u8, Bytes)>,
+    payloads: Arc<Vec<(u8, Bytes)>>,
+    message_mask: u128,
     permit: PendingPermit,
     counters: SharedCounters,
 }
@@ -163,6 +200,7 @@ type LaneBatch = Vec<TargetBatch>;
 
 pub(super) struct SceneRelay {
     peer_queue_limit: u64,
+    roster: Mutex<Arc<Vec<SceneRecipient>>>,
     sender: Mutex<Option<mpsc::Sender<Input>>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     counters: SharedCounters,
@@ -190,20 +228,26 @@ pub(super) fn eligible(channel: u8, delivery: DeliveryMethod, recipients: &[Peer
     channel == channels::SCENE && delivery == DeliveryMethod::Unreliable && recipients.is_empty()
 }
 
+#[cfg(test)]
 pub(super) fn snapshot_recipients(
     peers: &DashMap<PeerId, ConnectedPeer>,
     source: PeerId,
 ) -> Vec<SceneRecipient> {
-    peers
-        .iter()
-        .filter(|peer| *peer.key() != source)
-        .filter_map(|peer| {
-            peer.session.clone().map(|session| SceneRecipient {
-                session,
-                pending: peer.scene_pending.clone(),
-            })
-        })
+    roster_recipients(peers)
+        .into_iter()
+        .filter(|recipient| recipient.session.peer_id() != source)
         .collect()
+}
+
+fn roster_recipients(peers: &DashMap<PeerId, ConnectedPeer>) -> Vec<SceneRecipient> {
+    let mut recipients = Vec::with_capacity(peers.len());
+    recipients.extend(peers.iter().filter_map(|peer| {
+        peer.session.clone().map(|session| SceneRecipient {
+            session,
+            pending: peer.scene_pending.clone(),
+        })
+    }));
+    recipients
 }
 
 impl SceneRelay {
@@ -286,54 +330,84 @@ impl SceneRelay {
         );
         Ok(Self {
             peer_queue_limit,
+            roster: Mutex::new(Arc::new(roster_recipients(&peers))),
             sender: Mutex::new(Some(sender)),
             threads: Mutex::new(threads),
             counters,
         })
     }
 
+    #[cfg(test)]
     pub(super) async fn enqueue(
         &self,
         payload: Bytes,
         recipients: Vec<SceneRecipient>,
+    ) -> Result<()> {
+        self.enqueue_roster(payload, Arc::new(recipients), None)
+            .await
+    }
+
+    pub(super) async fn enqueue_broadcast(&self, payload: Bytes, source: PeerId) -> Result<()> {
+        let roster = self.roster.lock().clone();
+        self.enqueue_roster(payload, roster, Some(source)).await
+    }
+
+    pub(super) fn refresh_roster(&self, peers: &DashMap<PeerId, ConnectedPeer>) {
+        let mut roster = self.roster.lock();
+        *roster = Arc::new(roster_recipients(peers));
+    }
+
+    async fn enqueue_roster(
+        &self,
+        payload: Bytes,
+        roster: Arc<Vec<SceneRecipient>>,
+        excluded_peer: Option<PeerId>,
     ) -> Result<()> {
         let sender = self.sender.lock().clone();
         let Some(sender) = sender else {
             self.counters.enqueue_errors.fetch_add(1, Ordering::Relaxed);
             anyhow::bail!("scene relay admission closed");
         };
-        let count = recipients.len();
-        let mut admitted = Vec::with_capacity(count);
+        let mut considered = 0u64;
+        let mut rejected = 0u64;
+        let mut admitted_count = 0u64;
         let mut peak = 0;
-        for recipient in recipients {
-            if let Some((permit, depth)) =
-                PendingPermit::reserve(recipient.pending, self.peer_queue_limit)
+        let mut admitted = vec![0u64; roster.len().div_ceil(64)];
+        for (index, recipient) in roster.iter().enumerate() {
+            if excluded_peer == Some(recipient.session.peer_id()) {
+                continue;
+            }
+            considered += 1;
+            if let Some(depth) =
+                PendingPermit::reserve_count(&recipient.pending, self.peer_queue_limit)
             {
+                admitted[index / 64] |= 1u64 << (index % 64);
+                admitted_count += 1;
                 peak = peak.max(depth);
-                admitted.push(ReservedRecipient {
-                    session: recipient.session,
-                    permit,
-                });
+            } else {
+                rejected += 1;
             }
         }
         self.counters
             .rejected
-            .fetch_add((count - admitted.len()) as u64, Ordering::Relaxed);
-        if count != 0 && admitted.is_empty() {
+            .fetch_add(rejected, Ordering::Relaxed);
+        if considered != 0 && admitted_count == 0 {
             return Ok(());
         }
         self.counters
             .admitted
-            .fetch_add(admitted.len() as u64, Ordering::Relaxed);
+            .fetch_add(admitted_count, Ordering::Relaxed);
         self.counters
             .pending
-            .fetch_add(admitted.len() as u64, Ordering::Relaxed);
+            .fetch_add(admitted_count, Ordering::Relaxed);
         self.counters
             .peak_peer_pending
             .fetch_max(peak, Ordering::Relaxed);
         let input = Input {
             payload,
-            recipients: admitted,
+            roster,
+            admitted,
+            admitted_count,
             counters: self.counters.clone(),
         };
         let result = match sender.try_send(input) {
@@ -467,7 +541,7 @@ fn collect(
                 counters.send_errors.fetch_add(
                     batch
                         .iter()
-                        .map(|target| target.packets.len() as u64)
+                        .map(|target| target.message_mask.count_ones() as u64)
                         .sum::<u64>(),
                     Ordering::Relaxed,
                 );
@@ -478,29 +552,56 @@ fn collect(
     // Dropping senders closes each lane after its queued batches; owners join every lane.
 }
 
-fn group_recipients(batch: Vec<Input>) -> Vec<LaneBatch> {
+fn group_recipients(mut batch: Vec<Input>) -> Vec<LaneBatch> {
+    debug_assert!(batch.len() <= MAX_BATCH_MESSAGES);
+    let payloads = Arc::new(
+        batch
+            .iter()
+            .map(|input| (channels::SCENE, input.payload.clone()))
+            .collect::<Vec<_>>(),
+    );
     let mut targets: HashMap<PeerId, Vec<TargetBatch>> = HashMap::new();
-    for mut input in batch {
-        for recipient in std::mem::take(&mut input.recipients) {
-            let session = recipient.session;
-            let groups = targets.entry(session.peer_id()).or_default();
-            if let Some(target) = groups.iter_mut().find(|target| {
-                target.session.same_connection(&session)
-                    && Arc::ptr_eq(&target.permit.pending, &recipient.permit.pending)
+    let mut start = 0usize;
+    while start < batch.len() {
+        let roster = Arc::clone(&batch[start].roster);
+        let mut end = start + 1;
+        while end < batch.len() && Arc::ptr_eq(&roster, &batch[end].roster) {
+            end += 1;
+        }
+
+        // Recipient-major traversal clones a session and pending Arc once per recipient per
+        // exact roster run, while its mask identifies this recipient's admitted messages.
+        for (recipient_index, recipient) in roster.iter().enumerate() {
+            let mut message_mask = 0u128;
+            let mut permit_count = 0u64;
+            for (offset, input) in batch[start..end].iter_mut().enumerate() {
+                if input.admitted_at(recipient_index) {
+                    message_mask |= 1u128 << (start + offset);
+                    permit_count += 1;
+                    input.transfer_recipient(recipient_index);
+                }
+            }
+            if permit_count == 0 {
+                continue;
+            }
+            let groups = targets.entry(recipient.session.peer_id()).or_default();
+            if let Some(target) = groups.last_mut().filter(|target| {
+                target.session.same_connection(&recipient.session)
+                    && Arc::ptr_eq(&target.permit.pending, &recipient.pending)
             }) {
-                target
-                    .packets
-                    .push((channels::SCENE, input.payload.clone()));
-                target.permit.absorb(recipient.permit);
+                target.message_mask |= message_mask;
+                target.permit.count += permit_count;
             } else {
                 groups.push(TargetBatch {
-                    session,
-                    packets: vec![(channels::SCENE, input.payload.clone())],
-                    permit: recipient.permit,
-                    counters: input.counters.clone(),
+                    session: recipient.session.clone(),
+                    payloads: payloads.clone(),
+                    message_mask,
+                    permit: PendingPermit::grouped(recipient.pending.clone(), permit_count),
+                    counters: batch[start].counters.clone(),
                 });
             }
         }
+        start = end;
     }
     let mut lanes: Vec<LaneBatch> = (0..FANOUT_LANES).map(|_| Vec::new()).collect();
     for (peer, targets) in targets {
@@ -515,7 +616,7 @@ fn send_target(
     counters: &Counters,
     target: TargetBatch,
 ) {
-    let count = target.packets.len() as u64;
+    let count = target.message_mask.count_ones() as u64;
     let authenticated = peers.get(&target.session.peer_id()).is_some_and(|peer| {
         peer.session
             .as_ref()
@@ -530,7 +631,19 @@ fn send_target(
     // incarnation; snapshots never turn into a fresh numeric-peer lookup.
     let _lease = lease;
     counters.attempted.fetch_add(count, Ordering::Relaxed);
-    match transport.try_send_session_many_unreliable_packets(&target.session, &target.packets) {
+    let result = if target.message_mask == full_message_mask(target.payloads.len()) {
+        transport.try_send_session_many_unreliable_packets(&target.session, &target.payloads)
+    } else {
+        let packets = target
+            .payloads
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| target.message_mask & (1u128 << index) != 0)
+            .map(|(_, (channel, payload))| (*channel, payload.clone()))
+            .collect::<Vec<_>>();
+        transport.try_send_session_many_unreliable_packets(&target.session, &packets)
+    };
+    match result {
         Ok(datagrams) => {
             counters
                 .datagrams
@@ -543,6 +656,15 @@ fn send_target(
     }
     // A partial result is a datagram count only. Socket refusals are recorded by
     // the existing transport wouldBlock/nonReliableDroppedDatagrams counters.
+}
+
+fn full_message_mask(count: usize) -> u128 {
+    debug_assert!(count <= MAX_BATCH_MESSAGES);
+    match count {
+        0 => 0,
+        128 => u128::MAX,
+        count => (1u128 << count) - 1,
+    }
 }
 
 #[cfg(test)]
@@ -658,20 +780,51 @@ mod tests {
         (output, merged)
     }
 
+    fn reserved_mask_input(
+        payload: &'static [u8],
+        roster: Arc<Vec<SceneRecipient>>,
+        admitted_indices: &[usize],
+        counters: SharedCounters,
+    ) -> Input {
+        let mut admitted = vec![0u64; roster.len().div_ceil(64)];
+        for &index in admitted_indices {
+            assert!(PendingPermit::reserve_count(&roster[index].pending, 70).is_some());
+            admitted[index / 64] |= 1u64 << (index % 64);
+        }
+        let admitted_count = admitted_indices.len() as u64;
+        counters
+            .admitted
+            .fetch_add(admitted_count, Ordering::Relaxed);
+        counters
+            .pending
+            .fetch_add(admitted_count, Ordering::Relaxed);
+        Input {
+            payload: Bytes::from_static(payload),
+            roster,
+            admitted,
+            admitted_count,
+            counters,
+        }
+    }
+
     fn reserved_input(
         payload: &'static [u8],
         session: PeerSession,
         pending: Arc<AtomicU64>,
         counters: SharedCounters,
     ) -> Input {
-        let (permit, _) = PendingPermit::reserve(pending, 70).unwrap();
-        counters.admitted.fetch_add(1, Ordering::Relaxed);
-        counters.pending.fetch_add(1, Ordering::Relaxed);
-        Input {
-            payload: Bytes::from_static(payload),
-            recipients: vec![ReservedRecipient { session, permit }],
-            counters,
-        }
+        let roster = Arc::new(vec![SceneRecipient { session, pending }]);
+        reserved_mask_input(payload, roster, &[0], counters)
+    }
+
+    fn admitted_sessions(input: &Input) -> Vec<PeerSession> {
+        input
+            .roster
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| input.admitted_at(*index))
+            .map(|(_, recipient)| recipient.session.clone())
+            .collect()
     }
 
     #[test]
@@ -684,7 +837,7 @@ mod tests {
             let barrier = barrier.clone();
             threads.push(thread::spawn(move || {
                 let permits: Vec<_> = (0..10)
-                    .filter_map(|_| PendingPermit::reserve(pending.clone(), 70))
+                    .filter_map(|_| PendingPermit::reserve(&pending, 70))
                     .collect();
                 assert!(pending.load(Ordering::Relaxed) <= 70);
                 barrier.wait();
@@ -694,7 +847,7 @@ mod tests {
         }
         barrier.wait();
         assert_eq!(pending.load(Ordering::Relaxed), 70);
-        assert!(PendingPermit::reserve(pending.clone(), 70).is_none());
+        assert!(PendingPermit::reserve(&pending, 70).is_none());
         barrier.wait();
         assert_eq!(
             threads
@@ -705,11 +858,173 @@ mod tests {
         );
         assert_eq!(pending.load(Ordering::Relaxed), 0);
         let unlimited: Vec<_> = (0..71)
-            .map(|_| PendingPermit::reserve(pending.clone(), 0).unwrap())
+            .map(|_| PendingPermit::reserve(&pending, 0).unwrap())
             .collect();
         assert_eq!(pending.load(Ordering::Relaxed), 71);
         drop(unlimited);
         assert_eq!(pending.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn collector_shares_batch_payloads_and_preserves_recipient_sequences() {
+        let (transport, mut events) = TransportHandle::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let (first, _) = connect(&transport, &mut events, 1).await;
+        let (second, _) = connect(&transport, &mut events, 2).await;
+        let counters = new_counters();
+        let first_pending = Arc::new(AtomicU64::new(0));
+        let second_pending = Arc::new(AtomicU64::new(0));
+        let roster = Arc::new(vec![
+            SceneRecipient {
+                session: first.clone(),
+                pending: first_pending.clone(),
+            },
+            SceneRecipient {
+                session: second.clone(),
+                pending: second_pending.clone(),
+            },
+        ]);
+        let grouped = group_recipients(vec![
+            reserved_mask_input(b"one", roster.clone(), &[0], counters.clone()),
+            reserved_mask_input(b"two", roster.clone(), &[0], counters.clone()),
+            reserved_mask_input(b"two", roster.clone(), &[1], counters.clone()),
+            reserved_mask_input(b"three", roster, &[0], counters.clone()),
+        ]);
+        let targets: Vec<_> = grouped.into_iter().flatten().collect();
+        let first_target = targets
+            .iter()
+            .find(|target| target.session.same_connection(&first))
+            .unwrap();
+        let second_target = targets
+            .iter()
+            .find(|target| target.session.same_connection(&second))
+            .unwrap();
+
+        assert_eq!(first_target.message_mask, 0b1011);
+        assert_eq!(second_target.message_mask, 0b0100);
+        assert!(Arc::ptr_eq(&first_target.payloads, &second_target.payloads));
+        assert_eq!(
+            first_target
+                .payloads
+                .iter()
+                .map(|(_, payload)| payload.as_ref())
+                .collect::<Vec<_>>(),
+            [b"one".as_slice(), b"two", b"two", b"three"]
+        );
+        assert_eq!(full_message_mask(128), u128::MAX);
+        drop(targets);
+        assert_eq!(first_pending.load(Ordering::Relaxed), 0);
+        assert_eq!(second_pending.load(Ordering::Relaxed), 0);
+        transport.shutdown();
+    }
+
+    #[tokio::test]
+    async fn grouping_preserves_consecutive_roster_runs_and_replacement_order() {
+        let (old_transport, mut old_events) = TransportHandle::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let (old, _) = connect(&old_transport, &mut old_events, 31).await;
+        let (new_transport, mut new_events) = TransportHandle::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let (replacement, _) = connect(&new_transport, &mut new_events, 32).await;
+        assert_eq!(old.peer_id(), replacement.peer_id());
+        let old_pending = Arc::new(AtomicU64::new(0));
+        let new_pending = Arc::new(AtomicU64::new(0));
+        let old_roster = Arc::new(vec![SceneRecipient {
+            session: old.clone(),
+            pending: old_pending.clone(),
+        }]);
+        let new_roster = Arc::new(vec![SceneRecipient {
+            session: replacement.clone(),
+            pending: new_pending.clone(),
+        }]);
+        let counters = new_counters();
+        let targets: Vec<_> = group_recipients(vec![
+            reserved_mask_input(b"old-a", old_roster.clone(), &[0], counters.clone()),
+            reserved_mask_input(b"old-b", old_roster.clone(), &[0], counters.clone()),
+            reserved_mask_input(b"new-c", new_roster, &[0], counters.clone()),
+            reserved_mask_input(b"old-d", old_roster, &[0], counters.clone()),
+        ])
+        .into_iter()
+        .flatten()
+        .collect();
+        assert_eq!(targets.len(), 3);
+        assert!(targets[0].session.same_connection(&old));
+        assert_eq!(targets[0].message_mask, 0b0011);
+        assert!(targets[1].session.same_connection(&replacement));
+        assert_eq!(targets[1].message_mask, 0b0100);
+        assert!(targets[2].session.same_connection(&old));
+        assert_eq!(targets[2].message_mask, 0b1000);
+        drop(targets);
+        assert_eq!(old_pending.load(Ordering::Relaxed), 0);
+        assert_eq!(new_pending.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.pending.load(Ordering::Relaxed), 0);
+        old_transport.shutdown();
+        new_transport.shutdown();
+    }
+
+    #[tokio::test]
+    async fn cached_roster_tracks_membership_and_excludes_broadcast_source() {
+        let (transport, mut events) = TransportHandle::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let (source, _) = connect(&transport, &mut events, 11).await;
+        let (other, _) = connect(&transport, &mut events, 12).await;
+        let (sender, mut receiver) = mpsc::channel(8);
+        let peers = DashMap::new();
+        admit(&peers, &source);
+        admit(&peers, &other);
+        let relay = SceneRelay {
+            peer_queue_limit: 0,
+            roster: Mutex::new(Arc::new(Vec::new())),
+            sender: Mutex::new(Some(sender)),
+            threads: Mutex::new(Vec::new()),
+            counters: Arc::new(Counters::default()),
+        };
+
+        relay.refresh_roster(&peers);
+        relay
+            .enqueue_broadcast(Bytes::from_static(b"initial"), source.peer_id())
+            .await
+            .unwrap();
+        let initial = receiver.recv().await.unwrap();
+        let initial_recipients = admitted_sessions(&initial);
+        assert_eq!(initial_recipients.len(), 1);
+        assert!(initial_recipients[0].same_connection(&other));
+        drop(initial);
+
+        let (newcomer, _) = connect(&transport, &mut events, 13).await;
+        admit(&peers, &newcomer);
+        relay.refresh_roster(&peers);
+        relay
+            .enqueue_broadcast(Bytes::from_static(b"joined"), source.peer_id())
+            .await
+            .unwrap();
+        let joined = receiver.recv().await.unwrap();
+        let joined_recipients = admitted_sessions(&joined);
+        assert_eq!(joined_recipients.len(), 2);
+        assert!(joined_recipients
+            .iter()
+            .any(|session| session.same_connection(&other)));
+        assert!(joined_recipients
+            .iter()
+            .any(|session| session.same_connection(&newcomer)));
+        drop(joined);
+
+        peers.remove(&other.peer_id());
+        relay.refresh_roster(&peers);
+        relay
+            .enqueue_broadcast(Bytes::from_static(b"left"), source.peer_id())
+            .await
+            .unwrap();
+        let left = receiver.recv().await.unwrap();
+        let left_recipients = admitted_sessions(&left);
+        assert_eq!(left_recipients.len(), 1);
+        assert!(left_recipients[0].same_connection(&newcomer));
+        drop(left);
+        transport.shutdown();
     }
 
     #[tokio::test]
@@ -725,6 +1040,7 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(8);
         let relay = SceneRelay {
             peer_queue_limit: 2,
+            roster: Mutex::new(Arc::new(Vec::new())),
             sender: Mutex::new(Some(sender)),
             threads: Mutex::new(Vec::new()),
             counters: Arc::new(Counters::default()),
@@ -757,8 +1073,9 @@ mod tests {
         let first = receiver.recv().await.unwrap();
         let second = receiver.recv().await.unwrap();
         let mixed = receiver.recv().await.unwrap();
-        assert_eq!(mixed.recipients.len(), 1);
-        assert!(mixed.recipients[0].session.same_connection(&healthy));
+        let mixed_recipients = admitted_sessions(&mixed);
+        assert_eq!(mixed_recipients.len(), 1);
+        assert!(mixed_recipients[0].same_connection(&healthy));
         assert!(receiver.try_recv().is_err());
         assert_eq!(relay.snapshot().rejected_recipient_messages, 2);
         assert_eq!(relay.snapshot().admitted_recipient_messages, 3);
@@ -851,6 +1168,7 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(1);
         let relay = Arc::new(SceneRelay {
             peer_queue_limit: 70,
+            roster: Mutex::new(Arc::new(Vec::new())),
             sender: Mutex::new(Some(sender)),
             threads: Mutex::new(Vec::new()),
             counters: Arc::new(Counters::default()),
@@ -1057,6 +1375,7 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(1);
         let relay = Arc::new(SceneRelay {
             peer_queue_limit: 0,
+            roster: Mutex::new(Arc::new(Vec::new())),
             sender: Mutex::new(Some(sender)),
             threads: Mutex::new(Vec::new()),
             counters: Arc::new(Counters::default()),

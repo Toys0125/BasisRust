@@ -5,7 +5,7 @@ use tokio::{
     sync::mpsc,
 };
 
-const CONSOLE_HELP: &str = "Console commands:\n  voice              enable voice simulation\n  add [count]        add clients (default: 100)\n  quit [batch] [ms]  disconnect in batches (default batch/delay: 100/250ms)";
+const CONSOLE_HELP: &str = "Console commands:\n  voice              enable voice simulation\n  add [count]        add clients (default: 100)\n  report             write the configured avatar and Scene observer CSVs\n  quit [batch] [ms]  disconnect in batches (default batch/delay: 100/250ms)";
 
 #[derive(Debug, PartialEq, Eq)]
 enum ConsoleInput {
@@ -18,6 +18,7 @@ fn parse_console_command(line: &str) -> Option<ConsoleInput> {
     let command = parts.next()?.to_ascii_lowercase();
     let command = match command.as_str() {
         "voice" | "v" => Some(ConsoleCommand::EnableVoice),
+        "report" => Some(ConsoleCommand::Report),
         "enable"
             if parts
                 .next()
@@ -82,6 +83,10 @@ mod tests {
     use ConsoleInput::Client;
     #[test]
     fn console_commands_default_to_voice_add_100_and_batched_quit() {
+        assert_eq!(
+            parse_console_command("report"),
+            Some(Client(ConsoleCommand::Report))
+        );
         assert_eq!(
             parse_console_command("voice"),
             Some(Client(ConsoleCommand::EnableVoice))
