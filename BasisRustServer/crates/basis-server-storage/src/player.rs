@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     fs,
     path::PathBuf,
@@ -39,16 +40,6 @@ impl PlayerRecord {
 
     pub(crate) fn entry_count(&self) -> usize {
         self.scopes.values().map(BTreeMap::len).sum()
-    }
-
-    fn storage_bytes(&self) -> usize {
-        if self.scopes.is_empty() {
-            0
-        } else {
-            serde_json::to_vec(self)
-                .expect("player record contains only strings and bytes")
-                .len()
-        }
     }
 }
 
@@ -171,9 +162,47 @@ impl RateLimiter {
 #[derive(Debug, Default)]
 struct State {
     // Only the memory backend retains records; files are read on demand.
-    records: HashMap<String, PlayerRecord>,
+    records: HashMap<String, MemoryEntry>,
     memory_bytes: usize,
     budgets: RateLimiter,
+}
+
+#[derive(Debug)]
+struct MemoryEntry {
+    record: PlayerRecord,
+    serialized_bytes: usize,
+    logical_bytes: usize,
+}
+
+impl MemoryEntry {
+    fn new(record: PlayerRecord, logical_bytes: usize) -> Self {
+        let serialized_bytes = if record.scopes.is_empty() {
+            0
+        } else {
+            let mut writer = CountingWriter::default();
+            serde_json::to_writer(&mut writer, &record)
+                .expect("player record contains only strings and bytes");
+            writer.0
+        };
+        Self {
+            record,
+            serialized_bytes,
+            logical_bytes,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -426,45 +455,65 @@ impl PlayerStorage {
                 return reply;
             }
         };
-        let record = match state.records.get(owner) {
-            Some(record) => record.clone(),
-            None => match self.read_account(owner) {
-                Ok(record) => record,
-                Err(_) => {
-                    reply.status = StorageStatus::Unavailable;
+        if self.root.is_none() {
+            let (old_bytes, old_used, record) = match state.records.get(owner) {
+                Some(entry) => (
+                    entry.serialized_bytes,
+                    entry.logical_bytes,
+                    Cow::Borrowed(&entry.record),
+                ),
+                None => (
+                    0,
+                    0,
+                    Cow::Owned(PlayerRecord {
+                        owner: if write {
+                            owner.to_owned()
+                        } else {
+                            String::new()
+                        },
+                        ..Default::default()
+                    }),
+                ),
+            };
+            let (mut reply, updated) = apply_request_with_usage(&record, request, limit, old_used);
+            if let Some(next) = updated {
+                let entry = MemoryEntry::new(next, reply.used as usize);
+                let next_bytes = state
+                    .memory_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(entry.serialized_bytes);
+                if !quota_allows(state.memory_bytes, next_bytes, total_limit) {
+                    reply.status = StorageStatus::Full;
+                    reply.used = old_used as i32;
                     return reply;
                 }
-            },
+                state.memory_bytes = next_bytes;
+                if entry.record.scopes.is_empty() {
+                    state.records.remove(owner);
+                } else {
+                    state.records.insert(owner.to_owned(), entry);
+                }
+            }
+            return reply;
+        }
+        let record = match self.read_account(owner) {
+            Ok(record) => record,
+            Err(_) => {
+                reply.status = StorageStatus::Unavailable;
+                return reply;
+            }
         };
         let (reply_for_request, updated) = apply_request(&record, request, limit);
         reply = reply_for_request;
         if let Some(next) = updated {
-            if self.root.is_some() {
-                if let Err(error) = self.save_account(owner, &next, total_limit) {
-                    reply.status = if error.downcast_ref::<PlayerStorageQuotaExceeded>().is_some() {
-                        StorageStatus::Full
-                    } else {
-                        tracing::warn!(%owner, error = %error, "player storage save failed");
-                        StorageStatus::Unavailable
-                    };
-                    reply.used = record.used() as i32;
-                }
-            } else {
-                let next_bytes = state
-                    .memory_bytes
-                    .saturating_sub(record.storage_bytes())
-                    .saturating_add(next.storage_bytes());
-                if !quota_allows(state.memory_bytes, next_bytes, total_limit) {
-                    reply.status = StorageStatus::Full;
-                    reply.used = record.used() as i32;
-                    return reply;
-                }
-                state.memory_bytes = next_bytes;
-                if next.scopes.is_empty() {
-                    state.records.remove(owner);
+            if let Err(error) = self.save_account(owner, &next, total_limit) {
+                reply.status = if error.downcast_ref::<PlayerStorageQuotaExceeded>().is_some() {
+                    StorageStatus::Full
                 } else {
-                    state.records.insert(owner.to_owned(), next);
-                }
+                    tracing::warn!(%owner, error = %error, "player storage save failed");
+                    StorageStatus::Unavailable
+                };
+                reply.used = record.used() as i32;
             }
         }
         reply
@@ -508,7 +557,7 @@ impl PlayerStorage {
             }
             StorageAdminAction::Inspect(owner) => {
                 let record = match state.records.get(&owner) {
-                    Some(record) => record.clone(),
+                    Some(entry) => entry.record.clone(),
                     None => self.read_account(&owner)?,
                 };
                 Ok(StorageAdminReply::Inspection {
@@ -520,10 +569,13 @@ impl PlayerStorage {
                 if self.root.is_some() {
                     // Do not decode the old record: operators can wipe corrupt saves.
                     self.save_account(&owner, &PlayerRecord::default(), 0)?;
-                } else if let Some(record) = state.records.remove(&owner) {
-                    state.memory_bytes -= record.storage_bytes();
+                } else if let Some(entry) = state.records.remove(&owner) {
+                    state.memory_bytes -= entry.serialized_bytes;
                 }
                 Ok(StorageAdminReply::Wiped { owner })
+            }
+            StorageAdminAction::RepairAccounting => {
+                anyhow::bail!("accounting repair is supported only by SQL storage")
             }
         }
     }
@@ -538,11 +590,20 @@ pub(crate) fn apply_request(
     request: StorageRequest,
     limit: usize,
 ) -> (StorageReply, Option<PlayerRecord>) {
+    apply_request_with_usage(record, request, limit, record.used())
+}
+
+fn apply_request_with_usage(
+    record: &PlayerRecord,
+    request: StorageRequest,
+    limit: usize,
+    used: usize,
+) -> (StorageReply, Option<PlayerRecord>) {
     let mut reply = StorageReply {
         op: request.op,
         id: request.id,
         status: StorageStatus::Ok,
-        used: record.used() as i32,
+        used: used as i32,
         limit: limit as i32,
         value: Vec::new(),
         keys: Vec::new(),
@@ -612,11 +673,12 @@ pub(crate) fn apply_request(
         }
         _ => unreachable!(),
     }
-    if !quota_allows(record.used(), next.used(), limit) {
+    let next_used = next.used();
+    if !quota_allows(used, next_used, limit) {
         reply.status = StorageStatus::Full;
         return (reply, None);
     }
-    reply.used = next.used() as i32;
+    reply.used = next_used as i32;
     (reply, Some(next))
 }
 
@@ -1002,6 +1064,24 @@ mod tests {
                 .status,
             StorageStatus::Ok
         );
+    }
+
+    #[test]
+    fn memory_entry_caches_exact_serialized_and_logical_sizes() {
+        let storage = PlayerStorage::new(None).unwrap();
+        let owner = "did:key:alice";
+        let mut set = request(StorageOp::Set, "line\n\u{263a}", 255);
+        set.key = r#"score"\世界"#.into();
+        let reply = storage.execute(owner, set, 1024, 0);
+        assert_eq!(reply.status, StorageStatus::Ok);
+        let state = storage.state.lock();
+        let entry = &state.records[owner];
+        assert_eq!(
+            entry.serialized_bytes,
+            serde_json::to_vec(&entry.record).unwrap().len()
+        );
+        assert_eq!(entry.logical_bytes, entry.record.used());
+        assert_eq!(entry.logical_bytes, reply.used as usize);
     }
 
     #[test]

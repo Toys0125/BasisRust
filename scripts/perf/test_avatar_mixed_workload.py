@@ -5,9 +5,9 @@ import subprocess
 import sys
 import unittest
 
-from avatar_benchmark import (MIXED_DEFAULTS, WORKLOAD_FIELDS, add_mixed_options,
+from avatar_benchmark import (MIXED_DEFAULTS, WORKLOAD_FIELDS, add_mixed_options, avatar_motion_options,
                               mixed_cli, mixed_client_options, validate_mixed_options, workload_metadata)
-from avatar_tuning import mixed_command_provenance
+from avatar_tuning import mixed_command_provenance, moving_avatar_metrics, stale_peer_qualification
 
 
 class MixedWorkloadTests(unittest.TestCase):
@@ -54,6 +54,53 @@ class MixedWorkloadTests(unittest.TestCase):
         self.assertFalse(mixed_command_provenance([v for v in command if v != '--scene-data-reliable'], workload, path))
         with self.assertRaisesRegex(ValueError, 'Duplicate'):
             mixed_command_provenance([*command, '--scene-data-bytes', '128'], workload, path)
+
+    def test_motion_policy_provenance_attests_world_movement_and_timing(self):
+        path = Path('/run')
+        for mode in ('fixed', 'random-walk'):
+            command = ['client', *avatar_motion_options(mode)]
+            workload = {'avatar_motion': mode}
+            self.assertTrue(mixed_command_provenance(command, workload, path))
+            self.assertFalse(mixed_command_provenance(command + ['--no-movement'], workload, path))
+        for flag in ('--no-spread', '--unity-avatar-policy', '--fixed-spawn-positions', '--sync-batching'):
+            self.assertFalse(mixed_command_provenance(command + [flag], workload, path))
+        command[command.index('--movement-jitter-percent') + 1] = '0'
+        self.assertFalse(mixed_command_provenance(command, workload, path))
+
+    def test_stale_qualification_uses_radius_only_for_fixed_motion(self):
+        obs = {'stale_peers_500ms': '5'}
+        self.assertEqual(stale_peer_qualification(obs, True), {})
+        self.assertEqual(stale_peer_qualification(obs, False), {'zero_stale_peers_500ms': False})
+        self.assertEqual(stale_peer_qualification({'stale_peers_500ms': '0'}, False),
+                         {'zero_stale_peers_500ms': True})
+
+    def test_moving_percentiles_include_far_peers_and_validate_nonempty_windows(self):
+        obs = {'gap_p50_ms': '20', 'gap_p95_ms': '30', 'all_peer_gap_p50_ms': '50',
+               'all_peer_gap_p95_ms': '70', 'all_peer_applied_gaps': '12', 'motion_observed_peers': '2',
+               'peers_moved_at_least_one_meter': '2', 'all_peer_stale_500ms': '0',
+               'stale_peers_500ms': '1', 'near_stale_peers_500ms': '1',
+               'all_peer_missing_expected_peers': '0', 'all_peer_max_end_age_ms': '10.5',
+               'all_peer_min_observed_span_ms': '980.5'}
+        for band, count, gaps in [('0_5', 1, 5), ('5_10', 0, 0), ('10_20', 0, 0),
+                                  ('20_40', 0, 0), ('over_40', 1, 7)]:
+            obs[f'distance_{band}_peers'] = str(count)
+            obs[f'distance_{band}_gaps'] = str(gaps)
+            if gaps:
+                obs[f'distance_{band}_p95_ms'] = '30' if band == '0_5' else '70'
+        metrics, checks = moving_avatar_metrics(obs, 2, 1)
+        self.assertTrue(all(checks.values()))
+        self.assertEqual((metrics['gap_p95_ms'], metrics['near_gap_p95_ms']), (70, 30))
+        self.assertEqual(metrics['distance_over_40_gaps'], 7)
+        self.assertEqual(metrics['near_stale_peers_500ms'], 1)
+        self.assertTrue(checks['zero_all_peer_stale_500ms'])
+        self.assertNotIn('distance_5_10_p95_ms', metrics)
+        for field, value, gate in [('all_peer_stale_500ms', '1', 'zero_all_peer_stale_500ms'),
+                                   ('all_peer_min_observed_span_ms', '0', 'measured_motion_gaps'),
+                                   ('peers_moved_at_least_one_meter', '1', 'all_peers_observed_moving')]:
+            self.assertFalse(moving_avatar_metrics({**obs, field: value}, 2, 1)[1][gate])
+        self.assertFalse(moving_avatar_metrics({**obs, 'all_peer_missing_expected_peers': '1'}, 3, 1)[1]['all_peer_coverage'])
+        with self.assertRaisesRegex(ValueError, 'Inconsistent'):
+            moving_avatar_metrics({**obs, 'all_peer_applied_gaps': '0'}, 2, 1)
 
     def test_old_manifest_without_mixed_fields_is_compatible(self):
         self.assertTrue(mixed_command_provenance(['client'], {}, Path('/run')))

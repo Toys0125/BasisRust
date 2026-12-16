@@ -3,12 +3,22 @@ use std::time::Duration;
 
 pub fn handle(server: &ServerState, runtime: &tokio::runtime::Handle, args: &[&str]) {
     let Some(action) = parse(args) else {
-        println!("Usage: /storage | /storage show <uuid> | /storage wipe <uuid>");
+        println!("Usage: /storage | /storage show <uuid> | /storage wipe <uuid> | /storage repair");
         return;
     };
-    match runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(10), server.storage_admin(action)).await
-    }) {
+    let mutating = matches!(
+        action,
+        StorageAdminAction::Wipe(_) | StorageAdminAction::RepairAccounting
+    );
+    let result = runtime.block_on(async {
+        let operation = server.storage_admin(action);
+        if mutating {
+            Ok(operation.await)
+        } else {
+            tokio::time::timeout(Duration::from_secs(10), operation).await
+        }
+    });
+    match result {
         Ok(Ok(reply)) => println!("{reply}"),
         Ok(Err(error)) => println!("Storage command failed: {error}"),
         Err(_) => {
@@ -20,6 +30,9 @@ pub fn handle(server: &ServerState, runtime: &tokio::runtime::Handle, args: &[&s
 fn parse(args: &[&str]) -> Option<StorageAdminAction> {
     match args {
         [] => Some(StorageAdminAction::Statistics),
+        [command] if command.eq_ignore_ascii_case("repair") => {
+            Some(StorageAdminAction::RepairAccounting)
+        }
         [command, owner] if !owner.is_empty() && owner.len() <= 4096 => {
             if command.eq_ignore_ascii_case("show") {
                 Some(StorageAdminAction::Inspect((*owner).into()))
@@ -39,6 +52,10 @@ mod tests {
     #[test]
     fn storage_commands_require_explicit_account_and_valid_syntax() {
         assert_eq!(parse(&[]), Some(StorageAdminAction::Statistics));
+        assert_eq!(
+            parse(&["repair"]),
+            Some(StorageAdminAction::RepairAccounting)
+        );
         assert_eq!(
             parse(&["SHOW", "did:key:alice"]),
             Some(StorageAdminAction::Inspect("did:key:alice".into()))

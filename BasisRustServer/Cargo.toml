@@ -43,7 +43,8 @@ hkdf = "0.12"
 sha2 = "0.10"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 flate2 = "1"
-lz4_flex = "0.11"
+# Use the optimized outbound block encoder and keep checked, safe decoding.
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode", "checked-decode", "frame"] }
 base64 = "0.22"
 zstd-safe = { version = "7.4.0", features = ["experimental"] }
 parking_lot = "0.12"

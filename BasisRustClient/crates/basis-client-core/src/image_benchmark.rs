@@ -57,6 +57,7 @@ pub struct ImageBenchmarkOptions {
 #[derive(Debug, Clone, Serialize)]
 struct Event {
     event: &'static str,
+    unix_timestamp_ms: u128,
     connected: usize,
     net_id: usize,
     live_completed: usize,
@@ -69,6 +70,7 @@ struct Event {
     integrity_errors: u64,
     duplicates: u64,
     unique_chunks: u64,
+    unique_image_bytes: u64,
     missing_chunks: u64,
     disconnects: usize,
     fragment_errors: u64,
@@ -115,6 +117,7 @@ struct Metrics {
     integrity_errors: u64,
     duplicates: u64,
     unique_chunks: u64,
+    unique_image_bytes: u64,
     disconnects: usize,
     fragment_errors: u64,
     fragment_duplicates: u64,
@@ -147,6 +150,9 @@ impl std::fmt::Debug for ImageBenchmarkSession {
 }
 
 impl ImageBenchmarkSession {
+    pub fn client_count(&self) -> usize {
+        self.options.clients
+    }
     pub fn new(options: ImageBenchmarkOptions) -> Result<Arc<Self>> {
         anyhow::ensure!(
             options.clients >= 4,
@@ -215,6 +221,7 @@ impl ImageBenchmarkSession {
                 integrity_errors: 0,
                 duplicates: 0,
                 unique_chunks: 0,
+                unique_image_bytes: 0,
                 disconnects: 0,
                 fragment_errors: 0,
                 fragment_duplicates: 0,
@@ -365,6 +372,10 @@ impl ImageBenchmarkSession {
         };
         Event {
             event,
+            unix_timestamp_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
             connected: m.connected,
             net_id: m.net_id,
             live_completed,
@@ -377,6 +388,7 @@ impl ImageBenchmarkSession {
             integrity_errors: m.integrity_errors,
             duplicates: m.duplicates,
             unique_chunks: m.unique_chunks,
+            unique_image_bytes: m.unique_image_bytes,
             missing_chunks,
             disconnects: m.disconnects,
             fragment_errors: m.fragment_errors,
@@ -571,6 +583,7 @@ impl ImageBenchmarkSession {
             return;
         }
         m.unique_chunks += 1;
+        m.unique_image_bytes += data_len as u64;
         self.complete_pair_if_ready(&mut m, pair_index);
     }
 
@@ -806,7 +819,17 @@ pub async fn run_workload(
         let owner_id = owner_peers[owner];
         senders.spawn(send_image(me, session_copy, recipients, owner_id));
     }
-    finish_image_senders(&mut senders, &shutdown).await?;
+    {
+        let uploads = finish_image_senders(&mut senders, &shutdown);
+        tokio::pin!(uploads);
+        let mut progress = time::interval(Duration::from_secs(2));
+        loop {
+            tokio::select! {
+                result = &mut uploads => { result?; break; }
+                _ = progress.tick() => session.log("progress")?,
+            }
+        }
+    }
     loop {
         let progress = session.snapshot("progress");
         if progress.live_completed >= progress.live_expected {

@@ -106,7 +106,6 @@ fn test_peer_state() -> PeerState {
         last_seen: parking_lot::Mutex::new(Instant::now()),
         read_gate: SessionReadGate::default(),
         inbound_seal: parking_lot::Mutex::new(sealed_inbound::InboundSeal::Plain),
-        last_ping_sent: parking_lot::Mutex::new(Instant::now()),
         next_ping_sequence: AtomicU16::new(0),
         next_reliable_sequence: parking_lot::Mutex::new(HashMap::new()),
         next_sequenced_sequence: parking_lot::Mutex::new(HashMap::new()),
@@ -122,6 +121,7 @@ fn test_peer_state() -> PeerState {
         pending_datagrams: parking_lot::Mutex::new(VecDeque::new()),
         pending_datagram_bytes: AtomicUsize::new(0),
         reliable_send_turn: parking_lot::Mutex::new(()),
+        admitted_generation: AtomicU64::new(0),
         outgoing_reliable: parking_lot::Mutex::new(HashMap::new()),
         queued_reliable_bytes: AtomicUsize::new(0),
         queued_reliable_packets: AtomicUsize::new(0),
@@ -184,13 +184,12 @@ fn parse_message_phase() {
     let mut parsed_none = 0u64;
     measure("parse_message_packet", packets.len(), || {
         for packet in packets.iter() {
-            if let Some((channel, delivery, payload, _fragment)) =
-                parse_message_packet(PacketProperty::Channeled, black_box(packet))
+            if let Some(frame) = parse_message_packet(PacketProperty::Channeled, black_box(packet))
             {
                 parsed_ok = parsed_ok.wrapping_add(
-                    u64::from(black_box(channel))
-                        ^ u64::from(black_box(delivery as u8))
-                        ^ black_box(payload.len() as u64),
+                    u64::from(black_box(frame.channel))
+                        ^ u64::from(black_box(frame.delivery as u8))
+                        ^ black_box(frame.payload.len() as u64),
                 );
             } else {
                 parsed_none = parsed_none.wrapping_add(1);
@@ -237,8 +236,9 @@ fn build_merged_phase() {
                     vec![0u8; 20 + (index % 180)]
                 })
                 .collect();
-            datagram_count = datagram_count
-                .wrapping_add(black_box(build_merged_datagrams(0, batch).len() as u64));
+            datagram_count = datagram_count.wrapping_add(black_box(
+                build_merged_datagrams(0, MAX_MERGED_PACKET_SIZE, batch).len() as u64,
+            ));
         }
         datagram_count
     });
@@ -258,6 +258,7 @@ fn process_ack_phase() {
         let mut queue = VecDeque::with_capacity(DEFAULT_WINDOW_SIZE);
         for sequence in 0..DEFAULT_WINDOW_SIZE as u16 {
             queue.push_back(PendingReliable {
+                completion_generation: 0,
                 sequence,
                 bytes: vec![0u8; 16],
                 last_sent: Instant::now(),
@@ -310,6 +311,7 @@ fn process_ack_phase() {
                 if let Some(queue) = pending.get_mut(&CHANNEL_ID) {
                     for _ in 0..released {
                         queue.push_back(PendingReliable {
+                            completion_generation: 0,
                             sequence: next_new,
                             bytes: vec![0u8; 16],
                             last_sent: Instant::now(),
@@ -321,6 +323,7 @@ fn process_ack_phase() {
                     let mut queue = VecDeque::with_capacity(DEFAULT_WINDOW_SIZE);
                     for _ in 0..DEFAULT_WINDOW_SIZE {
                         queue.push_back(PendingReliable {
+                            completion_generation: 0,
                             sequence: next_new,
                             bytes: vec![0u8; 16],
                             last_sent: Instant::now(),
@@ -351,6 +354,7 @@ fn process_ack_noop_phase() {
         let mut queue = VecDeque::with_capacity(DEFAULT_WINDOW_SIZE);
         for sequence in 0..DEFAULT_WINDOW_SIZE as u16 {
             queue.push_back(PendingReliable {
+                completion_generation: 0,
                 sequence,
                 bytes: vec![0u8; 16],
                 last_sent: Instant::now(),

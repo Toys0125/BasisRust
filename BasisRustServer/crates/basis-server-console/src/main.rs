@@ -93,7 +93,7 @@ impl ConsoleHelper {
                 ("/perm", "/perm  - permission management"),
                 (
                     "/storage",
-                    "/storage  - player storage status, show or wipe",
+                    "/storage  - player storage status, show, wipe or repair",
                 ),
                 ("/help", "/help  - show command help"),
                 ("/clear", "/clear  - clear the console"),
@@ -1479,6 +1479,7 @@ fn start_console_listener(
                 println!("/storage - Shows player storage statistics.");
                 println!("/storage show <uuid> - Lists scopes, keys and sizes without values.");
                 println!("/storage wipe <uuid> - Deletes all stored data for a player.");
+                println!("/storage repair - Rebuilds SQL storage accounting and removes empty records.");
             }),
         );
 

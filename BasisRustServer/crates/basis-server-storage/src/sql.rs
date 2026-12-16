@@ -11,12 +11,118 @@ use basis_protocol::storage::{
     StorageOp, StorageReply, StorageRequest, StorageStatus, MAX_BYTES_PER_PLAYER,
 };
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 use sqlx::{
-    postgres::{PgPool, PgPoolOptions},
+    postgres::{PgConnectOptions, PgPool, PgPoolOptions},
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions},
     Row,
 };
-use std::{path::Path, str::FromStr, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    path::Path,
+    str::FromStr,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+static LAST_SQL_DIAGNOSTIC_MS: AtomicU64 = AtomicU64::new(0);
+
+fn warn_sql_diagnostic(event: &'static str, class: &'static str) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let previous = LAST_SQL_DIAGNOSTIC_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(previous) >= 10_000
+        && LAST_SQL_DIAGNOSTIC_MS
+            .compare_exchange(previous, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::warn!(event, class, "player storage SQL diagnostic");
+    }
+}
+
+#[derive(Debug)]
+struct CommitOutcomeUnknown;
+
+impl std::fmt::Display for CommitOutcomeUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("storage commit outcome is unknown")
+    }
+}
+impl std::error::Error for CommitOutcomeUnknown {}
+
+fn sql_failure_class(error: &anyhow::Error) -> &'static str {
+    if error.downcast_ref::<CommitOutcomeUnknown>().is_some() {
+        return "commit_outcome_unknown";
+    }
+    if error
+        .downcast_ref::<tokio::time::error::Elapsed>()
+        .is_some()
+    {
+        return "operation_timeout";
+    }
+    for cause in error.chain() {
+        if let Some(error) = cause.downcast_ref::<sqlx::Error>() {
+            match error {
+                sqlx::Error::PoolTimedOut => return "pool_timeout",
+                sqlx::Error::Io(_) => return "io_error",
+                sqlx::Error::Database(database) => match database.code().as_deref() {
+                    Some("55P03") => return "lock_timeout",
+                    Some("57014") => return "statement_timeout",
+                    _ => return "database_error",
+                },
+                _ => return "sqlx_error",
+            }
+        }
+    }
+    "operation_error"
+}
+
+pub(super) fn table_lock_keys(table: &str) -> (i32, i32) {
+    let digest = Sha256::digest(format!(
+        "basis-player-storage:{}",
+        table.to_ascii_lowercase()
+    ));
+    (
+        i32::from_be_bytes(digest[..4].try_into().expect("fixed digest")),
+        i32::from_be_bytes(digest[4..8].try_into().expect("fixed digest")),
+    )
+}
+
+pub(super) const LEGACY_LOCK_KEY: (i32, i32) = (813411, 20261025);
+pub(super) async fn lock_legacy_compatible(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1, $2)")
+        .bind(LEGACY_LOCK_KEY.0)
+        .bind(LEGACY_LOCK_KEY.1)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn commit_with_deadline<DB, T>(
+    deadline: Duration,
+    operation: impl Future<Output = Result<(Option<sqlx::Transaction<'static, DB>>, T)>>,
+) -> Result<T>
+where
+    DB: sqlx::Database,
+{
+    let (transaction, value) = tokio::time::timeout(deadline, operation)
+        .await
+        .context("storage operation timed out before commit")??;
+    if let Some(transaction) = transaction {
+        tokio::time::timeout(deadline, transaction.commit())
+            .await
+            .map_err(|_| anyhow::Error::new(CommitOutcomeUnknown))?
+            .context(CommitOutcomeUnknown)?;
+    }
+    Ok(value)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqlBackend {
@@ -59,6 +165,8 @@ impl SqlPlayerStorage {
         table: &str,
         allow_sqlite_fallback: bool,
     ) -> Result<(Self, SqlBackend)> {
+        // Dynamic SQL interpolates this identifier, derived schema names and fixed SQL
+        // fragments. Account identifiers and payloads are passed as bound parameters.
         anyhow::ensure!(
             !table.is_empty() && table.len() <= 63 &&
             table.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_') &&
@@ -72,10 +180,13 @@ impl SqlPlayerStorage {
                     || connection_string.starts_with("postgresql://"),
                 "unsupported SQL storage connection URL; expected postgres:// or postgresql://"
             );
+            // Do not send server GUCs in the startup packet: PgBouncer and
+            // other proxies may reject unknown startup parameters.
+            let options = PgConnectOptions::from_str(connection_string)?;
             let pool = PgPoolOptions::new()
                 .max_connections(5)
                 .acquire_timeout(Duration::from_secs(3))
-                .connect(connection_string)
+                .connect_with(options)
                 .await;
             match pool {
                 Ok(pool) => {
@@ -124,6 +235,7 @@ impl SqlPlayerStorage {
             // Closing the last connection destroys an in-memory SQLite database.
             pool_options = pool_options
                 .min_connections(1)
+                .test_before_acquire(false)
                 .idle_timeout(None)
                 .max_lifetime(None);
         }
@@ -157,6 +269,30 @@ impl SqlPlayerStorage {
         &self,
         action: crate::admin::StorageAdminAction,
     ) -> Result<crate::admin::StorageAdminReply> {
+        let mutating = matches!(
+            action,
+            crate::admin::StorageAdminAction::Wipe(_)
+                | crate::admin::StorageAdminAction::RepairAccounting
+        );
+        let operation = self.admin_inner(action);
+        let result = if mutating {
+            operation.await
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), operation)
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result)
+        };
+        if let Err(error) = &result {
+            warn_sql_diagnostic("admin operation failed", sql_failure_class(error));
+        }
+        result
+    }
+
+    async fn admin_inner(
+        &self,
+        action: crate::admin::StorageAdminAction,
+    ) -> Result<crate::admin::StorageAdminReply> {
         use crate::admin::{StorageAdminAction, StorageAdminReply};
         action.validate()?;
         match action {
@@ -168,11 +304,18 @@ impl SqlPlayerStorage {
                 );
                 let (backend, records, bytes): (&'static str, i64, i64) = match &self.pool {
                     Pool::Postgres(pool) => {
-                        let row = sqlx::query(&query).fetch_one(pool).await?;
+                        let mut tx = pool.begin().await?;
+                        accounting::set_player_timeouts(&mut tx).await?;
+                        let row = sqlx::query(sqlx::AssertSqlSafe(query))
+                            .fetch_one(&mut *tx)
+                            .await?;
+                        tx.commit().await?;
                         ("postgresql", row.try_get("records")?, row.try_get("bytes")?)
                     }
                     Pool::Sqlite(pool) => {
-                        let row = sqlx::query(&query).fetch_one(pool).await?;
+                        let row = sqlx::query(sqlx::AssertSqlSafe(query))
+                            .fetch_one(pool)
+                            .await?;
                         ("sqlite", row.try_get("records")?, row.try_get("bytes")?)
                     }
                 };
@@ -185,19 +328,23 @@ impl SqlPlayerStorage {
             StorageAdminAction::Inspect(owner) => {
                 let data: Option<Vec<u8>> = match &self.pool {
                     Pool::Postgres(pool) => {
-                        sqlx::query_scalar(&format!(
+                        let mut tx = pool.begin().await?;
+                        accounting::set_player_timeouts(&mut tx).await?;
+                        let data = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                             "SELECT payload FROM {} WHERE owner=$1",
                             self.table
-                        ))
+                        )))
                         .bind(&owner)
-                        .fetch_optional(pool)
-                        .await?
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                        tx.commit().await?;
+                        data
                     }
                     Pool::Sqlite(pool) => {
-                        sqlx::query_scalar(&format!(
+                        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                             "SELECT payload FROM {} WHERE owner=?1",
                             self.table
-                        ))
+                        )))
                         .bind(&owner)
                         .fetch_optional(pool)
                         .await?
@@ -209,27 +356,52 @@ impl SqlPlayerStorage {
                     record: record.into(),
                 })
             }
+            StorageAdminAction::RepairAccounting => {
+                let removed_empty = match &self.pool {
+                    Pool::Postgres(pool) => accounting::repair_postgres(pool, &self.table).await?,
+                    Pool::Sqlite(pool) => accounting::repair_sqlite(pool, &self.table).await?,
+                };
+                tracing::info!(removed_empty, table = %self.table, "player storage accounting repaired");
+                Ok(StorageAdminReply::Repaired { removed_empty })
+            }
             StorageAdminAction::Wipe(owner) => {
                 // Delete without decoding, so corrupt data can also be removed.
                 match &self.pool {
                     Pool::Postgres(pool) => {
-                        let mut tx = pool.begin().await?;
-                        sqlx::query("SELECT pg_advisory_xact_lock(813411, 20261025)")
-                            .execute(&mut *tx)
-                            .await?;
-                        sqlx::query(&format!("DELETE FROM {} WHERE owner=$1", self.table))
+                        let (key1, key2) = table_lock_keys(&self.table);
+                        commit_with_deadline(Duration::from_secs(5), async {
+                            let mut tx = pool.begin().await?;
+                            accounting::set_player_timeouts(&mut tx).await?;
+                            lock_legacy_compatible(&mut tx).await?;
+                            sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+                                .bind(key1)
+                                .bind(key2)
+                                .execute(&mut *tx)
+                                .await?;
+                            sqlx::query(sqlx::AssertSqlSafe(format!(
+                                "DELETE FROM {} WHERE owner=$1",
+                                self.table
+                            )))
                             .bind(&owner)
                             .execute(&mut *tx)
                             .await?;
-                        tx.commit().await?;
+                            Ok((Some(tx), ()))
+                        })
+                        .await?;
                     }
                     Pool::Sqlite(pool) => {
-                        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-                        sqlx::query(&format!("DELETE FROM {} WHERE owner=?1", self.table))
+                        commit_with_deadline(Duration::from_secs(5), async {
+                            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+                            sqlx::query(sqlx::AssertSqlSafe(format!(
+                                "DELETE FROM {} WHERE owner=?1",
+                                self.table
+                            )))
                             .bind(&owner)
                             .execute(&mut *tx)
                             .await?;
-                        tx.commit().await?;
+                            Ok((Some(tx), ()))
+                        })
+                        .await?;
                     }
                 }
                 Ok(StorageAdminReply::Wiped { owner })
@@ -284,7 +456,10 @@ impl SqlPlayerStorage {
         };
         match result {
             Ok(reply) => reply,
-            Err(_) => fail(StorageStatus::Unavailable),
+            Err(error) => {
+                warn_sql_diagnostic("player operation failed", sql_failure_class(&error));
+                fail(StorageStatus::Unavailable)
+            }
         }
     }
 
@@ -296,7 +471,9 @@ impl SqlPlayerStorage {
         limit: usize,
         total_limit: usize,
     ) -> Result<StorageReply> {
+        commit_with_deadline(Duration::from_secs(5), async {
         let mut tx = pool.begin().await?;
+        accounting::set_player_timeouts(&mut tx).await?;
         // Protect global quota and avoid lost updates across multiple server
         // instances sharing one PostgreSQL table.
         let writing = matches!(
@@ -304,7 +481,11 @@ impl SqlPlayerStorage {
             StorageOp::Set | StorageOp::Delete | StorageOp::Clear
         );
         if writing {
-            sqlx::query("SELECT pg_advisory_xact_lock(813411, 20261025)")
+            lock_legacy_compatible(&mut tx).await?;
+            let (key1, key2) = table_lock_keys(&self.table);
+            sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+                .bind(key1)
+                .bind(key2)
                 .execute(&mut *tx)
                 .await?;
         }
@@ -316,7 +497,7 @@ impl SqlPlayerStorage {
         } else {
             format!("SELECT payload FROM {} WHERE owner = $1", self.table)
         };
-        let data: Option<Vec<u8>> = sqlx::query(&select)
+        let data: Option<Vec<u8>> = sqlx::query(sqlx::AssertSqlSafe(select))
             .bind(owner)
             .fetch_optional(&mut *tx)
             .await?
@@ -335,7 +516,7 @@ impl SqlPlayerStorage {
                 "SELECT used FROM {} WHERE id=1 FOR UPDATE",
                 self.usage_table
             );
-            let global_used: i64 = sqlx::query(&query_total)
+            let global_used: i64 = sqlx::query(sqlx::AssertSqlSafe(query_total))
                 .fetch_one(&mut *tx)
                 .await?
                 .try_get("used")?;
@@ -348,24 +529,25 @@ impl SqlPlayerStorage {
             ) {
                 reply.status = StorageStatus::Full;
                 reply.used = record.used() as i32;
-                return Ok(reply);
+                // No mutation was issued; no commit result is needed.
+                return Ok((None, reply));
             }
             if payload.is_empty() {
-                sqlx::query(&format!("DELETE FROM {} WHERE owner=$1", self.table))
+                sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE owner=$1", self.table)))
                     .bind(owner)
                     .execute(&mut *tx)
                     .await?;
             } else {
                 let upsert = format!("INSERT INTO {} (owner, payload) VALUES ($1, $2) ON CONFLICT(owner) DO UPDATE SET payload = EXCLUDED.payload", self.table);
-                sqlx::query(&upsert)
+                sqlx::query(sqlx::AssertSqlSafe(upsert))
                     .bind(owner)
                     .bind(payload)
                     .execute(&mut *tx)
                     .await?;
             }
         }
-        tx.commit().await?;
-        Ok(reply)
+        Ok((Some(tx), reply))
+        }).await
     }
 
     async fn sqlite_operation(
@@ -376,6 +558,7 @@ impl SqlPlayerStorage {
         limit: usize,
         total_limit: usize,
     ) -> Result<StorageReply> {
+        commit_with_deadline(Duration::from_secs(5), async {
         let writing = matches!(
             request.op,
             StorageOp::Set | StorageOp::Delete | StorageOp::Clear
@@ -386,7 +569,7 @@ impl SqlPlayerStorage {
             pool.begin().await?
         };
         let select = format!("SELECT payload FROM {} WHERE owner = ?1", self.table);
-        let data: Option<Vec<u8>> = sqlx::query(&select)
+        let data: Option<Vec<u8>> = sqlx::query(sqlx::AssertSqlSafe(select))
             .bind(owner)
             .fetch_optional(&mut *tx)
             .await?
@@ -402,7 +585,7 @@ impl SqlPlayerStorage {
                 serde_json::to_vec(&updated)?
             };
             let query_total = format!("SELECT used FROM {} WHERE id=1", self.usage_table);
-            let global_used: i64 = sqlx::query(&query_total)
+            let global_used: i64 = sqlx::query(sqlx::AssertSqlSafe(query_total))
                 .fetch_one(&mut *tx)
                 .await?
                 .try_get("used")?;
@@ -415,24 +598,24 @@ impl SqlPlayerStorage {
             ) {
                 reply.status = StorageStatus::Full;
                 reply.used = record.used() as i32;
-                return Ok(reply);
+                return Ok((None, reply));
             }
             if payload.is_empty() {
-                sqlx::query(&format!("DELETE FROM {} WHERE owner=?1", self.table))
+                sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {} WHERE owner=?1", self.table)))
                     .bind(owner)
                     .execute(&mut *tx)
                     .await?;
             } else {
                 let upsert = format!("INSERT INTO {} (owner, payload) VALUES (?1, ?2) ON CONFLICT(owner) DO UPDATE SET payload=excluded.payload", self.table);
-                sqlx::query(&upsert)
+                sqlx::query(sqlx::AssertSqlSafe(upsert))
                     .bind(owner)
                     .bind(payload)
                     .execute(&mut *tx)
                     .await?;
             }
         }
-        tx.commit().await?;
-        Ok(reply)
+        Ok((Some(tx), reply))
+        }).await
     }
 
     pub fn backend(&self) -> SqlBackend {
@@ -464,25 +647,138 @@ mod tests {
         let Pool::Sqlite(pool) = &storage.pool else {
             unreachable!()
         };
-        let used: i64 = sqlx::query_scalar(&format!(
+        let used: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT used FROM {} WHERE id=1",
             storage.usage_table
-        ))
+        )))
         .fetch_one(pool)
         .await
         .unwrap();
-        let sum: i64 = sqlx::query_scalar(&format!(
+        let sum: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COALESCE(SUM(length(payload)),0) FROM {}",
             storage.table
-        ))
+        )))
         .fetch_one(pool)
         .await
         .unwrap();
-        let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {}", storage.table))
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {}",
+            storage.table
+        )))
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        (used, sum, count)
+    }
+
+    #[tokio::test]
+    async fn precommit_timeout_rolls_back_before_commit() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE timeout_probe (value INTEGER NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO timeout_probe VALUES (1)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let error = commit_with_deadline(Duration::from_millis(5), async move {
+            std::future::pending::<()>().await;
+            Ok((Some(tx), ()))
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out before commit"));
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM timeout_probe")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn commit_wait_reports_unknown_outcome_when_a_reader_blocks_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(dir.path().join("commit.db"))
+                    .create_if_missing(true)
+                    .journal_mode(SqliteJournalMode::Delete)
+                    .busy_timeout(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE probe (value INTEGER)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut reader = pool.begin().await.unwrap();
+        let _: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM probe")
+            .fetch_one(&mut *reader)
+            .await
+            .unwrap();
+        let mut writer = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO probe VALUES (1)")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+
+        // A rollback-journal writer needs the read lock released before COMMIT can finish.
+        let error =
+            commit_with_deadline(
+                Duration::from_millis(50),
+                async move { Ok((Some(writer), ())) },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(sql_failure_class(&error), "commit_outcome_unknown");
+        reader.rollback().await.unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn in_memory_sqlite_survives_cancelled_checkout() {
+        let (storage, _) = SqlPlayerStorage::connect("", None, "basis_storage")
+            .await
+            .unwrap();
+        let Pool::Sqlite(pool) = &storage.pool else {
+            panic!("expected in-memory SQLite")
+        };
+        sqlx::query("CREATE TABLE keepalive (value INTEGER NOT NULL)")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO keepalive VALUES (7)")
+            .execute(pool)
+            .await
+            .unwrap();
+        let held = pool.acquire().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), pool.acquire())
+                .await
+                .is_err()
+        );
+        drop(held);
+        let value: i64 = sqlx::query_scalar("SELECT value FROM keepalive")
             .fetch_one(pool)
             .await
             .unwrap();
-        (used, sum, count)
+        assert_eq!(value, 7);
+    }
+
+    #[test]
+    fn sql_diagnostics_classify_failures_without_exposing_error_text() {
+        let pool_timeout: anyhow::Error = sqlx::Error::PoolTimedOut.into();
+        assert_eq!(sql_failure_class(&pool_timeout), "pool_timeout");
+        let unknown_commit = anyhow::anyhow!("private detail").context(CommitOutcomeUnknown);
+        assert_eq!(sql_failure_class(&unknown_commit), "commit_outcome_unknown");
     }
 
     #[tokio::test]
@@ -557,16 +853,27 @@ mod tests {
             sqlite_usage(&first).await,
             (size + empty.len() as i64, size + empty.len() as i64, 2)
         );
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {} SET used=999999 WHERE id=1",
             first.usage_table
-        ))
+        )))
         .execute(pool)
         .await
         .unwrap();
         let (restarted, _) = SqlPlayerStorage::connect("", Some(&path), "basis_storage")
             .await
             .unwrap();
+        assert_eq!(
+            sqlite_usage(&restarted).await,
+            (size + empty.len() as i64, size + empty.len() as i64, 2)
+        );
+        assert!(matches!(
+            restarted
+                .admin(crate::admin::StorageAdminAction::RepairAccounting)
+                .await
+                .unwrap(),
+            crate::admin::StorageAdminReply::Repaired { removed_empty: 1 }
+        ));
         assert_eq!(sqlite_usage(&restarted).await, (size, size, 1));
         for owner in ["alice", "bobby"] {
             restarted
@@ -574,6 +881,63 @@ mod tests {
                 .await;
         }
         assert_eq!(sqlite_usage(&restarted).await, (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn sqlite_empty_cleanup_is_versioned_and_admin_repair_is_repeatable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cleanup-version.db");
+        let (storage, _) = SqlPlayerStorage::connect("", Some(&path), "basis_storage")
+            .await
+            .unwrap();
+        let Pool::Sqlite(pool) = &storage.pool else {
+            unreachable!()
+        };
+        let empty = serde_json::to_vec(&PlayerRecord {
+            owner: "empty-owner".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        sqlx::query("INSERT INTO basis_storage VALUES ('empty-owner', ?1)")
+            .bind(&empty)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {} SET cleanup_version=0 WHERE id=1",
+            storage.usage_table
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+        let (upgraded, _) = SqlPlayerStorage::connect("", Some(&path), "basis_storage")
+            .await
+            .unwrap();
+        assert_eq!(sqlite_usage(&upgraded).await, (0, 0, 0));
+
+        let Pool::Sqlite(pool) = &upgraded.pool else {
+            unreachable!()
+        };
+        sqlx::query("INSERT INTO basis_storage VALUES ('empty-owner', ?1)")
+            .bind(&empty)
+            .execute(pool)
+            .await
+            .unwrap();
+        let (current, _) = SqlPlayerStorage::connect("", Some(&path), "basis_storage")
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlite_usage(&current).await,
+            (empty.len() as i64, empty.len() as i64, 1)
+        );
+        assert!(matches!(
+            current
+                .admin(crate::admin::StorageAdminAction::RepairAccounting)
+                .await
+                .unwrap(),
+            crate::admin::StorageAdminReply::Repaired { removed_empty: 1 }
+        ));
+        assert_eq!(sqlite_usage(&current).await, (0, 0, 0));
     }
 
     #[tokio::test]
@@ -611,6 +975,87 @@ mod tests {
         let Pool::Postgres(pool) = &first.pool else {
             unreachable!()
         };
+        let other_table = format!("{table}_other");
+        let (other_storage, _) = SqlPlayerStorage::connect(&url, None, &other_table)
+            .await
+            .unwrap();
+        // The old release's global exclusive lock must drain before either
+        // new-release writer acquires its shared compatibility lock.
+        let mut legacy_writer = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+            .bind(LEGACY_LOCK_KEY.0)
+            .bind(LEGACY_LOCK_KEY.1)
+            .execute(&mut *legacy_writer)
+            .await
+            .unwrap();
+        let mut new_writer = pool.begin().await.unwrap();
+        assert!(tokio::time::timeout(
+            Duration::from_millis(25),
+            lock_legacy_compatible(&mut new_writer)
+        )
+        .await
+        .is_err());
+        legacy_writer.rollback().await.unwrap();
+        lock_legacy_compatible(&mut new_writer).await.unwrap();
+        let mut parallel_writer = pool.begin().await.unwrap();
+        lock_legacy_compatible(&mut parallel_writer).await.unwrap();
+        let (table_key1, table_key2) = table_lock_keys(&table);
+        let (other_key1, other_key2) = table_lock_keys(&other_table);
+        for (tx, key1, key2) in [
+            (&mut new_writer, table_key1, table_key2),
+            (&mut parallel_writer, other_key1, other_key2),
+        ] {
+            sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+                .bind(key1)
+                .bind(key2)
+                .execute(&mut **tx)
+                .await
+                .unwrap();
+        }
+        new_writer.rollback().await.unwrap();
+        parallel_writer.rollback().await.unwrap();
+        let (lock1, lock2) = table_lock_keys(&table);
+        let mut held = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+            .bind(lock1)
+            .bind(lock2)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(
+            other_storage
+                .execute("separate-table", req(StorageOp::Set, vec![1]), 1024, 0)
+                .await
+                .status,
+            StorageStatus::Ok,
+            "a held table lock must not block a different table"
+        );
+        assert_eq!(
+            first
+                .execute("same-table", req(StorageOp::Set, vec![1]), 1024, 0)
+                .await
+                .status,
+            StorageStatus::Unavailable,
+            "a same-table lock wait must fail within its server-side budget"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        held.rollback().await.unwrap();
+        assert_eq!(
+            first
+                .execute("same-table", req(StorageOp::Set, vec![1]), 1024, 0)
+                .await
+                .status,
+            StorageStatus::Ok,
+            "the request should recover after the conflicting lock is released"
+        );
+        assert_eq!(
+            first
+                .execute("same-table", req(StorageOp::Clear, vec![]), 1024, 0)
+                .await
+                .status,
+            StorageStatus::Ok
+        );
         check_byte_limits_and_admin(&first).await;
         assert_eq!(
             first
@@ -619,10 +1064,10 @@ mod tests {
                 .status,
             StorageStatus::Ok
         );
-        let size: i64 = sqlx::query_scalar(&format!(
+        let size: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT used FROM {} WHERE id=1",
             first.usage_table
-        ))
+        )))
         .fetch_one(pool)
         .await
         .unwrap();
@@ -664,23 +1109,49 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        sqlx::query(&format!("INSERT INTO {table} VALUES ('legacy',$1)"))
-            .bind(&empty)
-            .execute(pool)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {table} VALUES ('legacy',$1)"
+        )))
+        .bind(&empty)
+        .execute(pool)
+        .await
+        .unwrap();
         let (restarted, backend) = SqlPlayerStorage::connect(&url, None, &table).await.unwrap();
         assert_eq!(backend, SqlBackend::PostgreSql);
-        let used: i64 = sqlx::query_scalar(&format!(
+        let used: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT used FROM {} WHERE id=1",
             first.usage_table
-        ))
+        )))
         .fetch_one(pool)
         .await
         .unwrap();
-        let sum: i64 = sqlx::query_scalar(&format!(
+        let sum: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COALESCE(SUM(octet_length(payload)),0)::BIGINT FROM {table}"
-        ))
+        )))
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (used, sum),
+            (size + empty.len() as i64, size + empty.len() as i64)
+        );
+        assert!(matches!(
+            restarted
+                .admin(crate::admin::StorageAdminAction::RepairAccounting)
+                .await
+                .unwrap(),
+            crate::admin::StorageAdminReply::Repaired { removed_empty: 1 }
+        ));
+        let used: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT used FROM {} WHERE id=1",
+            first.usage_table
+        )))
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let sum: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COALESCE(SUM(octet_length(payload)),0)::BIGINT FROM {table}"
+        )))
         .fetch_one(pool)
         .await
         .unwrap();
@@ -690,24 +1161,25 @@ mod tests {
                 .execute(owner, req(StorageOp::Delete, vec![]), 1024, 0)
                 .await;
         }
-        let used: i64 = sqlx::query_scalar(&format!(
+        let used: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT used FROM {} WHERE id=1",
             first.usage_table
-        ))
+        )))
         .fetch_one(pool)
         .await
         .unwrap();
-        let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-            .fetch_one(pool)
-            .await
-            .unwrap();
+        let count: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .fetch_one(pool)
+                .await
+                .unwrap();
         assert_eq!((used, count), (0, 0));
         // A connected database with an unusable schema must not silently select
         // SQLite and expose an unrelated empty dataset.
         let view = format!("{table}_view");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE VIEW {view} AS SELECT owner,payload FROM {table}"
-        ))
+        )))
         .execute(pool)
         .await
         .unwrap();
@@ -730,22 +1202,48 @@ mod tests {
                 "schema errors must never create SQLite, even with fallback enabled"
             );
         }
-        sqlx::query(&format!("DROP VIEW {view}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP VIEW {view}")))
             .execute(pool)
             .await
             .unwrap();
-        sqlx::query(&format!("DROP TABLE {table} CASCADE"))
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TABLE {other_table} CASCADE"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP FUNCTION {}_fn()",
+            other_storage.usage_table
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TABLE {}",
+            other_storage.usage_table
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {table} CASCADE")))
             .execute(pool)
             .await
             .unwrap();
-        sqlx::query(&format!("DROP FUNCTION {}_fn()", first.usage_table))
-            .execute(pool)
-            .await
-            .unwrap();
-        sqlx::query(&format!("DROP TABLE {}", first.usage_table))
-            .execute(pool)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP FUNCTION {}_fn()",
+            first.usage_table
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TABLE {}",
+            first.usage_table
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
     }
     fn req(op: StorageOp, value: Vec<u8>) -> StorageRequest {
         StorageRequest {
@@ -840,20 +1338,20 @@ mod tests {
         // A corrupt SQL row must be removable without deserializing its payload.
         match &storage.pool {
             Pool::Postgres(pool) => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "INSERT INTO {} (owner,payload) VALUES ('corrupt',$1)",
                     storage.table
-                ))
+                )))
                 .bind(b"bad".to_vec())
                 .execute(pool)
                 .await
                 .unwrap();
             }
             Pool::Sqlite(pool) => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "INSERT INTO {} (owner,payload) VALUES ('corrupt',?1)",
                     storage.table
-                ))
+                )))
                 .bind(b"bad".to_vec())
                 .execute(pool)
                 .await

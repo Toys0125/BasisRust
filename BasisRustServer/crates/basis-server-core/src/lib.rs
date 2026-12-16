@@ -2,6 +2,7 @@ mod admin_runtime;
 mod avatar_sync;
 mod benchmark_validation;
 mod content_share_validation;
+mod departures;
 mod event_diagnostics;
 #[cfg(feature = "gpu")]
 mod gpu_distance;
@@ -524,6 +525,39 @@ pub struct ServerState {
     realtime_threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
 }
 
+fn avatar_sync_config(config: &ServerConfig) -> AvatarSyncConfig {
+    AvatarSyncConfig {
+        default_interval_ms: config.bsrsmillisecond_default_interval.max(1) as u64,
+        base_multiplier: config.bsrbase_multiplier as f32,
+        increase_rate: config.bsrsincrease_rate,
+        high_distance_sq: config.high_quality_distance * config.high_quality_distance,
+        medium_distance_sq: config.medium_quality_distance * config.medium_quality_distance,
+        low_distance_sq: config.low_quality_distance * config.low_quality_distance,
+        enable_bundle_compression: config.enable_avatar_bundle_compression,
+        enable_bundle_zstd: config.enable_avatar_bundle_zstd,
+        bundle_zstd_delta_bundles: config.avatar_bundle_zstd_delta_bundles,
+        bundle_zstd_level: config.avatar_bundle_zstd_level,
+        enable_delta_compression: config.enable_avatar_delta_compression,
+        delta_keyframe_interval_ms: config.avatar_delta_keyframe_interval_ms.max(1) as u64,
+        delta_keyframe_max_interval_ms: config.avatar_delta_keyframe_max_interval_ms.max(0) as u64,
+        strip_additional_data_at_low_quality: config.strip_additional_data_at_low_quality,
+        bundle_min_messages: config.avatar_bundle_min_messages.max(1) as usize,
+        bundle_min_bytes: config.avatar_bundle_min_bytes.max(0) as usize,
+        min_receiver_slices: 1,
+        max_receiver_slices: 32,
+        tick_budget_ms: avatar_sync::DEFAULT_AVATAR_TICK_BUDGET_MS,
+        receiver_cycle_budget_ms: avatar_sync::DEFAULT_AVATAR_RECEIVER_CYCLE_BUDGET_MS,
+        spatial_cull_enabled: false,
+        enable_compute_offload: config.enable_compute_offload,
+        compute_device: config.compute_device.clone(),
+        compute_distance_update_interval_ticks: config.compute_distance_update_interval_ticks.max(1)
+            as u64,
+        enable_bsr_profiling: config.enable_bsrprofiling || config.health_include_bsr_profiling,
+        collect_extended_metrics: config.health_include_extended_metrics,
+    }
+    .apply_env_tuning()
+}
+
 impl ServerState {
     pub async fn start(
         config: ServerConfig,
@@ -645,12 +679,8 @@ impl ServerState {
         } else {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.set_port)
         };
-        let (transport, events) = TransportHandle::bind_with_statistics_options(
-            bind_addr,
-            config.enable_statistics || config.health_include_extended_metrics,
-            config.health_include_extended_metrics,
-        )
-        .await?;
+        let (transport, events) =
+            TransportHandle::bind_with_server_config(bind_addr, &config).await?;
         let lifecycle_events =
             transport.enable_lifecycle_event_queues(MAX_LIFECYCLE_EVENTS, MAX_LIFECYCLE_EVENTS)?;
         let (ordered_events, critical_events) =
@@ -666,45 +696,13 @@ impl ServerState {
         transport.set_compact_merge_send(config.compact_merged);
         info!("server listening on {}", transport.local_addr()?);
         if !config.nat_punch_enabled {
-            warn!("[P2P] NatPunchEnabled=false; direct peer connections are disabled. Set NatPunchEnabled=true to enable them.");
+            warn!(
+                "[P2P] NatPunchEnabled=false; direct peer connections are disabled. Set NatPunchEnabled=true to enable them."
+            );
         }
 
         let p2p_broker = p2p::P2pBroker::default();
-        let mut avatar_sync = AvatarSyncSystem::new(
-            AvatarSyncConfig {
-                default_interval_ms: config.bsrsmillisecond_default_interval.max(1) as u64,
-                base_multiplier: config.bsrbase_multiplier as f32,
-                increase_rate: config.bsrsincrease_rate,
-                high_distance_sq: config.high_quality_distance * config.high_quality_distance,
-                medium_distance_sq: config.medium_quality_distance * config.medium_quality_distance,
-                low_distance_sq: config.low_quality_distance * config.low_quality_distance,
-                enable_bundle_compression: config.enable_avatar_bundle_compression,
-                enable_bundle_zstd: config.enable_avatar_bundle_zstd,
-                bundle_zstd_delta_bundles: config.avatar_bundle_zstd_delta_bundles,
-                bundle_zstd_level: config.avatar_bundle_zstd_level,
-                enable_delta_compression: config.enable_avatar_delta_compression,
-                delta_keyframe_interval_ms: config.avatar_delta_keyframe_interval_ms.max(1) as u64,
-                delta_keyframe_max_interval_ms: config.avatar_delta_keyframe_max_interval_ms.max(0)
-                    as u64,
-                strip_additional_data_at_low_quality: config.strip_additional_data_at_low_quality,
-                bundle_min_messages: config.avatar_bundle_min_messages.max(1) as usize,
-                bundle_min_bytes: config.avatar_bundle_min_bytes.max(0) as usize,
-                min_receiver_slices: 1,
-                max_receiver_slices: 32,
-                tick_budget_ms: avatar_sync::DEFAULT_AVATAR_TICK_BUDGET_MS,
-                receiver_cycle_budget_ms: avatar_sync::DEFAULT_AVATAR_RECEIVER_CYCLE_BUDGET_MS,
-                spatial_cull_enabled: false,
-                enable_compute_offload: config.enable_compute_offload,
-                compute_device: config.compute_device.clone(),
-                compute_distance_update_interval_ticks: config
-                    .compute_distance_update_interval_ticks
-                    .max(1) as u64,
-                enable_bsr_profiling: config.enable_bsrprofiling
-                    || config.health_include_bsr_profiling,
-                collect_extended_metrics: config.health_include_extended_metrics,
-            }
-            .apply_env_tuning(),
-        );
+        let mut avatar_sync = AvatarSyncSystem::new(avatar_sync_config(&config));
         avatar_sync.set_offloaded_pairs(p2p_broker.offloaded_pairs());
 
         let mut state = Self {
@@ -764,13 +762,20 @@ impl ServerState {
                 return Err(error.context("starting scene relay"));
             }
         };
-        let tick_thread = state
-            .avatar_sync
-            .spawn_tick_loop(state.transport.clone(), state.shutdown.clone(), {
+        let tick_thread = match state.avatar_sync.spawn_tick_loop(
+            state.transport.clone(),
+            state.shutdown.clone(),
+            {
                 let peers = state.authenticated_peers.clone();
                 move || peers.iter().map(|entry| *entry.key()).collect()
-            })
-            .context("starting avatar tick thread")?;
+            },
+        ) {
+            Ok(thread) => thread,
+            Err(error) => {
+                state.shutdown().await?;
+                return Err(anyhow::Error::from(error).context("starting avatar tick thread"));
+            }
+        };
         *state.tick_thread.lock() = Some(tick_thread);
         match realtime::start(&state) {
             Ok(threads) => *state.realtime_threads.lock() = threads,
@@ -781,7 +786,7 @@ impl ServerState {
         }
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         state.workers.lock().extend([
-            spawn_leave_broadcast_loop(state.clone()),
+            departures::spawn_leave_broadcast_loop(state.clone()),
             spawn_image_replay_loop(state.clone()),
             spawn_content_expiry_loop(state.clone()),
             admin_runtime::spawn_permission_updates(state.clone()),
@@ -854,41 +859,7 @@ impl ServerState {
 
     pub fn refresh_runtime_config(&self) {
         let config = self.config.read().clone();
-        self.avatar_sync.update_config(
-            AvatarSyncConfig {
-                default_interval_ms: config.bsrsmillisecond_default_interval.max(1) as u64,
-                base_multiplier: config.bsrbase_multiplier as f32,
-                increase_rate: config.bsrsincrease_rate,
-                high_distance_sq: config.high_quality_distance * config.high_quality_distance,
-                medium_distance_sq: config.medium_quality_distance * config.medium_quality_distance,
-                low_distance_sq: config.low_quality_distance * config.low_quality_distance,
-                enable_bundle_compression: config.enable_avatar_bundle_compression,
-                enable_bundle_zstd: config.enable_avatar_bundle_zstd,
-                bundle_zstd_delta_bundles: config.avatar_bundle_zstd_delta_bundles,
-                bundle_zstd_level: config.avatar_bundle_zstd_level,
-                enable_delta_compression: config.enable_avatar_delta_compression,
-                delta_keyframe_interval_ms: config.avatar_delta_keyframe_interval_ms.max(1) as u64,
-                delta_keyframe_max_interval_ms: config.avatar_delta_keyframe_max_interval_ms.max(0)
-                    as u64,
-                strip_additional_data_at_low_quality: config.strip_additional_data_at_low_quality,
-                bundle_min_messages: config.avatar_bundle_min_messages.max(1) as usize,
-                bundle_min_bytes: config.avatar_bundle_min_bytes.max(0) as usize,
-                min_receiver_slices: 1,
-                max_receiver_slices: 32,
-                tick_budget_ms: avatar_sync::DEFAULT_AVATAR_TICK_BUDGET_MS,
-                receiver_cycle_budget_ms: avatar_sync::DEFAULT_AVATAR_RECEIVER_CYCLE_BUDGET_MS,
-                spatial_cull_enabled: false,
-                enable_compute_offload: config.enable_compute_offload,
-                compute_device: config.compute_device.clone(),
-                compute_distance_update_interval_ticks: config
-                    .compute_distance_update_interval_ticks
-                    .max(1) as u64,
-                enable_bsr_profiling: config.enable_bsrprofiling
-                    || config.health_include_bsr_profiling,
-                collect_extended_metrics: config.health_include_extended_metrics,
-            }
-            .apply_env_tuning(),
-        );
+        self.avatar_sync.update_config(avatar_sync_config(&config));
         self.transport.set_statistics_enabled(
             config.enable_statistics || config.health_include_extended_metrics,
         );
@@ -1315,9 +1286,6 @@ fn is_p2p_offload_channel(channel: u8) -> bool {
     )
 }
 
-const LEAVE_BROADCAST_INTERVAL: Duration = Duration::from_millis(50);
-const LEAVE_BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
-
 fn image_animation_allowed(state: &ServerState, peer: PeerId) -> bool {
     !state.global_state.read().gifs_locked
         || peer_has_permission(
@@ -1392,17 +1360,31 @@ fn send_image_payloads(
 }
 
 async fn deliver_image_cache_sends(state: &ServerState, sends: Vec<image_cache::CacheSend>) {
-    for send in sends {
-        let Some(session) = state
+    // Cache observations commonly produce a run of spawn/chunk payloads for the
+    // same recipient. Enqueue them together so the governor takes one lock and
+    // reads config once per recipient instead of once per payload.
+    let mut sends = sends.into_iter().peekable();
+    while let Some(first) = sends.next() {
+        let recipient = first.recipient;
+        let paced = first.paced;
+        let session = state
             .authenticated_peers
-            .get(&send.recipient)
-            .and_then(|peer| peer.session.clone())
-        else {
+            .get(&recipient)
+            .and_then(|peer| peer.session.clone());
+        let mut payloads = vec![image_governor::PendingPayload {
+            owner: first.owner,
+            payload: first.payload,
+        }];
+        while let Some(next) =
+            sends.next_if(|send| send.recipient == recipient && send.paced == paced)
+        {
+            payloads.push(image_governor::PendingPayload {
+                owner: next.owner,
+                payload: next.payload,
+            });
+        }
+        let Some(session) = session else {
             continue;
-        };
-        let pending = image_governor::PendingPayload {
-            owner: send.owner,
-            payload: send.payload,
         };
         let Some(_lease) = session.try_read_lease() else {
             continue;
@@ -1412,22 +1394,14 @@ async fn deliver_image_cache_sends(state: &ServerState, sends: Vec<image_cache::
         }
         let config = state.config.read();
         let now = Instant::now();
-        let ready = if send.paced {
-            state.image_governor.enqueue_replay(
-                send.recipient,
-                session.clone(),
-                vec![pending],
-                &config,
-                now,
-            )
+        let ready = if paced {
+            state
+                .image_governor
+                .enqueue_replay(recipient, session.clone(), payloads, &config, now)
         } else {
-            state.image_governor.enqueue_inline(
-                send.recipient,
-                session.clone(),
-                vec![pending],
-                &config,
-                now,
-            )
+            state
+                .image_governor
+                .enqueue_inline(recipient, session.clone(), payloads, &config, now)
         };
         drop(config);
         drop(_lease);
@@ -1456,18 +1430,6 @@ fn spawn_image_replay_loop(state: ServerState) -> tokio::task::JoinHandle<()> {
     })
 }
 
-fn spawn_leave_broadcast_loop(state: ServerState) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(LEAVE_BROADCAST_INTERVAL).await;
-            if state.shutdown.load(Ordering::Relaxed) {
-                break;
-            }
-            flush_pending_leaves(&state).await;
-        }
-    })
-}
-
 fn spawn_p2p_lifecycle_loop(state: ServerState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
@@ -1492,116 +1454,6 @@ fn spawn_p2p_lifecycle_loop(state: ServerState) -> tokio::task::JoinHandle<()> {
             }
         }
     })
-}
-
-fn serialize_leave_batch(leaves: &[PeerId]) -> Vec<u8> {
-    let mut writer = NetWriter::with_capacity(std::mem::size_of_val(leaves));
-    for peer in leaves {
-        writer.put_u16(*peer);
-    }
-    writer.into_vec()
-}
-
-async fn wait_reliable_barrier(state: &ServerState, recipients: &[PeerSession]) -> bool {
-    let deadline = Instant::now() + LEAVE_BARRIER_TIMEOUT;
-    loop {
-        if state.shutdown.load(Ordering::Relaxed) {
-            return false;
-        }
-        let pending = recipients
-            .iter()
-            .filter(|session| !state.transport.reliable_idle(session))
-            .collect::<Vec<_>>();
-        if pending.is_empty() {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            for session in pending {
-                warn!(
-                    peer = session.peer_id(),
-                    "disconnecting stalled reliable recipient"
-                );
-                if let Err(error) =
-                    request_disconnect(state, session, "Reliable delivery stalled").await
-                {
-                    warn!(
-                        peer = session.peer_id(),
-                        "failed to disconnect stalled recipient: {error:#}"
-                    );
-                }
-            }
-            // Never release IDs merely because the deadline elapsed. Only ACKed,
-            // closed or replaced recipient sessions satisfy the retirement barrier.
-            return recipients
-                .iter()
-                .all(|session| state.transport.reliable_idle(session));
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-}
-
-async fn flush_pending_leaves(state: &ServerState) {
-    let mut leaves = {
-        let mut pending = state.pending_leaves.lock();
-        if pending.is_empty() {
-            return;
-        }
-        std::mem::take(&mut *pending)
-    };
-    leaves.sort_unstable();
-    leaves.dedup();
-
-    // Serialize join producers with retirement: no locally captured old join
-    // record may be enqueued after its leave has been acknowledged.
-    let _join_delivery = state.join_delivery.lock().await;
-    let payload = serialize_leave_batch(&leaves);
-    let leavers = leaves.iter().copied().collect::<HashSet<_>>();
-    let recipients = state
-        .authenticated_peers
-        .iter()
-        .filter(|entry| !leavers.contains(entry.key()))
-        .filter_map(|entry| entry.session.clone())
-        .filter(|session| state.transport.is_current_session(session))
-        .collect::<Vec<_>>();
-
-    // History and ownership cleanup use other channels. Drain their earlier
-    // delivery before the leave, so a delayed join cannot recreate a ghost.
-    if !wait_reliable_barrier(state, &recipients).await {
-        state.pending_leaves.lock().extend(leaves);
-        return;
-    }
-    for session in &recipients {
-        if state
-            .transport
-            .send_session(
-                session,
-                channels::DISCONNECTION,
-                DeliveryMethod::ReliableOrdered,
-                &payload,
-            )
-            .await
-            .is_ok()
-        {
-            state
-                .statistics
-                .outbound_packets
-                .fetch_add(1, Ordering::Relaxed);
-        }
-    }
-    // Keep IDs reserved until all earlier cleanup and leave packets are ACKed.
-    // Newly admitted incarnations cannot have old join history: membership was
-    // removed before this batch, and their initial fanout waits on join_delivery.
-    // Later leave batches reference disjoint IDs; this is not a general producer fence.
-    if !wait_reliable_barrier(state, &recipients).await {
-        state.pending_leaves.lock().extend(leaves);
-        return;
-    }
-    if !state.shutdown.load(Ordering::Relaxed) {
-        for peer in leaves {
-            state.transport.recycle_peer_id(peer);
-            state.retiring_peer_ids.remove(&peer);
-        }
-    }
 }
 
 fn serialize_server_ready(peer_id: PeerId, ready: &ReadyMessage) -> Result<Vec<u8>> {
@@ -2936,6 +2788,9 @@ async fn finalize_accept(
                 .register_peer(connected.clone(), serialize_server_ready(peer_id, &ready)?);
             state.avatar_sync.register_player(peer_id);
             state.authenticated_peers.insert(peer_id, connected);
+            if let Some(relay) = &state.scene_relay {
+                relay.refresh_roster(&state.authenticated_peers);
+            }
             Some(existing)
         }
     };
@@ -3308,6 +3163,9 @@ async fn handle_disconnect(state: &ServerState, session: &PeerSession, reason: D
     }
     let was_authenticated = state.authenticated_peers.remove(&peer).is_some();
     if was_authenticated {
+        if let Some(relay) = &state.scene_relay {
+            relay.refresh_roster(&state.authenticated_peers);
+        }
         state.retiring_peer_ids.insert(peer, ());
         // Admission is closed and authentication removed. Installers hold target
         // leases through publication; cleanup drained those leases before pruning.
@@ -4499,7 +4357,9 @@ async fn relay_scene_generic(
     let scene = SceneDataMessage::deserialize(&mut reader)?;
     let is_image_traffic =
         state.net_ids.find(image_cache::IMAGE_MANAGER_IDENTIFIER) == Some(scene.message_index);
-    let allow_animation = !is_image_traffic || image_animation_allowed(state, peer);
+    let allow_animation = !is_image_traffic
+        || !matches!(scene.payload.first(), Some(6 | 7 | 10))
+        || image_animation_allowed(state, peer);
     if is_image_traffic && matches!(scene.payload.first(), Some(6 | 7)) && !allow_animation {
         return Ok(());
     }
@@ -4509,37 +4369,37 @@ async fn relay_scene_generic(
         scene.recipients.len()
     };
     let egress_bytes = scene.payload.len().saturating_mul(fan_out.max(1)) as u64;
-    let allowed = if is_image_traffic {
-        state.image_governor.try_consume_egress(
-            peer,
-            egress_bytes,
-            &state.config.read(),
-            Instant::now(),
+    let (allowed, cache_enabled) = if is_image_traffic {
+        let config = state.config.read();
+        (
+            state
+                .image_governor
+                .try_consume_egress(peer, egress_bytes, &config, Instant::now()),
+            config.image_cache_enabled,
         )
     } else {
-        state.scene_egress_allowed(peer, egress_bytes)
+        (state.scene_egress_allowed(peer, egress_bytes), false)
     };
     // Only admitted data may populate the cache. A rejected spawn must not mark
     // recipients as delivered, and a refused chunk must not bypass upload limits
     // through a later cached replay. Requests and despawns still update the cache.
-    if is_image_traffic && (allowed || matches!(scene.payload.first(), Some(4 | 10))) {
-        let connected = state
-            .authenticated_peers
-            .iter()
-            .map(|entry| *entry.key())
-            .collect::<Vec<_>>();
-        let animation_allowed = connected
-            .iter()
-            .copied()
-            .filter(|peer| image_animation_allowed(state, *peer))
-            .collect::<Vec<_>>();
+    if cache_enabled && (allowed || matches!(scene.payload.first(), Some(4 | 10))) {
         let effects = state.image_cache.lock().observe(
             peer,
             &scene.payload,
             &scene.recipients,
             image_cache::CachePeers {
-                connected: &connected,
-                animation_allowed: &animation_allowed,
+                connected: &|| {
+                    state
+                        .authenticated_peers
+                        .iter()
+                        .map(|entry| *entry.key())
+                        .collect()
+                },
+                animation_allowed: &|candidate| {
+                    state.authenticated_peers.contains_key(&candidate)
+                        && image_animation_allowed(state, candidate)
+                },
             },
             allow_animation,
             &state.config.read(),
@@ -4560,11 +4420,10 @@ async fn relay_scene_generic(
     message.serialize(&mut writer)?;
     if let Some(relay) = &state.scene_relay {
         if scene_relay::eligible(broadcast_channel, delivery, &scene.recipients) {
-            let recipients = scene_relay::snapshot_recipients(&state.authenticated_peers, peer);
-            // The recipient/session snapshot owns its tokens. No map guard
-            // crosses the bounded queue's asynchronous capacity wait.
+            // The relay keeps a copy-on-write roster refreshed at authentication
+            // and disconnect, so each message avoids a full DashMap walk.
             return relay
-                .enqueue(Bytes::from(writer.into_vec()), recipients)
+                .enqueue_broadcast(Bytes::from(writer.into_vec()), peer)
                 .await;
         }
     }
@@ -5877,12 +5736,18 @@ async fn handle_admin_message(state: &ServerState, peer: PeerId, payload: &[u8])
         }
         AdminRequestMode::AddAllowlist => {
             if let Ok(uuid) = reader.get_string() {
-                state.moderation.add_whitelist(uuid)?;
+                let moderation = state.moderation.clone();
+                admin_runtime::run_moderation_persistence(move || moderation.add_whitelist(uuid))
+                    .await?;
             }
         }
         AdminRequestMode::RemoveAllowlist => {
             if let Ok(uuid) = reader.get_string() {
-                let _ = state.moderation.remove_whitelist(&uuid)?;
+                let moderation = state.moderation.clone();
+                admin_runtime::run_moderation_persistence(move || {
+                    moderation.remove_whitelist(&uuid)
+                })
+                .await?;
             }
         }
         _ => {
@@ -7862,18 +7727,6 @@ mod tests {
         assert_eq!(reader.get_u16().unwrap(), SERVER_VERSION);
         assert_eq!(reader.get_u16().unwrap(), SERVER_VERSION - 1);
         assert_eq!(reader.get_string().unwrap(), "Update required");
-    }
-
-    #[test]
-    fn leave_batch_matches_current_basis_disconnect_wire() {
-        let leaves = [1u16, 2, 513, u16::MAX];
-        assert_eq!(
-            serialize_leave_batch(&leaves),
-            vec![1, 0, 2, 0, 1, 2, 255, 255]
-        );
-
-        let mass_leave = serialize_leave_batch(&(0..1500u16).collect::<Vec<_>>());
-        assert_eq!(mass_leave.len(), 3000);
     }
 
     #[test]

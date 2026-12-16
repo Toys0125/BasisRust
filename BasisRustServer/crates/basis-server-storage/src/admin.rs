@@ -7,6 +7,7 @@ pub enum StorageAdminAction {
     Statistics,
     Inspect(String),
     Wipe(String),
+    RepairAccounting,
 }
 
 impl StorageAdminAction {
@@ -62,6 +63,9 @@ pub enum StorageAdminReply {
     Wiped {
         owner: String,
     },
+    Repaired {
+        removed_empty: u64,
+    },
 }
 
 impl fmt::Display for StorageAdminReply {
@@ -91,6 +95,10 @@ impl fmt::Display for StorageAdminReply {
                 Ok(())
             }
             Self::Wiped { owner } => write!(f, "Deleted the storage of {owner:?}."),
+            Self::Repaired { removed_empty } => write!(
+                f,
+                "Repaired player storage accounting and removed {removed_empty} empty records."
+            ),
         }
     }
 }
