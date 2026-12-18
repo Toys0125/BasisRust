@@ -35,7 +35,7 @@ use basis_protocol::storage::{self, StorageReply, StorageStatus};
 use basis_protocol::{
     application::NetworkApplication,
     avatar::BitQuality,
-    avatar_delta::apply_delta,
+    avatar_delta::apply_delta_into,
     channels,
     config::{BasisUserRestrictionMode, ServerConfig},
     did::{did_key_verifying_key, DidResponse},
@@ -3263,6 +3263,26 @@ async fn send_uplink_keyframe_request(state: &ServerState, peer: PeerId) -> Resu
     Ok(())
 }
 
+thread_local! {
+    static UPLINK_DELTA_FRAME_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_uplink_delta_scratch<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    UPLINK_DELTA_FRAME_SCRATCH.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            let result = f(&mut buf);
+            if buf.capacity() > 16 * 1024 {
+                *buf = Vec::new();
+            }
+            result
+        } else {
+            let mut buf = Vec::new();
+            f(&mut buf)
+        }
+    })
+}
+
 async fn handle_uplink_avatar_delta(
     state: &ServerState,
     peer: PeerId,
@@ -3288,59 +3308,71 @@ async fn handle_uplink_avatar_delta(
 
     let sequence = payload[1];
     let base_sequence = payload[2];
+    let payload_len = BitQuality::High.payload_len();
+
+    let applied = with_uplink_delta_scratch(|full_frame| -> Result<bool> {
+        let Some(entry) = state.uplink_delta_states.get(&peer) else {
+            return Ok(false);
+        };
+        if entry.baseline.len() != payload_len || entry.baseline_sequence != base_sequence {
+            return Ok(false);
+        }
+        full_frame.clear();
+        full_frame.resize(1 + payload_len, 0);
+        full_frame[0] = sequence;
+        let delta_body_len = apply_delta_into(
+            &entry.baseline,
+            &payload[3..],
+            BitQuality::High,
+            &mut full_frame[1..1 + payload_len],
+        )?;
+        drop(entry);
+
+        // Honor lock changes made while looking up the baseline or decoding the pose.
+        let channel = if header & channels::DELTA_HEADER_ADDITIONAL_DATA != 0
+            && !state.global_state.read().additional_avatar_data_lock
+        {
+            let additional_start = 3 + delta_body_len;
+            anyhow::ensure!(
+                additional_start <= payload.len(),
+                "uplink avatar delta body exceeds payload"
+            );
+            full_frame.extend_from_slice(&payload[additional_start..]);
+            channels::PLAYER_AVATAR_HIGH_ADDITIONAL
+        } else {
+            channels::PLAYER_AVATAR_HIGH
+        };
+        state
+            .avatar_sync
+            .upsert_from_channel_payload(peer, channel, full_frame)?;
+        Ok(true)
+    })?;
+
+    if applied {
+        return Ok(true);
+    }
+
     let now = Instant::now();
-    let mut should_nack = false;
-    let baseline = {
+    let should_nack = {
         let mut entry = state
             .uplink_delta_states
             .entry(peer)
             .or_insert_with(UplinkDeltaState::empty);
-        if entry.baseline.len() != BitQuality::High.payload_len()
-            || entry.baseline_sequence != base_sequence
-        {
+        if entry.baseline.len() != payload_len || entry.baseline_sequence != base_sequence {
             if now.duration_since(entry.last_nack) >= Duration::from_secs(1) {
                 entry.last_nack = now;
-                should_nack = true;
+                true
+            } else {
+                false
             }
-            None
         } else {
-            Some(entry.baseline.clone())
+            false
         }
     };
-
-    let Some(baseline) = baseline else {
-        if should_nack {
-            send_uplink_keyframe_request(state, peer).await?;
-        }
-        return Ok(false);
-    };
-
-    let (full_payload, delta_body_len) = apply_delta(&baseline, &payload[3..], BitQuality::High)?;
-    let has_additional = header & channels::DELTA_HEADER_ADDITIONAL_DATA != 0
-        && !state.global_state.read().additional_avatar_data_lock;
-    let additional_start = 3 + delta_body_len;
-    let additional_data = if has_additional {
-        anyhow::ensure!(
-            additional_start <= payload.len(),
-            "uplink avatar delta body exceeds payload"
-        );
-        &payload[additional_start..]
-    } else {
-        &[]
-    };
-    let mut full_frame = Vec::with_capacity(1 + full_payload.len() + additional_data.len());
-    full_frame.push(sequence);
-    full_frame.extend_from_slice(&full_payload);
-    full_frame.extend_from_slice(additional_data);
-    let channel = if has_additional {
-        channels::PLAYER_AVATAR_HIGH_ADDITIONAL
-    } else {
-        channels::PLAYER_AVATAR_HIGH
-    };
-    state
-        .avatar_sync
-        .upsert_from_channel_payload(peer, channel, &full_frame)?;
-    Ok(true)
+    if should_nack {
+        send_uplink_keyframe_request(state, peer).await?;
+    }
+    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3451,64 +3483,14 @@ async fn handle_message(
                 finalize_accept(state, session, pending.ready, true).await?;
             }
         }
-        channels::PLAYER_AVATAR_HIGH | channels::PLAYER_AVATAR_HIGH_ADDITIONAL => {
-            let strip_additional = state.global_state.read().additional_avatar_data_lock
-                && channels::channel_has_additional_data(channel);
-            let ingest_channel = if strip_additional {
-                channel - 1
-            } else {
-                channel
-            };
-            let ingest_payload = if strip_additional {
-                let end = (1 + BitQuality::High.payload_len()).min(payload.len());
-                &payload[..end]
-            } else {
-                payload.as_ref()
-            };
-            if ingest_payload.is_empty() {
-                if count_avatar {
-                    state
-                        .statistics
-                        .avatar_rejected
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                return Ok(());
-            }
-            match state.avatar_sync.upsert_from_channel_payload(
-                peer,
-                ingest_channel,
-                ingest_payload,
-            ) {
-                Ok(()) => {
-                    capture_uplink_delta_baseline(state, peer, ingest_payload);
-                    if count_avatar {
-                        state
-                            .statistics
-                            .avatar_processed
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                Err(err) => {
-                    state
-                        .statistics
-                        .protocol_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    if count_avatar {
-                        state
-                            .statistics
-                            .avatar_rejected
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    warn!("invalid avatar update from peer {peer}: {err}");
-                }
-            }
-        }
         channels::PLAYER_AVATAR_VERY_LOW
         | channels::PLAYER_AVATAR_VERY_LOW_ADDITIONAL
         | channels::PLAYER_AVATAR_LOW
         | channels::PLAYER_AVATAR_LOW_ADDITIONAL
         | channels::PLAYER_AVATAR_MEDIUM
         | channels::PLAYER_AVATAR_MEDIUM_ADDITIONAL
+        | channels::PLAYER_AVATAR_HIGH
+        | channels::PLAYER_AVATAR_HIGH_ADDITIONAL
         | channels::PLAYER_AVATAR_VERY_LOW_LARGE
         | channels::PLAYER_AVATAR_VERY_LOW_ADDITIONAL_LARGE
         | channels::PLAYER_AVATAR_LOW_LARGE
@@ -3551,11 +3533,7 @@ async fn handle_message(
                 ingest_payload,
             ) {
                 Ok(()) => {
-                    if matches!(
-                        channel,
-                        channels::PLAYER_AVATAR_HIGH_LARGE
-                            | channels::PLAYER_AVATAR_HIGH_ADDITIONAL_LARGE
-                    ) {
+                    if quality == BitQuality::High {
                         capture_uplink_delta_baseline(state, peer, ingest_payload);
                     }
                     if count_avatar {
@@ -4891,12 +4869,7 @@ async fn update_voice_recipients(
             .collect::<Vec<_>>();
         install_voice_recipients(state, peer, recipients);
     } else {
-        let recipients = message
-            .users
-            .into_iter()
-            .filter(|id| *id != peer && state.authenticated_peers.contains_key(id))
-            .collect::<Vec<_>>();
-        install_voice_recipients(state, peer, recipients);
+        install_voice_recipients(state, peer, message.users);
     }
     Ok(())
 }
@@ -4920,7 +4893,7 @@ fn update_voice_recipients_bitfield(state: &ServerState, peer: PeerId, payload: 
                 continue;
             }
             let id = (base_id + bit) as PeerId;
-            if id != peer && state.authenticated_peers.contains_key(&id) {
+            if id != peer {
                 recipients.push(id);
             }
         }
@@ -4929,9 +4902,9 @@ fn update_voice_recipients_bitfield(state: &ServerState, peer: PeerId, payload: 
 }
 
 fn install_voice_recipients(state: &ServerState, peer: PeerId, ids: Vec<PeerId>) {
-    let mut entry = state.voice_recipient_sessions.entry(peer).or_default();
-    let mut leases = Vec::with_capacity(ids.len());
-    let mut sessions = Vec::with_capacity(ids.len());
+    let initial_capacity = ids.len().min(state.authenticated_peers.len());
+    let mut leases = Vec::with_capacity(initial_capacity);
+    let mut sessions = Vec::with_capacity(initial_capacity);
     for id in ids {
         if id == peer {
             continue;
@@ -4949,17 +4922,23 @@ fn install_voice_recipients(state: &ServerState, peer: PeerId, ids: Vec<PeerId>)
             }
         }
     }
-    let unchanged = entry.len() == sessions.len()
-        && entry
-            .iter()
-            .zip(&sessions)
-            .all(|(old, new)| old.same_connection(new));
-    if !unchanged {
-        *entry = Arc::new(sessions);
+    {
+        let mut entry = state.voice_recipient_sessions.entry(peer).or_default();
+        let unchanged = entry.len() == sessions.len()
+            && entry
+                .iter()
+                .zip(&sessions)
+                .all(|(old, new)| old.same_connection(new));
+        if !unchanged {
+            sessions.shrink_to_fit();
+            *entry = Arc::new(sessions);
+        }
+        if !unchanged || !state.voice_recipients.contains_key(&peer) {
+            state
+                .voice_recipients
+                .insert(peer, entry.iter().map(PeerSession::peer_id).collect());
+        }
     }
-    state
-        .voice_recipients
-        .insert(peer, entry.iter().map(PeerSession::peer_id).collect());
     // No map guard or recipient read lease crosses an asynchronous send.
     drop(leases);
 }
@@ -4978,12 +4957,8 @@ async fn relay_voice_message(state: &ServerState, peer: PeerId, payload: &[u8]) 
     } else {
         channels::VOICE
     };
-    let message = ServerAudioSegmentMessage {
-        player_id: peer,
-        audio_segment: payload.to_vec(),
-    };
-    let mut writer = NetWriter::new();
-    message.serialize_with_id_size(&mut writer, large_id);
+    let mut writer = NetWriter::with_capacity(payload.len() + if large_id { 2 } else { 1 });
+    ServerAudioSegmentMessage::serialize_borrowed(&mut writer, peer, payload, large_id);
     for recipient in recipients.iter() {
         if state.p2p_broker.is_offloaded(peer, recipient.peer_id()) {
             continue;
@@ -5001,15 +4976,8 @@ async fn relay_voice_message(state: &ServerState, peer: PeerId, payload: &[u8]) 
 }
 
 async fn relay_shout_voice_message(state: &ServerState, peer: PeerId, payload: &[u8]) {
-    let message = ServerAudioSegmentMessage {
-        player_id: peer,
-        audio_segment: payload.to_vec(),
-    };
-    let mut writer = NetWriter::new();
-    if let Err(err) = message.serialize(&mut writer) {
-        warn!("failed to serialize relay_shout_voice_message: {err}");
-        return;
-    }
+    let mut writer = NetWriter::with_capacity(payload.len() + 2);
+    ServerAudioSegmentMessage::serialize_borrowed(&mut writer, peer, payload, true);
     state
         .broadcast(
             channels::SHOUT_VOICE,

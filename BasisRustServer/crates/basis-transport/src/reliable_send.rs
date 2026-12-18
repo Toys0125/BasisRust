@@ -6,7 +6,9 @@ use super::{
     MAX_INCOMING_FRAGMENT_PARTS, MAX_PENDING_RELIABLE_PER_PEER, MAX_QUEUED_RELIABLE_BYTES_PER_PEER,
     MAX_QUEUED_RELIABLE_PACKETS_PER_PEER, MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES,
 };
-use std::{collections::VecDeque, sync::atomic::Ordering, time::Instant};
+#[cfg(test)]
+use std::collections::VecDeque;
+use std::{sync::atomic::Ordering, time::Instant};
 use tracing::warn;
 
 impl TransportHandle {
@@ -179,6 +181,7 @@ pub(super) fn reliable_window_capacity(next_sequence: u16, oldest_unacked: Optio
     DEFAULT_WINDOW_SIZE - span as usize
 }
 
+#[cfg(test)]
 pub(super) fn dequeue_reliable_window(
     next_sequence: u16,
     pending: &VecDeque<PendingReliable>,

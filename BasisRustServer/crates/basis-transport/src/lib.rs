@@ -2,10 +2,10 @@ mod datagram_batch;
 mod pre_auth;
 mod reliable_send;
 #[cfg(test)]
-use reliable_send::record_pending_reliable;
+use reliable_send::{dequeue_reliable_window, record_pending_reliable};
 use reliable_send::{
-    dequeue_reliable_window, enqueue_reliable_batch, enqueue_reliable_payload,
-    is_reliable_delivery, record_pending_reliable_at_generation, reliable_window_capacity,
+    enqueue_reliable_batch, enqueue_reliable_payload, is_reliable_delivery,
+    record_pending_reliable_at_generation, reliable_window_capacity,
 };
 mod sealed_inbound;
 
@@ -2599,11 +2599,7 @@ impl TransportHandle {
         peer: PeerId,
         packets: &[(u8, DeliveryMethod, Vec<u8>)],
     ) -> Result<()> {
-        let borrowed = packets
-            .iter()
-            .map(|(channel, delivery, payload)| (*channel, *delivery, payload.as_slice()))
-            .collect::<Vec<_>>();
-        self.send_many_slices(peer, &borrowed).await
+        self.send_many_ref(peer, packets).await
     }
 
     pub async fn send_many_bytes(
@@ -2611,11 +2607,7 @@ impl TransportHandle {
         peer: PeerId,
         packets: &[(u8, DeliveryMethod, Bytes)],
     ) -> Result<()> {
-        let borrowed = packets
-            .iter()
-            .map(|(channel, delivery, payload)| (*channel, *delivery, payload.as_ref()))
-            .collect::<Vec<_>>();
-        self.send_many_slices(peer, &borrowed).await
+        self.send_many_ref(peer, packets).await
     }
 
     pub fn try_send_many_bytes(
@@ -2729,64 +2721,60 @@ impl TransportHandle {
         };
 
         if packet_count == 1 {
-            let payload = packet_at(0).payload();
-            let mut packet = Vec::with_capacity(payload.len() + 2);
-            packet.push(PacketProperty::Unreliable as u8 | (state.connection_number << 5));
-            packet.push(packet_at(0).channel());
-            extend_payload_with_patch(&mut packet, payload, packet_at(0).interval_patch());
-            return self
-                .try_send_non_reliable_raw_to(&packet, state.addr)
-                .map(usize::from);
+            return with_unreliable_send_scratch(|_, single| {
+                write_bare_unreliable_packet(single, state.connection_number, packet_at(0));
+                self.try_send_non_reliable_raw_to(single, state.addr)
+                    .map(usize::from)
+            });
         }
 
         let mut batch = datagram_batch::DatagramBatch::new(self, state.addr, packet_count);
         let mtu = state.confirmed_mtu.load(Ordering::Relaxed);
-        let mut current = Vec::with_capacity(mtu);
-        current.push(PacketProperty::CompactMerged as u8 | (state.connection_number << 5));
-        let mut current_count = 0usize;
+        with_unreliable_send_scratch(|current, single| {
+            current.clear();
+            if current.capacity() < mtu {
+                current.reserve(mtu - current.len());
+            }
+            current.push(PacketProperty::CompactMerged as u8 | (state.connection_number << 5));
+            let mut current_count = 0usize;
 
-        for index in 0..packet_count {
-            let packet = packet_at(index);
-            let payload = packet.payload();
-            let channel = packet.channel();
-            // The compact tag carries a 6-bit channel. Anything outside that range
-            // (never expected: TOTAL_CHANNELS is 64) or beyond a u16 length travels
-            // as a bare Unreliable packet, exactly like an oversized payload.
-            let compact_eligible =
-                channel & !COMPACT_CHANNEL_MASK == 0 && payload.len() <= u16::MAX as usize;
-            if !compact_eligible {
-                self.flush_compact_current(state, &mut current, current_count, &mut batch)?;
-                current_count = 0;
-                let mut bare = Vec::with_capacity(payload.len() + 2);
-                bare.push(PacketProperty::Unreliable as u8 | (state.connection_number << 5));
-                bare.push(channel);
-                extend_payload_with_patch(&mut bare, payload, packet.interval_patch());
-                batch.push(&bare)?;
-                continue;
+            for index in 0..packet_count {
+                let packet = packet_at(index);
+                let payload = packet.payload();
+                let channel = packet.channel();
+                // The compact tag carries a 6-bit channel. Anything outside that range
+                // (never expected: TOTAL_CHANNELS is 64) or beyond a u16 length travels
+                // as a bare Unreliable packet, exactly like an oversized payload.
+                let compact_eligible =
+                    channel & !COMPACT_CHANNEL_MASK == 0 && payload.len() <= u16::MAX as usize;
+                if !compact_eligible {
+                    self.flush_compact_current(state, current, current_count, &mut batch)?;
+                    current_count = 0;
+                    write_bare_unreliable_packet(single, state.connection_number, packet);
+                    batch.push(single)?;
+                    continue;
+                }
+
+                let framed_len = compact_entry_header_len(payload.len()) + payload.len();
+                if current_count > 0 && current.len() + framed_len > mtu {
+                    self.flush_compact_current(state, current, current_count, &mut batch)?;
+                    current_count = 0;
+                }
+
+                if framed_len + 1 > mtu {
+                    write_bare_unreliable_packet(single, state.connection_number, packet);
+                    batch.push(single)?;
+                    continue;
+                }
+
+                push_compact_entry_header(current, channel, payload.len());
+                extend_payload_with_patch(current, payload, packet.interval_patch());
+                current_count += 1;
             }
 
-            let framed_len = compact_entry_header_len(payload.len()) + payload.len();
-            if current_count > 0 && current.len() + framed_len > mtu {
-                self.flush_compact_current(state, &mut current, current_count, &mut batch)?;
-                current_count = 0;
-            }
-
-            if framed_len + 1 > mtu {
-                let mut oversized = Vec::with_capacity(payload.len() + 2);
-                oversized.push(PacketProperty::Unreliable as u8 | (state.connection_number << 5));
-                oversized.push(channel);
-                extend_payload_with_patch(&mut oversized, payload, packet.interval_patch());
-                batch.push(&oversized)?;
-                continue;
-            }
-
-            push_compact_entry_header(&mut current, channel, payload.len());
-            extend_payload_with_patch(&mut current, payload, packet.interval_patch());
-            current_count += 1;
-        }
-
-        self.flush_compact_current(state, &mut current, current_count, &mut batch)?;
-        batch.finish()
+            self.flush_compact_current(state, current, current_count, &mut batch)?;
+            batch.finish()
+        })
     }
 
     /// Classic LiteNetLib Merged variant of the unreliable fast path, used
@@ -2799,45 +2787,47 @@ impl TransportHandle {
     ) -> Result<usize> {
         let mut sent = 0usize;
         let mtu = state.confirmed_mtu.load(Ordering::Relaxed);
-        let mut current = Vec::with_capacity(mtu);
-        current.push(PacketProperty::Merged as u8 | (state.connection_number << 5));
-        let mut current_count = 0usize;
+        with_unreliable_send_scratch(|current, single| {
+            current.clear();
+            if current.capacity() < mtu {
+                current.reserve(mtu - current.len());
+            }
+            current.push(PacketProperty::Merged as u8 | (state.connection_number << 5));
+            let mut current_count = 0usize;
 
-        for packet in packets {
-            let payload = packet.payload();
-            let packet_len = payload.len() + 2;
-            let framed_len = packet_len + 2;
-            if current_count > 0 && current.len() + framed_len > mtu {
-                if self.try_send_non_reliable_raw_to(&current, state.addr)? {
-                    sent += 1;
+            for packet in packets {
+                let payload = packet.payload();
+                let packet_len = payload.len() + 2;
+                let framed_len = packet_len + 2;
+                if current_count > 0 && current.len() + framed_len > mtu {
+                    if self.try_send_non_reliable_raw_to(current, state.addr)? {
+                        sent += 1;
+                    }
+                    current.clear();
+                    current.push(PacketProperty::Merged as u8 | (state.connection_number << 5));
+                    current_count = 0;
                 }
-                current.clear();
-                current.push(PacketProperty::Merged as u8 | (state.connection_number << 5));
-                current_count = 0;
+
+                if framed_len + 1 > mtu {
+                    write_bare_unreliable_packet(single, state.connection_number, packet);
+                    if self.try_send_non_reliable_raw_to(single, state.addr)? {
+                        sent += 1;
+                    }
+                    continue;
+                }
+
+                current.extend_from_slice(&(packet_len as u16).to_le_bytes());
+                current.push(PacketProperty::Unreliable as u8 | (state.connection_number << 5));
+                current.push(packet.channel());
+                extend_payload_with_patch(current, payload, packet.interval_patch());
+                current_count += 1;
             }
 
-            if framed_len + 1 > mtu {
-                let mut oversized = Vec::with_capacity(packet_len);
-                oversized.push(PacketProperty::Unreliable as u8 | (state.connection_number << 5));
-                oversized.push(packet.channel());
-                extend_payload_with_patch(&mut oversized, payload, packet.interval_patch());
-                if self.try_send_non_reliable_raw_to(&oversized, state.addr)? {
-                    sent += 1;
-                }
-                continue;
+            if current_count > 0 && self.try_send_non_reliable_raw_to(current, state.addr)? {
+                sent += 1;
             }
-
-            current.extend_from_slice(&(packet_len as u16).to_le_bytes());
-            current.push(PacketProperty::Unreliable as u8 | (state.connection_number << 5));
-            current.push(packet.channel());
-            extend_payload_with_patch(&mut current, payload, packet.interval_patch());
-            current_count += 1;
-        }
-
-        if current_count > 0 && self.try_send_non_reliable_raw_to(&current, state.addr)? {
-            sent += 1;
-        }
-        Ok(sent)
+            Ok(sent)
+        })
     }
 
     /// Send the accumulated compact datagram and reset the accumulator.
@@ -2881,6 +2871,14 @@ impl TransportHandle {
         peer: PeerId,
         packets: &[(u8, DeliveryMethod, &[u8])],
     ) -> Result<()> {
+        self.send_many_ref(peer, packets).await
+    }
+
+    async fn send_many_ref<P: AsRef<[u8]>>(
+        &self,
+        peer: PeerId,
+        packets: &[(u8, DeliveryMethod, P)],
+    ) -> Result<()> {
         if packets.is_empty() {
             return Ok(());
         }
@@ -2889,12 +2887,12 @@ impl TransportHandle {
         };
 
         for (_, delivery, payload) in packets {
-            self.validate_fixed_mtu(*delivery, payload.len())?;
+            self.validate_fixed_mtu(*delivery, payload.as_ref().len())?;
         }
         let reliable_batch = packets
             .iter()
             .filter(|(_, delivery, _)| is_reliable_delivery(*delivery))
-            .map(|(channel, delivery, payload)| (*channel, *delivery, *payload))
+            .map(|(channel, delivery, payload)| (*channel, *delivery, payload.as_ref()))
             .collect::<Vec<_>>();
         if !enqueue_reliable_batch(&state, &reliable_batch) {
             return Err(TransportError::ReliableQueueFull);
@@ -2905,7 +2903,7 @@ impl TransportHandle {
             if is_reliable_delivery(*delivery) {
                 continue;
             }
-            let built = build_outbound_packet(&state, *channel, *delivery, payload);
+            let built = build_outbound_packet(&state, *channel, *delivery, payload.as_ref());
             debug_assert!(built.reliable_key.is_none());
             outbound.push(built.bytes);
         }
@@ -5109,6 +5107,49 @@ struct BuiltPacket {
     reliable_key: Option<(u8, u16)>,
 }
 
+thread_local! {
+    static UNRELIABLE_SEND_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<u8>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+fn with_unreliable_send_scratch<R>(f: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>) -> R) -> R {
+    const MAX_RETAINED_SCRATCH_CAP: usize = 16 * 1024;
+    UNRELIABLE_SEND_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let (primary, single) = &mut *guard;
+            let result = f(primary, single);
+            if primary.capacity() > MAX_RETAINED_SCRATCH_CAP {
+                *primary = Vec::new();
+            }
+            if single.capacity() > MAX_RETAINED_SCRATCH_CAP {
+                *single = Vec::new();
+            }
+            result
+        } else {
+            let mut primary = Vec::new();
+            let mut single = Vec::new();
+            f(&mut primary, &mut single)
+        }
+    })
+}
+
+#[inline]
+fn write_bare_unreliable_packet<T: UnreliablePacket>(
+    output: &mut Vec<u8>,
+    connection_number: u8,
+    packet: &T,
+) {
+    let payload = packet.payload();
+    output.clear();
+    let needed = payload.len() + 2;
+    if output.capacity() < needed {
+        output.reserve(needed);
+    }
+    output.push(PacketProperty::Unreliable as u8 | (connection_number << 5));
+    output.push(packet.channel());
+    extend_payload_with_patch(output, payload, packet.interval_patch());
+}
+
 #[inline]
 fn extend_payload_with_patch(output: &mut Vec<u8>, payload: &[u8], patch: Option<(usize, u8)>) {
     let payload_start = output.len();
@@ -5841,9 +5882,11 @@ async fn reliable_dispatch_loop(handle: TransportHandle, tx: mpsc::Sender<Server
     let mut tick = time::interval(RELIABLE_DISPATCH_INTERVAL);
     tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut builder = MergedDatagramBuilder::new();
-    // Reuse the snapshot allocation across passes. Only retain strong peer references for
-    // peers that currently have work; the map scan itself keeps its guards short-lived.
+    // Reuse the snapshot and per-peer scratch allocations across passes. Only retain strong peer
+    // references for peers that currently have work; the map scan itself keeps its guards short-lived.
     let mut peers: Vec<(PeerId, Arc<PeerState>)> = Vec::new();
+    let mut built_acks: Vec<Vec<u8>> = Vec::new();
+    let mut newly_queued: Vec<(u8, OutgoingReliable)> = Vec::new();
     while !handle.shutdown.load(Ordering::Relaxed) {
         tick.tick().await;
         if handle.extended_statistics_enabled() {
@@ -5908,14 +5951,14 @@ async fn reliable_dispatch_loop(handle: TransportHandle, tx: mpsc::Sender<Server
             // 1. Release ACKs that have new bits. Unchanged windows are skipped entirely, so a
             //    quiet channel costs one bool check instead of a packet rebuild.
             {
+                built_acks.clear();
                 let mut acks = peer_state.outgoing_acks.lock();
-                let mut built = Vec::new();
                 acks.retain(|channel_id, ack| {
                     if !ack.dirty {
                         return true;
                     }
                     ack.dirty = false;
-                    built.push(build_ack_packet(
+                    built_acks.push(build_ack_packet(
                         connection_number,
                         *channel_id,
                         ack.window_start,
@@ -5924,7 +5967,7 @@ async fn reliable_dispatch_loop(handle: TransportHandle, tx: mpsc::Sender<Server
                     true
                 });
                 drop(acks);
-                for packet in built {
+                for packet in built_acks.drain(..) {
                     builder.push(&packet);
                 }
             }
@@ -5932,10 +5975,10 @@ async fn reliable_dispatch_loop(handle: TransportHandle, tx: mpsc::Sender<Server
             // 2. Move queued payloads into the free part of each channel's send window. Window
             // occupancy is a deque length, so this is O(channels) rather than a per-pass
             // HashMap built by walking every in-flight packet of the peer.
-            let newly_queued = {
+            newly_queued.clear();
+            {
                 let pending = peer_state.pending_reliable.lock();
                 let mut outgoing = peer_state.outgoing_reliable.lock();
-                let mut newly_queued = Vec::new();
                 // Keep the datagram batch in one-to-one correspondence with tracked in-flight
                 // packets. Without an aggregate budget, 128 slots from every channel could be
                 // moved here before record_pending_reliable evicts past its per-peer cap.
@@ -5963,13 +6006,11 @@ async fn reliable_dispatch_loop(handle: TransportHandle, tx: mpsc::Sender<Server
                             .reliable_window_stalls
                             .fetch_add(1, Ordering::Relaxed);
                     }
-                    let payloads =
-                        dequeue_reliable_window(next_sequence, in_flight, queue, remaining);
-                    remaining = remaining.saturating_sub(payloads.len());
-                    newly_queued.extend(payloads.into_iter().map(|payload| (*channel_id, payload)));
+                    let count = capacity.min(queue.len()).min(remaining);
+                    remaining = remaining.saturating_sub(count);
+                    newly_queued.extend(queue.drain(..count).map(|payload| (*channel_id, payload)));
                 }
-                newly_queued
-            };
+            }
 
             if !newly_queued.is_empty() {
                 let released_bytes = newly_queued
@@ -5982,7 +6023,7 @@ async fn reliable_dispatch_loop(handle: TransportHandle, tx: mpsc::Sender<Server
                 peer_state
                     .queued_reliable_packets
                     .fetch_sub(newly_queued.len(), Ordering::Relaxed);
-                for (channel_id, payload) in newly_queued {
+                for (channel_id, payload) in newly_queued.drain(..) {
                     let built = build_queued_reliable_packet(peer_state, channel_id, payload);
                     let completion_generation = built.completion_generation;
                     record_pending_reliable_at_generation(
@@ -6044,6 +6085,7 @@ async fn reliable_maintenance_loop(handle: TransportHandle) {
     );
     ping_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut builder = MergedDatagramBuilder::new();
+    let mut retransmits: Vec<(Vec<u8>, u64)> = Vec::new();
     while !handle.shutdown.load(Ordering::Relaxed) {
         let ping_due = tokio::select! {
             _ = ping_tick.tick() => true,
@@ -6083,8 +6125,8 @@ async fn reliable_maintenance_loop(handle: TransportHandle) {
             }
 
             if peer.reliable_active.load(Ordering::Acquire) {
+                retransmits.clear();
                 let mut pending = peer.pending_reliable.lock();
-                let mut retransmits = Vec::new();
                 for queue in pending.values_mut() {
                     for item in queue.iter_mut() {
                         if now.duration_since(item.last_sent) >= RELIABLE_RETRANSMIT_AFTER {
@@ -6101,8 +6143,8 @@ async fn reliable_maintenance_loop(handle: TransportHandle) {
                             .reliable_retransmits
                             .fetch_add(retransmits.len() as u64, Ordering::Relaxed);
                     }
-                    for (bytes, generation) in &retransmits {
-                        builder.push_with_generation(bytes, *generation);
+                    for (bytes, generation) in retransmits.drain(..) {
+                        builder.push_with_generation(&bytes, generation);
                     }
                 }
             }

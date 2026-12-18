@@ -481,12 +481,15 @@ fn voice_loop(state: &ServerState, inbox: &VoiceInbox, lanes: &[Arc<SendLane>]) 
                 let frames = selected
                     .iter()
                     .map(|input| {
-                        let mut writer = NetWriter::new();
-                        ServerAudioSegmentMessage {
-                            player_id: peer,
-                            audio_segment: input.payload.to_vec(),
-                        }
-                        .serialize_with_id_size(&mut writer, large);
+                        let mut writer = NetWriter::with_capacity(
+                            input.payload.len() + if large { 2 } else { 1 },
+                        );
+                        ServerAudioSegmentMessage::serialize_borrowed(
+                            &mut writer,
+                            peer,
+                            &input.payload,
+                            large,
+                        );
                         (channel, Bytes::from(writer.into_vec()), input.received)
                     })
                     .collect::<Vec<_>>();
@@ -551,15 +554,20 @@ fn voice_loop(state: &ServerState, inbox: &VoiceInbox, lanes: &[Arc<SendLane>]) 
     }
 }
 
+struct RecipientSendSlot {
+    session: Option<PeerSession>,
+    packets: Vec<usize>,
+    offset: usize,
+    batch: u64,
+}
+
 fn send_loop(state: &ServerState, transport: &TransportHandle, lane: &SendLane, index: usize) {
     let _priority = set_voice_thread_priority();
-    // Reuse recipient buffers. One lane exclusively owns every recipient's voice order.
-    let mut packets = (0..=u16::MAX)
-        .map(|_| Vec::<usize>::new())
-        .collect::<Vec<_>>();
-    let mut sessions = HashMap::<PeerId, PeerSession>::new();
-    let mut offsets = vec![0usize; u16::MAX as usize + 1];
-    let mut session_batch = vec![0u64; u16::MAX as usize + 1];
+    // Reuse compact per-recipient buffers without reserving storage for all 65,536 IDs.
+    // One lane exclusively owns every recipient's voice order.
+    let mut slot_index = rustc_hash::FxHashMap::<PeerId, usize>::default();
+    let mut slots = Vec::<RecipientSendSlot>::new();
+    let mut active_slots = Vec::<usize>::new();
     let mut batch_number = 0u64;
     let mut dispatch_cursor = 0usize;
     let mut buffers_used = false;
@@ -575,9 +583,11 @@ fn send_loop(state: &ServerState, transport: &TransportHandle, lane: &SendLane, 
         };
         if batches.is_empty() {
             if buffers_used && state.authenticated_peers.is_empty() {
-                for sends in &mut packets {
-                    sends.shrink_to_fit();
-                }
+                slot_index.clear();
+                slot_index.shrink_to_fit();
+                slots.clear();
+                slots.shrink_to_fit();
+                active_slots.shrink_to_fit();
                 buffers_used = false;
             }
             continue;
@@ -587,24 +597,25 @@ fn send_loop(state: &ServerState, transport: &TransportHandle, lane: &SendLane, 
         // Recipient lists keep indices, avoiding millions of shared refcount
         // updates and retaining one encoded copy of each source frame.
         let mut frame_refs = Vec::new();
+        active_slots.clear();
         // Fold scheduling bursts into one MTU-packed flush instead of discarding the
         // previous batch. Both queued batches and audio age still have hard limits.
         for batch in &batches {
             batch_number += 1;
             for group in &batch.groups {
                 let now = Instant::now();
-                let frames = group
+                let expired = group
                     .frames
                     .iter()
                     .filter(|(_, _, received)| {
-                        now.saturating_duration_since(*received) <= VOICE_MAX_AGE
+                        now.saturating_duration_since(*received) > VOICE_MAX_AGE
                     })
-                    .collect::<Vec<_>>();
+                    .count();
                 lane.expired_deliveries.fetch_add(
-                    ((group.frames.len() - frames.len()) * group.targets[index].len()) as u64,
+                    (expired * group.targets[index].len()) as u64,
                     Ordering::Relaxed,
                 );
-                if frames.is_empty() {
+                if expired == group.frames.len() {
                     continue;
                 }
                 if !state.transport.is_current_session(&group.session)
@@ -621,65 +632,85 @@ fn send_loop(state: &ServerState, transport: &TransportHandle, lane: &SendLane, 
                     continue;
                 }
                 let first_frame = frame_refs.len();
-                frame_refs.extend(frames);
+                for frame in &group.frames {
+                    if now.saturating_duration_since(frame.2) <= VOICE_MAX_AGE {
+                        frame_refs.push(frame);
+                    }
+                }
                 for recipient in &group.targets[index] {
                     if !should_relay_voice_to_recipient(group.shout, || {
                         state.p2p_broker.is_offloaded(group.peer, *recipient)
                     }) {
                         continue;
                     }
-                    let sends = &mut packets[*recipient as usize];
-                    if session_batch[*recipient as usize] != batch_number {
+                    let slot_idx = *slot_index.entry(*recipient).or_insert_with(|| {
+                        let next = slots.len();
+                        slots.push(RecipientSendSlot {
+                            session: None,
+                            packets: Vec::new(),
+                            offset: 0,
+                            batch: 0,
+                        });
+                        next
+                    });
+                    let slot = &mut slots[slot_idx];
+                    if slot.batch != batch_number {
                         let session = &batch.sessions[recipient];
-                        if sessions
-                            .get(recipient)
+                        if slot
+                            .session
+                            .as_ref()
                             .is_some_and(|previous| !previous.same_connection(session))
                         {
-                            sends.clear();
+                            slot.packets.clear();
                         }
-                        sessions.insert(*recipient, session.clone());
-                        session_batch[*recipient as usize] = batch_number;
+                        if slot.session.is_none() {
+                            active_slots.push(slot_idx);
+                        }
+                        slot.session = Some(session.clone());
+                        slot.batch = batch_number;
                     }
-                    sends.extend(first_frame..frame_refs.len());
+                    slot.packets.extend(first_frame..frame_refs.len());
                 }
             }
         }
-        let mut dispatch = sessions.keys().copied().collect::<Vec<_>>();
-        if !dispatch.is_empty() {
-            let start = dispatch_cursor % dispatch.len();
-            dispatch.rotate_left(start);
+        if !active_slots.is_empty() {
+            let start = dispatch_cursor % active_slots.len();
+            active_slots.rotate_left(start);
             dispatch_cursor = dispatch_cursor.wrapping_add(1);
         }
-        for peer in &dispatch {
-            offsets[*peer as usize] = 0;
+        for &slot_idx in &active_slots {
+            slots[slot_idx].offset = 0;
         }
         // Small round-robin turns prevent a dense fanout from using the entire
         // audio deadline on the first recipients and starving the remaining ones.
         loop {
             let mut progressed = false;
-            for peer in &dispatch {
-                let sends = &packets[*peer as usize];
-                let offset = offsets[*peer as usize];
-                if offset == sends.len() {
+            for &slot_idx in &active_slots {
+                let slot = &mut slots[slot_idx];
+                let offset = slot.offset;
+                if offset == slot.packets.len() {
                     continue;
                 }
                 progressed = true;
-                let end = (offset + VOICE_SEND_QUANTUM).min(sends.len());
+                let end = (offset + VOICE_SEND_QUANTUM).min(slot.packets.len());
                 let now = Instant::now();
-                let quantum = sends[offset..end]
-                    .iter()
-                    .filter_map(|frame| {
-                        let (channel, payload, received) = frame_refs[*frame];
-                        (now.saturating_duration_since(*received) <= VOICE_MAX_AGE).then_some((
-                            *channel,
-                            payload.as_ref(),
-                            None,
-                        ))
-                    })
-                    .collect::<Vec<_>>();
+                let mut quantum = [(0u8, &[][..], None); VOICE_SEND_QUANTUM];
+                let mut quantum_len = 0usize;
+                for &frame in &slot.packets[offset..end] {
+                    let (channel, payload, received) = frame_refs[frame];
+                    if now.saturating_duration_since(*received) <= VOICE_MAX_AGE {
+                        quantum[quantum_len] = (*channel, payload.as_ref(), None);
+                        quantum_len += 1;
+                    }
+                }
                 lane.expired_deliveries
-                    .fetch_add((end - offset - quantum.len()) as u64, Ordering::Relaxed);
-                match transport.try_send_session_many_unreliable_packets(&sessions[peer], &quantum)
+                    .fetch_add((end - offset - quantum_len) as u64, Ordering::Relaxed);
+                let session = slot
+                    .session
+                    .as_ref()
+                    .expect("active voice slot has captured session");
+                match transport
+                    .try_send_session_many_unreliable_packets(session, &quantum[..quantum_len])
                 {
                     Ok(sent) => {
                         lane.datagrams.fetch_add(sent as u64, Ordering::Relaxed);
@@ -688,15 +719,16 @@ fn send_loop(state: &ServerState, transport: &TransportHandle, lane: &SendLane, 
                         warn!("voice send failed: {error}");
                     }
                 }
-                offsets[*peer as usize] = end;
+                slot.offset = end;
             }
             if !progressed || state.shutdown.load(Ordering::Relaxed) {
                 break;
             }
         }
-        sessions.clear();
-        for peer in dispatch {
-            packets[peer as usize].clear();
+        for slot_idx in active_slots.drain(..) {
+            let slot = &mut slots[slot_idx];
+            slot.packets.clear();
+            slot.session = None;
         }
     }
 }
