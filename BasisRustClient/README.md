@@ -43,7 +43,9 @@ cargo run --release -- --voice --voice-audio-folder audio --voice-speaker-percen
 The client re-encodes each input file through `ffmpeg` into 48 kHz mono Opus with
 20 ms frames, then sends those packets over the Basis voice channel. Speaking
 clients send to peers within the configured hearing distance, which defaults to
-25 meters.
+25 meters. During playback, each speaker checks the local client population
+once a second. A listener that finishes login or reconnects in range triggers
+a recipient update even if the list of out-of-range peers stays the same.
 
 Audio loading runs up to eight conversions in parallel, limited by the available
 CPU count. The console shows each file's encoded audio time and speed, plus the
