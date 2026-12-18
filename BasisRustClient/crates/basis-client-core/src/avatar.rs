@@ -366,8 +366,7 @@ impl PoseState {
                     additional_avatar_bytes > 0,
                 ));
             self.datagram.push(sequence);
-            self.datagram
-                .extend_from_slice(&self.unity.current_payload);
+            self.datagram.extend_from_slice(&self.unity.current_payload);
             if metadata.uplink_delta_enabled {
                 self.unity
                     .keyframe_payload

@@ -763,9 +763,8 @@ fn write_bundle_group<'a>(
             {
                 *dst = src;
             }
-            if let Some((column, value)) = entry
-                .interval_patch
-                .filter(|&(offset, _)| offset < min_len)
+            if let Some((column, value)) =
+                entry.interval_patch.filter(|&(offset, _)| offset < min_len)
             {
                 raw[begin + count * column + row] = value;
             }

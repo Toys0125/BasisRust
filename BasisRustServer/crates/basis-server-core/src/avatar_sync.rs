@@ -2,6 +2,8 @@ mod bundle_codec;
 
 use self::bundle_codec::{AvatarRuntimeConfig, TickBundleCodec};
 use anyhow::Result;
+#[cfg(test)]
+use basis_protocol::avatar_delta::build_delta;
 use basis_protocol::{
     avatar::{
         read_position, repack_high_to_lower_into, try_encode_avatar_bundle_slices_with_compression,
@@ -11,8 +13,6 @@ use basis_protocol::{
     avatar_delta::build_delta_into,
     channels,
 };
-#[cfg(test)]
-use basis_protocol::avatar_delta::build_delta;
 use basis_transport::{PeerId, TransportHandle, UnreliablePacket};
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -3567,8 +3567,12 @@ fn packetize_cohort<'a>(
         .all(|r| r.plan.as_ref().unwrap().wire_budget == budget);
     if !equal_mtu {
         let (left, right) = rows.split_at_mut(split);
-        packetize_cohort(left, indices, profiler, config, cache, templates, common, packets);
-        packetize_cohort(right, indices, profiler, config, cache, templates, common, packets);
+        packetize_cohort(
+            left, indices, profiler, config, cache, templates, common, packets,
+        );
+        packetize_cohort(
+            right, indices, profiler, config, cache, templates, common, packets,
+        );
         return;
     }
 
@@ -3616,15 +3620,7 @@ fn packetize_cohort<'a>(
     }
     if !common.is_empty() {
         packets.clear();
-        emit_greedy_avatar_bundles(
-            packets,
-            common,
-            &mut ratio,
-            profiler,
-            config,
-            cache,
-            budget,
-        );
+        emit_greedy_avatar_bundles(packets, common, &mut ratio, profiler, config, cache, budget);
         for row in rows.iter_mut() {
             row.sends.extend_from_slice(packets);
             row.plan.as_mut().unwrap().ratio = ratio;
@@ -3633,24 +3629,10 @@ fn packetize_cohort<'a>(
     if split > 0 && !residual.is_empty() {
         let (left, right) = rows.split_at_mut(split);
         packetize_cohort(
-            left,
-            &residual,
-            profiler,
-            config,
-            cache,
-            templates,
-            common,
-            packets,
+            left, &residual, profiler, config, cache, templates, common, packets,
         );
         packetize_cohort(
-            right,
-            &residual,
-            profiler,
-            config,
-            cache,
-            templates,
-            common,
-            packets,
+            right, &residual, profiler, config, cache, templates, common, packets,
         );
     }
 }

@@ -481,8 +481,9 @@ fn voice_loop(state: &ServerState, inbox: &VoiceInbox, lanes: &[Arc<SendLane>]) 
                 let frames = selected
                     .iter()
                     .map(|input| {
-                        let mut writer =
-                            NetWriter::with_capacity(input.payload.len() + if large { 2 } else { 1 });
+                        let mut writer = NetWriter::with_capacity(
+                            input.payload.len() + if large { 2 } else { 1 },
+                        );
                         ServerAudioSegmentMessage::serialize_borrowed(
                             &mut writer,
                             peer,
