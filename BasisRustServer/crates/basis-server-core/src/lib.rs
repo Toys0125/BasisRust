@@ -3309,8 +3309,6 @@ async fn handle_uplink_avatar_delta(
     let sequence = payload[1];
     let base_sequence = payload[2];
     let payload_len = BitQuality::High.payload_len();
-    let has_additional = header & channels::DELTA_HEADER_ADDITIONAL_DATA != 0
-        && !state.global_state.read().additional_avatar_data_lock;
 
     let applied = with_uplink_delta_scratch(|full_frame| -> Result<bool> {
         let Some(entry) = state.uplink_delta_states.get(&peer) else {
@@ -3330,15 +3328,16 @@ async fn handle_uplink_avatar_delta(
         )?;
         drop(entry);
 
-        if has_additional {
+        // Honor lock changes made while looking up the baseline or decoding the pose.
+        let channel = if header & channels::DELTA_HEADER_ADDITIONAL_DATA != 0
+            && !state.global_state.read().additional_avatar_data_lock
+        {
             let additional_start = 3 + delta_body_len;
             anyhow::ensure!(
                 additional_start <= payload.len(),
                 "uplink avatar delta body exceeds payload"
             );
             full_frame.extend_from_slice(&payload[additional_start..]);
-        }
-        let channel = if has_additional {
             channels::PLAYER_AVATAR_HIGH_ADDITIONAL
         } else {
             channels::PLAYER_AVATAR_HIGH
