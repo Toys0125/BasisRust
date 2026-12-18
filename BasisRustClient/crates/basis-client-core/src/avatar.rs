@@ -1,7 +1,7 @@
 use crate::wire::append_synthetic_additional_avatar_data;
 use anyhow::Result;
 use basis_protocol::avatar::{compress_scale, write_neutral_rotation_region, BitQuality};
-use basis_protocol::avatar_delta::build_delta;
+use basis_protocol::avatar_delta::build_delta_into;
 use basis_protocol::channels;
 use basis_protocol::io::NetReader as ProtocolNetReader;
 use basis_protocol::messages::{
@@ -128,6 +128,7 @@ pub(crate) struct UnityAvatarSendState {
     pub(crate) last_keyframe_time_secs: f64,
     pub(crate) has_keyframe: bool,
     pub(crate) force_keyframe: bool,
+    pub(crate) delta_scratch: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -337,19 +338,23 @@ impl PoseState {
             || !metadata.uplink_delta_enabled
             || !self.unity.has_keyframe
             || elapsed_secs - self.unity.last_keyframe_time_secs >= 0.5;
-        let current = self.unity.current_payload.clone();
         let sequence = self.unity.sequence;
         let mut keyframe = keyframe_due;
-        let delta_body = if !keyframe {
-            match build_delta(&self.unity.keyframe_payload, &current, BitQuality::High) {
-                Ok(delta) if delta.len() < current.len() => Some(delta),
+        let has_delta = if !keyframe {
+            match build_delta_into(
+                &self.unity.keyframe_payload,
+                &self.unity.current_payload,
+                BitQuality::High,
+                &mut self.unity.delta_scratch,
+            ) {
+                Ok(len) if len < self.unity.current_payload.len() => true,
                 _ => {
                     keyframe = true;
-                    None
+                    false
                 }
             }
         } else {
-            None
+            false
         };
 
         self.datagram.clear();
@@ -361,15 +366,18 @@ impl PoseState {
                     additional_avatar_bytes > 0,
                 ));
             self.datagram.push(sequence);
-            self.datagram.extend_from_slice(&current);
+            self.datagram
+                .extend_from_slice(&self.unity.current_payload);
             if metadata.uplink_delta_enabled {
-                self.unity.keyframe_payload.clone_from(&current);
+                self.unity
+                    .keyframe_payload
+                    .clone_from(&self.unity.current_payload);
                 self.unity.keyframe_sequence = sequence;
                 self.unity.last_keyframe_time_secs = elapsed_secs;
                 self.unity.has_keyframe = true;
             }
             self.unity.force_keyframe = false;
-        } else if let Some(delta) = delta_body {
+        } else if has_delta {
             self.datagram.push(channels::DELTA_AVATAR);
             self.datagram.push(
                 BitQuality::High as u8
@@ -381,7 +389,7 @@ impl PoseState {
             );
             self.datagram.push(sequence);
             self.datagram.push(self.unity.keyframe_sequence);
-            self.datagram.extend_from_slice(&delta);
+            self.datagram.extend_from_slice(&self.unity.delta_scratch);
         }
         append_synthetic_additional_avatar_data(
             &mut self.datagram,
@@ -389,7 +397,9 @@ impl PoseState {
             sequence,
         );
         self.unity.sequence = self.unity.sequence.wrapping_add(1);
-        self.unity.last_sent_payload.clone_from(&current);
+        self.unity
+            .last_sent_payload
+            .clone_from(&self.unity.current_payload);
         self.unity.last_sent_angles = angles;
         self.unity.last_sent_time_secs = elapsed_secs;
         self.unity.has_last_sent = true;

@@ -206,14 +206,12 @@ fn spawn_worker(device: String) -> Result<(WorkerLink, thread::JoinHandle<()>), 
                 events
                     .send(WorkerEvent::Initialized(backend.adapter_name().into()))
                     .map_err(|e| e.to_string())?;
+                let mut positions = Vec::new();
                 while let Ok(job) = rx.recv() {
                     let started = std::time::Instant::now();
                     let bucket = job.bucket;
-                    let positions = job
-                        .peers
-                        .iter()
-                        .map(|peer| peer.position)
-                        .collect::<Vec<_>>();
+                    positions.clear();
+                    positions.extend(job.peers.iter().map(|peer| peer.position));
                     let result = backend
                         .compute(bucket, &positions, &job.policy)
                         .map_err(|e| e.to_string())

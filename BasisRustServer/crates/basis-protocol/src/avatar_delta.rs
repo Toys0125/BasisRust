@@ -240,6 +240,18 @@ fn add_byte_aligned_quaternion(field: &mut Vec<AvatarChannel>, bit_offset: usize
 
 /// Builds the current Basis dirty-mask/residual delta body against a keyframe baseline.
 pub fn build_delta(baseline: &[u8], current: &[u8], quality: BitQuality) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    build_delta_into(baseline, current, quality, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// Builds the current Basis dirty-mask/residual delta body into a caller-provided buffer.
+pub fn build_delta_into(
+    baseline: &[u8],
+    current: &[u8],
+    quality: BitQuality,
+    bytes: &mut Vec<u8>,
+) -> Result<usize> {
     let layout = layout(quality);
     ensure!(
         baseline.len() >= layout.payload_bytes,
@@ -250,9 +262,11 @@ pub fn build_delta(baseline: &[u8], current: &[u8], quality: BitQuality) -> Resu
         "avatar delta current payload too small"
     );
 
+    bytes.clear();
     // Equal fixed prefixes encode to the zero dirty mask; trailing data is ignored.
     if baseline[..layout.payload_bytes] == current[..layout.payload_bytes] {
-        return Ok(vec![0u8; DIRTY_MASK_BYTES]);
+        bytes.resize(DIRTY_MASK_BYTES, 0);
+        return Ok(DIRTY_MASK_BYTES);
     }
 
     let mut mask = [0u8; DIRTY_MASK_BYTES];
@@ -266,11 +280,11 @@ pub fn build_delta(baseline: &[u8], current: &[u8], quality: BitQuality) -> Resu
     }
 
     // Raw mode can never cost more than the payload plus one mode bit per dirty field.
-    let mut bytes = vec![0u8; DIRTY_MASK_BYTES + layout.payload_bytes + 8];
+    bytes.resize(DIRTY_MASK_BYTES + layout.payload_bytes + 8, 0);
     bytes[..DIRTY_MASK_BYTES].copy_from_slice(&mask);
     let body_start_bit = DIRTY_MASK_BYTES * 8;
     let body_len = {
-        let mut writer = ResidualBitWriter::new(&mut bytes, body_start_bit);
+        let mut writer = ResidualBitWriter::new(bytes, body_start_bit);
 
         for field in 0..FIELD_COUNT {
             if mask[field >> 3] & (1 << (field & 7)) == 0 {
@@ -316,7 +330,7 @@ pub fn build_delta(baseline: &[u8], current: &[u8], quality: BitQuality) -> Resu
         DIRTY_MASK_BYTES + ((body_bits + 7) >> 3)
     };
     bytes.truncate(body_len);
-    Ok(bytes)
+    Ok(body_len)
 }
 
 /// Applies a current Basis avatar delta against a keyframe baseline.
@@ -337,9 +351,35 @@ pub fn apply_delta(
         delta_and_trailing.len() >= DIRTY_MASK_BYTES,
         "avatar delta missing dirty mask"
     );
+    let mut output = vec![0u8; layout.payload_bytes];
+    let body_len = apply_delta_into(baseline, delta_and_trailing, quality, &mut output)?;
+    Ok((output, body_len))
+}
+
+/// Applies a current Basis avatar delta into a caller-provided fixed-size output slice.
+pub fn apply_delta_into(
+    baseline: &[u8],
+    delta_and_trailing: &[u8],
+    quality: BitQuality,
+    output: &mut [u8],
+) -> Result<usize> {
+    let layout = layout(quality);
+    ensure!(
+        baseline.len() >= layout.payload_bytes,
+        "avatar delta baseline too small"
+    );
+    ensure!(
+        delta_and_trailing.len() >= DIRTY_MASK_BYTES,
+        "avatar delta missing dirty mask"
+    );
+    ensure!(
+        output.len() >= layout.payload_bytes,
+        "avatar delta output buffer too small"
+    );
 
     let mask = &delta_and_trailing[..DIRTY_MASK_BYTES];
-    let mut output = baseline[..layout.payload_bytes].to_vec();
+    let output = &mut output[..layout.payload_bytes];
+    output.copy_from_slice(&baseline[..layout.payload_bytes]);
     let body_start_bit = DIRTY_MASK_BYTES * 8;
     let mut reader = ResidualBitReader::new(
         delta_and_trailing,
@@ -360,7 +400,7 @@ pub fn apply_delta(
                 let base = read_channel(baseline, *channel) as i32;
                 ((base.wrapping_add(diff)) as u32) & channel.mask()
             };
-            replace_channel(&mut output, *channel, value);
+            replace_channel(output, *channel, value);
         }
     }
 
@@ -370,7 +410,7 @@ pub fn apply_delta(
         body_len <= delta_and_trailing.len(),
         "avatar delta body overrun"
     );
-    Ok((output, body_len))
+    Ok(body_len)
 }
 
 fn read_channel(payload: &[u8], channel: AvatarChannel) -> u32 {

@@ -634,14 +634,17 @@ fn send_target(
     let result = if target.message_mask == full_message_mask(target.payloads.len()) {
         transport.try_send_session_many_unreliable_packets(&target.session, &target.payloads)
     } else {
-        let packets = target
-            .payloads
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| target.message_mask & (1u128 << index) != 0)
-            .map(|(_, (channel, payload))| (*channel, payload.clone()))
-            .collect::<Vec<_>>();
-        transport.try_send_session_many_unreliable_packets(&target.session, &packets)
+        let mut packets = [(0u8, &[][..], None); MAX_BATCH_MESSAGES];
+        let mut len = 0usize;
+        let mut mask = target.message_mask;
+        while mask != 0 {
+            let index = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let (channel, payload) = &target.payloads[index];
+            packets[len] = (*channel, payload.as_ref(), None);
+            len += 1;
+        }
+        transport.try_send_session_many_unreliable_packets(&target.session, &packets[..len])
     };
     match result {
         Ok(datagrams) => {

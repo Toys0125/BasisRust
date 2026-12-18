@@ -755,41 +755,33 @@ fn write_bundle_group<'a>(
     if min_len != 0 {
         raw.resize(begin + count * min_len, 0);
         for row in 0..count {
-            let payload = item(row).payload;
+            let entry = item(row);
             for (dst, &src) in raw[begin + row..]
                 .iter_mut()
                 .step_by(count)
-                .zip(&payload[..min_len])
+                .zip(&entry.payload[..min_len])
             {
                 *dst = src;
+            }
+            if let Some((column, value)) = entry
+                .interval_patch
+                .filter(|&(offset, _)| offset < min_len)
+            {
+                raw[begin + count * column + row] = value;
             }
         }
     }
     for column in min_len..max_len {
         for row in 0..count {
-            if let Some(&byte) = item(row).payload.get(column) {
+            let entry = item(row);
+            if let Some(&byte) = entry.payload.get(column) {
+                let byte = match entry.interval_patch {
+                    Some((patch_column, value)) if patch_column == column => value,
+                    _ => byte,
+                };
                 raw.push(byte);
             }
         }
-    }
-    for row in 0..count {
-        let entry = item(row);
-        let Some((column, value)) = entry
-            .interval_patch
-            .filter(|&(offset, _)| offset < entry.payload.len())
-        else {
-            continue;
-        };
-        let offset = if column < min_len {
-            count * column + row
-        } else {
-            // Ragged columns contain only still-live rows in sender order.
-            (0..count)
-                .map(|i| item(i).payload.len().min(column))
-                .sum::<usize>()
-                + (0..row).filter(|&i| item(i).payload.len() > column).count()
-        };
-        raw[begin + offset] = value;
     }
 }
 
