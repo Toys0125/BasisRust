@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 const STEP: Duration = Duration::from_millis(100);
 const RETRY: Duration = Duration::from_secs(30);
 const TRIAL_PASSES: u32 = 24;
+const GROWTH_CPU_LIMIT: f64 = 0.70;
 const WORKERS_PER_SOCKET: usize = 8;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -28,6 +29,7 @@ struct Trial {
 #[derive(Debug)]
 struct Ceiling {
     players: usize,
+    rate: f64,
     until: Instant,
 }
 
@@ -138,11 +140,16 @@ impl SendWorkers {
             self.aggregate_rate = 0.0;
             return;
         }
-        if self
-            .ceiling
-            .as_ref()
-            .is_some_and(|c| now >= c.until || players.abs_diff(c.players) * 4 > c.players)
-        {
+        // A failed trial during the join ramp can otherwise pin a busy room
+        // to one worker for 30 seconds. Retry when throughput has halved and
+        // the smoothed send pass alone takes at least two tick periods.
+        let cpu_available = self.stats.cpu_fraction <= GROWTH_CPU_LIMIT;
+        let overloaded = self.stats.duty * f64::from(self.stats.budget_percent) >= 200.0;
+        if self.ceiling.as_ref().is_some_and(|c| {
+            now >= c.until
+                || players.abs_diff(c.players) * 4 > c.players
+                || (cpu_available && overloaded && self.aggregate_rate <= c.rate * 0.5)
+        }) {
             self.ceiling = None;
             self.stats.cap = self.limit;
         }
@@ -154,6 +161,7 @@ impl SendWorkers {
             if self.aggregate_rate < trial.rate * 1.05 {
                 self.ceiling = Some(Ceiling {
                     players,
+                    rate: self.aggregate_rate,
                     until: now + RETRY,
                 });
                 self.stats.cap = trial.from;
@@ -172,7 +180,7 @@ impl SendWorkers {
         let current = self.stats.workers;
         if target < current {
             self.stats.workers -= 1;
-        } else if target > current && self.stats.cpu_fraction <= 0.70 {
+        } else if target > current && cpu_available {
             self.trial = Some(Trial {
                 from: current,
                 rate: self.aggregate_rate,
@@ -369,6 +377,41 @@ mod tests {
             controller.tune(settled + wait, players, 1, 12);
             assert_eq!((controller.stats.workers, controller.stats.cap), (2, 2));
         }
+    }
+
+    #[test]
+    fn sustained_slowdown_can_reopen_a_trial_at_constant_population() {
+        let now = Instant::now();
+        let mut controller = SendWorkers::with_capacity(4, 4, 0, 0);
+        controller.record(10_000, 1, 12, Duration::from_millis(9));
+        controller.tune(now, 100, 1, 12);
+        for _ in 0..TRIAL_PASSES {
+            controller.record(10_000, 2, 12, Duration::from_millis(9));
+        }
+        controller.tune(now + STEP, 100, 1, 12);
+        assert_eq!(controller.stats.cap, 1);
+
+        // One long flush should not undo the backoff.
+        controller.record(10_000, 1, 12, Duration::from_millis(60));
+        controller.tune(now + 2 * STEP, 100, 1, 12);
+        assert_eq!(controller.stats.cap, 1);
+        for _ in 0..TRIAL_PASSES {
+            controller.record(10_000, 1, 12, Duration::from_millis(40));
+        }
+        controller.stats.cpu_fraction = 0.8;
+        controller.tune(now + 3 * STEP, 100, 1, 12);
+        assert_eq!(controller.stats.cap, 1);
+        controller.stats.cpu_fraction = 0.6;
+        controller.tune(now + 4 * STEP, 100, 1, 12);
+        assert_eq!((controller.stats.workers, controller.stats.cap), (2, 2));
+
+        // If widening still fails, compare against the new, slower rate.
+        for _ in 0..TRIAL_PASSES {
+            controller.record(10_000, 2, 12, Duration::from_millis(40));
+        }
+        controller.tune(now + 5 * STEP, 100, 1, 12);
+        controller.tune(now + 6 * STEP, 100, 1, 12);
+        assert_eq!((controller.stats.workers, controller.stats.cap), (1, 1));
     }
 
     #[test]

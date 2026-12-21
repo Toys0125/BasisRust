@@ -56,6 +56,10 @@ double the worker count per step while smoothed process CPU is at most 70%
 of the available CPUs. After 24 timed passes it keeps a wider assignment
 only if aggregate throughput improved by at least 5%. A failed trial limits
 the ceiling for 30 seconds or until population changes by more than 25%.
+At a steady population the controller can retry early if smoothed throughput
+falls to half the rate at rollback, send work takes at least two tick periods
+and process CPU is at most 70%. Another failed trial resets the comparison
+rate. See [voice under movement load](voice-walk-600.md) for the 600-client test.
 An empty room resets the estimate. A run of 24 short passes ends a pending
 trial and lets the scheduler return to its starting width.
 

@@ -2820,12 +2820,14 @@ impl TransportHandle {
             };
         }
         let mtu = state.confirmed_mtu.load(Ordering::Relaxed);
+        // Once the payloads alone fill an MTU, compact framing must emit
+        // multiple datagrams. Even two segments can share a Linux sendmsg.
         let gso_packets = if packet_count >= 16 {
             let total_bytes: usize = match filtered.as_ref() {
                 Some(valid) => valid.iter().map(|p| p.payload().len()).sum(),
                 None => packets.iter().map(|p| p.payload().len()).sum(),
             };
-            if total_bytes >= mtu.saturating_mul(4) {
+            if total_bytes >= mtu {
                 packet_count
             } else {
                 0
@@ -14014,6 +14016,44 @@ mod tests {
         );
         assert!(n >= 3);
         handle.shutdown();
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn compact_voice_burst_preserves_both_segments_and_short_tail() {
+        let (handle, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
+        handle.shutdown();
+        let sender = handle.dedicated_unreliable_sender().unwrap();
+        let socket = UdpSocket::bind(loopback_addr(0)).await.unwrap();
+        let mut peer = test_peer_state(0);
+        Arc::get_mut(&mut peer).unwrap().addr = socket.local_addr().unwrap();
+        handle.peers.insert(0, peer);
+        let session = handle.peer_session(0).unwrap();
+        let frames: Vec<(u8, Vec<u8>, Option<(usize, u8)>)> = (0..20)
+            .map(|i| (channels::VOICE, vec![i; 80], None))
+            .collect();
+        let mut expected = Vec::new();
+        TransportHandle::emit_compact(&session.state, &frames, |packet| {
+            expected.push(packet.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(expected.len(), 2);
+        assert!(expected[1].len() < expected[0].len());
+        assert_eq!(
+            sender
+                .try_send_session_many_unreliable_packets(&session, &frames)
+                .unwrap(),
+            expected.len()
+        );
+        let mut buf = [0; 1500];
+        for packet in expected {
+            let n = time::timeout(Duration::from_secs(1), socket.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], packet.as_slice());
+        }
     }
 
     #[tokio::test]

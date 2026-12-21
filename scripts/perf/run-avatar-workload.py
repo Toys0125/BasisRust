@@ -39,9 +39,40 @@ def stop_process(process):
         process.wait(timeout=5)
 
 
-def health(port):
+def health(port, capture=None):
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as response:
-        return json.loads(response.read())
+        status = json.loads(response.read())
+    if capture is not None:
+        with capture.open("a") as stream:
+            print(json.dumps(dict(status, unix_seconds=time.time())), file=stream)
+    return status
+
+
+def voice_options(percent, folder, output, client_env):
+    if percent is None:
+        return []
+    # The zero-speaker control must use the same receive path as active voice.
+    client_env.update(BASIS_CLIENT_SHARED_RECEIVE="0", BASIS_CLIENT_LOAD_SINK_FILTER="0")
+    if not percent:
+        return []
+    client_env["BASIS_VOICE_DIAGNOSTIC_CSV"] = str(output / "voice.csv")
+    return ["--voice", "--voice-audio-folder", str(folder.resolve()),
+            "--voice-speaker-percent", str(percent), "--voice-jitter-percent", "0",
+            "--voice-frame-duration-ms", "20", "--no-voice-reencode"]
+
+
+def add_voice_metrics(summary, output, clients, seconds):
+    with (output / "voice.summary.csv").open(newline="") as stream:
+        voice = {r["metric"]: int(r["value"]) for r in csv.DictReader(stream)}
+    expected = voice["sent_packets"] * (clients - 1)
+    summary["voice"] = voice
+    # Spatial exclusions and frames crossing the window boundary affect this ratio.
+    summary["voice_raw_fanout_ratio"] = voice["received_packets"] / expected if expected else None
+    if (voice["clients"] != clients or abs(voice["window_ms"] - 1000 * seconds) > 100
+            or not expected or not voice["received_packets"] or voice["send_errors"]
+            or voice["malformed_packets"] or voice["self_received_packets"]):
+        summary["failed_checks"].append("voice_traffic")
+        summary["valid"] = False
 
 
 def server_fixture(profile, output, send_workers=None, send_budget_percent=None):
@@ -220,7 +251,19 @@ def main():
     parser.add_argument("--health-port", type=int, default=10666)
     parser.add_argument("--server-cpus", help="optional taskset CPU list, for example 0-7")
     parser.add_argument("--client-cpus", help="optional taskset CPU list, for example 8-15")
+    parser.add_argument("--voice-speaker-percent", type=int,
+                        help="concurrent speakers (1..100), or 0 for a matched silent control")
+    parser.add_argument("--voice-audio-folder", type=pathlib.Path,
+                        help="pre-encoded 20 ms Opus clips for the voice workload")
     args = parser.parse_args()
+
+    if args.voice_speaker_percent is not None and not 0 <= args.voice_speaker_percent <= 100:
+        parser.error("voice-speaker-percent must be in 0..100")
+    if args.voice_speaker_percent:
+        if not args.voice_audio_folder or not any(args.voice_audio_folder.glob("*.opus")):
+            parser.error("voice-speaker-percent requires --voice-audio-folder with .opus files")
+    elif args.voice_audio_folder:
+        parser.error("voice-audio-folder requires a positive --voice-speaker-percent")
 
     server_bin = args.server.resolve()
     client_bin = args.client.resolve()
@@ -312,6 +355,7 @@ def main():
             "--observe-avatar-csv", str(output / "observer.csv"), "--avatar-observe-radius", "40",
             "--avatar-observe-expected-peers", str(args.clients - 1),
             "--observe-avatar-start-file", str(marker), "--observe-avatar-window-secs", str(args.window_seconds),
+            *voice_options(args.voice_speaker_percent, args.voice_audio_folder, output, client_env),
         ])
         with (output / "commands.txt").open("a") as command_file:
             command_file.write(" ".join(client_cmd) + "\n")
@@ -346,6 +390,7 @@ def main():
         process_samples = []
         marker.write_text(f"{time.time():.6f}\n")
         readiness_path = output / "readiness.csv"
+        health_path = output / "health.jsonl" if args.voice_speaker_percent is not None else None
         with readiness_path.open("w", newline="") as readiness_file:
             worker_fields = ["sendWorkers", "sendWorkerCap", "sendBudgetPercent", "sendDuty",
                              "pairsPerWorkerMs", "processCpuFraction", "availableCores"]
@@ -354,7 +399,7 @@ def main():
             writer.writeheader()
             deadline = time.monotonic() + args.window_seconds
             while time.monotonic() < deadline:
-                status = health(args.health_port)
+                status = health(args.health_port, health_path)
                 with (output / "server.log").open(errors="replace") as log_file:
                     text = log_file.read()
                 active_counts = re.findall(r"active_states=(\d+)", text)
@@ -382,6 +427,8 @@ def main():
             sample[label + '_cpu_seconds'] = counters['cpu_seconds'] - process_baseline[label]['cpu_seconds']
             sample[label + '_rss_bytes'] = counters['rss_bytes']
         process_samples.append(sample)
+        if health_path is not None:
+            health(args.health_port, health_path)
         with (output / 'samples.csv').open('w', newline='') as file:
             writer = csv.DictWriter(file, fieldnames=list(sample)); writer.writeheader(); writer.writerows(process_samples)
         # Let the client's applied-gap observer finish its full interval before shutdown.
@@ -406,7 +453,7 @@ def main():
             "unity_frame_accumulator_fps": None if walking or mixed else 60,
             "layout": "random walk" if walking else "colocated, zero positional drift",
             "pose": "synthetic random walk" if walking or mixed else "synthetic deterministic root/body rotation channels",
-            "voice": False, "p2p": False, "server_profiling": False,
+            "voice": bool(args.voice_speaker_percent), "p2p": False, "server_profiling": False,
             "expected_observer_peers": args.clients - 1,
             "server_binary_sha256": sha256(server_bin), "client_binary_sha256": sha256(client_bin),
             "server_config_fixture_sha256": sha256(fixture),
@@ -414,10 +461,18 @@ def main():
             "server_config_local_copy_sha256": sha256(server_config),
             "cpu_affinity": {"server": args.server_cpus, "client": args.client_cpus},
         }
+        if args.voice_speaker_percent is not None:
+            workload.update(voice_speaker_percent=args.voice_speaker_percent,
+                            client_shared_receive=False, load_sink_filter=False)
+        if args.voice_speaker_percent:
+            workload.update(voice_frame_duration_ms=20, audio_sha256={
+                p.name: sha256(p) for p in sorted(args.voice_audio_folder.glob("*.opus"))})
         (output / "workload.json").write_text(json.dumps(workload, indent=2) + "\n")
         summary = summarize_capture(output, args.clients, args.window_seconds, process_samples,
                                     client.returncode, server.returncode, movement_ms, args.min_applied_ratio,
                                     args.min_peer_ratio, args.max_pending_replacements, mixed)
+        if args.voice_speaker_percent:
+            add_voice_metrics(summary, output, args.clients, args.window_seconds)
         (output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
         print(json.dumps(summary, indent=2))
         return 0 if summary['valid'] else 1

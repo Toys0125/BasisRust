@@ -14,6 +14,33 @@ spec.loader.exec_module(runner)
 
 
 class AvatarCaptureTests(unittest.TestCase):
+    def test_voice_and_silent_control_use_same_receive_settings(self):
+        output = pathlib.Path("capture")
+        env = {}
+        self.assertEqual(runner.voice_options(None, None, output, env), [])
+        self.assertEqual(env, {})
+        self.assertEqual(runner.voice_options(0, None, output, env), [])
+        self.assertEqual(env, {"BASIS_CLIENT_SHARED_RECEIVE": "0", "BASIS_CLIENT_LOAD_SINK_FILTER": "0"})
+        voice_env = {}
+        options = runner.voice_options(10, pathlib.Path("clips"), output, voice_env)
+        self.assertEqual(voice_env.pop("BASIS_VOICE_DIAGNOSTIC_CSV"), str(output / "voice.csv"))
+        self.assertEqual(voice_env, env)
+        self.assertIn("--no-voice-reencode", options)
+        self.assertEqual(options[options.index("--voice-speaker-percent") + 1], "10")
+
+    def test_voice_metrics_require_traffic_and_exclude_the_sender(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory)
+            for received in (0, 19):
+                (output / "voice.summary.csv").write_text(
+                    "metric,value\nclients,3\nwindow_ms,10000\nsent_packets,10\n"
+                    f"received_packets,{received}\nsend_errors,0\nmalformed_packets,0\nself_received_packets,0\n")
+                summary = {"valid": True, "failed_checks": []}
+                runner.add_voice_metrics(summary, output, 3, 10)
+                self.assertEqual(summary["voice_raw_fanout_ratio"], received / 20)
+                self.assertEqual(summary["valid"], bool(received))
+                self.assertEqual(summary["failed_checks"], [] if received else ["voice_traffic"])
+
     def capture(self, path, corrupt=False, stalled=False, sent=500):
         observer = {'window_started': 'true', 'window_ms': '10000', 'near_peers': '1',
                     'near_segment': '0', 'near_segment_ms': '10000', 'non_newer_sequences': '0',
