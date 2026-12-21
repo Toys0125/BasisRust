@@ -1,6 +1,6 @@
 use crate::observer_sequence::{ObserverSequence, SequenceDecision};
 use basis_protocol::avatar::{decode_avatar_bundle, read_position, BitQuality};
-use basis_protocol::avatar_delta::apply_delta;
+use basis_protocol::avatar_delta::apply_delta_into;
 use basis_protocol::channels;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -542,12 +542,19 @@ impl AvatarObserver {
             self.unapplied_deltas = self.unapplied_deltas.saturating_add(1);
             return true;
         };
-        let Ok((avatar_payload, _consumed)) =
-            apply_delta(&baseline.payload, &payload[body_offset..], quality)
-        else {
+        let mut avatar_payload = [0u8; 256];
+        let payload_len = quality.payload_len();
+        if apply_delta_into(
+            &baseline.payload,
+            &payload[body_offset..],
+            quality,
+            &mut avatar_payload[..payload_len],
+        )
+        .is_err()
+        {
             return false;
-        };
-        let Some(position) = read_position(&avatar_payload) else {
+        }
+        let Some(position) = read_position(&avatar_payload[..payload_len]) else {
             return false;
         };
         state.last_sequence = Some(sequence);
@@ -588,8 +595,9 @@ impl AvatarObserver {
             .iter()
             .flat_map(|(_, peer)| peer.near_gaps_micros.iter().copied())
             .collect::<Vec<_>>();
-        let p50 = avatar_gap_percentile(&mut gaps.clone(), 0.50);
-        let p95 = avatar_gap_percentile(&mut gaps, 0.95);
+        gaps.sort_unstable();
+        let p50 = sorted_gap_percentile(&gaps, 0.50);
+        let p95 = sorted_gap_percentile(&gaps, 0.95);
         let stale = near
             .iter()
             .filter(|(_, peer)| {
@@ -757,15 +765,22 @@ pub(crate) fn observer_quality(index: u8) -> Option<BitQuality> {
     }
 }
 
+pub(crate) fn sorted_gap_percentile(sorted_gaps_micros: &[u64], percentile: f64) -> u64 {
+    if sorted_gaps_micros.is_empty() {
+        return 0;
+    }
+    let index = ((sorted_gaps_micros.len() as f64 * percentile).ceil() as usize)
+        .saturating_sub(1)
+        .min(sorted_gaps_micros.len() - 1);
+    sorted_gaps_micros[index]
+}
+
 pub(crate) fn avatar_gap_percentile(gaps_micros: &mut [u64], percentile: f64) -> u64 {
     if gaps_micros.is_empty() {
         return 0;
     }
     gaps_micros.sort_unstable();
-    let index = ((gaps_micros.len() as f64 * percentile).ceil() as usize)
-        .saturating_sub(1)
-        .min(gaps_micros.len() - 1);
-    gaps_micros[index]
+    sorted_gap_percentile(gaps_micros, percentile)
 }
 
 pub(crate) fn observer_peer_csv(
@@ -777,8 +792,10 @@ pub(crate) fn observer_peer_csv(
         .last_near_update
         .map(|last| report_time.saturating_duration_since(last).as_millis())
         .unwrap_or(u128::MAX);
-    let p50 = avatar_gap_percentile(&mut peer.near_gaps_micros.clone(), 0.50);
-    let p95 = avatar_gap_percentile(&mut peer.near_gaps_micros.clone(), 0.95);
+    let mut sorted_gaps = peer.near_gaps_micros.clone();
+    sorted_gaps.sort_unstable();
+    let p50 = sorted_gap_percentile(&sorted_gaps, 0.50);
+    let p95 = sorted_gap_percentile(&sorted_gaps, 0.95);
     format!(
         "{peer_id},{},{:.2},{:.2},{last_age},{}\n",
         peer.near_update_count,

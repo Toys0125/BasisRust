@@ -1157,20 +1157,28 @@ pub struct ServerAudioSegmentMessage {
 }
 
 impl ServerAudioSegmentMessage {
-    pub fn serialize_with_id_size(&self, writer: &mut NetWriter, large_id: bool) {
+    pub fn serialize_borrowed(
+        writer: &mut NetWriter,
+        player_id: u16,
+        audio_segment: &[u8],
+        large_id: bool,
+    ) {
         if large_id {
-            writer.put_u16(self.player_id);
+            writer.put_u16(player_id);
         } else {
-            writer.put_u8(self.player_id as u8);
+            writer.put_u8(player_id as u8);
         }
-        writer.put_bytes(&self.audio_segment);
+        writer.put_bytes(audio_segment);
+    }
+
+    pub fn serialize_with_id_size(&self, writer: &mut NetWriter, large_id: bool) {
+        Self::serialize_borrowed(writer, self.player_id, &self.audio_segment, large_id);
     }
 }
 
 impl BasisSerialize for ServerAudioSegmentMessage {
     fn serialize(&self, writer: &mut NetWriter) -> WriteResult<()> {
-        writer.put_u16(self.player_id);
-        writer.put_bytes(&self.audio_segment);
+        Self::serialize_borrowed(writer, self.player_id, &self.audio_segment, true);
         Ok(())
     }
 }

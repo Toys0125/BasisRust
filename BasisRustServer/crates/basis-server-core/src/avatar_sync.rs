@@ -2,13 +2,15 @@ mod bundle_codec;
 
 use self::bundle_codec::{AvatarRuntimeConfig, TickBundleCodec};
 use anyhow::Result;
+#[cfg(test)]
+use basis_protocol::avatar_delta::build_delta;
 use basis_protocol::{
     avatar::{
         read_position, repack_high_to_lower_into, try_encode_avatar_bundle_slices_with_compression,
         AvatarBundleCompression, AvatarBundleSlice, BitQuality, EncodedAvatarBundle,
         AVATAR_BUNDLE_DICTIONARY_GENERATION,
     },
-    avatar_delta::build_delta,
+    avatar_delta::build_delta_into,
     channels,
 };
 use basis_transport::{PeerId, TransportHandle, UnreliablePacket};
@@ -350,22 +352,28 @@ impl LazyDeltaFrame {
                 let Some(current) = self.current.payload(pool, profiler, quality)? else {
                     return Ok(None);
                 };
-                let Ok(body) = build_delta(baseline.as_ref(), current.as_ref(), quality) else {
+                let mut body = pool.take(0);
+                if build_delta_into(baseline.as_ref(), current.as_ref(), quality, &mut body)
+                    .is_err()
+                {
+                    pool.put(body);
                     return Ok(None);
-                };
+                }
                 let additional_data = self
                     .current
                     .quality(pool, profiler, quality)?
                     .map(|packet| packet.additional_data.as_ref())
                     .unwrap_or(&[]);
-                Ok(Some(pre_serialize_delta(
+                let delta = pre_serialize_delta(
                     self.current.peer_id,
                     self.outbound_sequence,
                     self.base_sequence,
                     quality,
                     &body,
                     additional_data,
-                )))
+                );
+                pool.put(body);
+                Ok(Some(delta))
             })();
             built.ok().flatten()
         });
@@ -401,9 +409,13 @@ struct PlayerAvatarState {
     last_inbound_sequence: u8,
     outbound_sequence: u8,
     has_received_first: bool,
+    #[cfg(test)]
     qualities: [Option<PreSerializedQuality>; 4],
+    #[cfg(test)]
     keyframe_qualities: [Option<PreSerializedQuality>; 4],
+    #[cfg(test)]
     keyframe_payloads: [Option<Bytes>; 4],
+    #[cfg(test)]
     deltas: [Option<PreSerializedDelta>; 4],
     keyframe_generation: u64,
     keyframe_sequence: u8,
@@ -414,6 +426,74 @@ struct PlayerAvatarState {
     lazy_current: Option<Arc<LazyQualityFrame>>,
     lazy_keyframe: Option<Arc<LazyQualityFrame>>,
     lazy_deltas: Option<Arc<LazyDeltaFrame>>,
+}
+
+impl PlayerAvatarState {
+    #[inline]
+    fn current_quality(
+        &self,
+        quality: BitQuality,
+        pool: &BytePool,
+        profiler: &BsrProfiler,
+    ) -> Option<&PreSerializedQuality> {
+        match self.lazy_current.as_ref() {
+            Some(frame) => frame.quality(pool, profiler, quality).ok().flatten(),
+            None => {
+                #[cfg(test)]
+                {
+                    self.qualities[quality as usize].as_ref()
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn keyframe_quality(
+        &self,
+        quality: BitQuality,
+        pool: &BytePool,
+        profiler: &BsrProfiler,
+    ) -> Option<&PreSerializedQuality> {
+        match self.lazy_keyframe.as_ref() {
+            Some(frame) => frame.quality(pool, profiler, quality).ok().flatten(),
+            None => {
+                #[cfg(test)]
+                {
+                    self.keyframe_qualities[quality as usize].as_ref()
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn delta_quality(
+        &self,
+        quality: BitQuality,
+        pool: &BytePool,
+        profiler: &BsrProfiler,
+    ) -> Option<&PreSerializedDelta> {
+        match self.lazy_deltas.as_ref() {
+            Some(frame) => frame.quality(pool, profiler, quality).ok().flatten(),
+            None => {
+                #[cfg(test)]
+                {
+                    self.deltas[quality as usize].as_ref()
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -760,10 +840,7 @@ impl<'a> SenderTemplates<'a> {
     ) -> TemplateChoice {
         let q = quality as usize;
         *self.choices[q][mode].get_or_init(|| {
-            let current = match sender.lazy_current.as_ref() {
-                Some(frame) => frame.quality(pool, profiler, quality).ok().flatten(),
-                None => sender.qualities[q].as_ref(),
-            };
+            let current = sender.current_quality(quality, pool, profiler);
             let mut choice = TemplateChoice {
                 template: None,
                 valid_current: current.is_some(),
@@ -774,10 +851,7 @@ impl<'a> SenderTemplates<'a> {
                 return choice;
             };
             let (kind, packet) = if mode == 2 && !prefer_full(!current.additional_data.is_empty()) {
-                let delta = match sender.lazy_deltas.as_ref() {
-                    Some(frame) => frame.quality(pool, profiler, quality).ok().flatten(),
-                    None => sender.deltas[q].as_ref(),
-                };
+                let delta = sender.delta_quality(quality, pool, profiler);
                 if let Some(delta) = delta {
                     choice.delta = true;
                     (2, Some(PacketTemplate::delta(delta, sender.small_id)))
@@ -802,11 +876,7 @@ impl<'a> SenderTemplates<'a> {
                 if mode == 0 || newer {
                     (0, PacketTemplate::full(current, sender.small_id))
                 } else {
-                    let key = match sender.lazy_keyframe.as_ref() {
-                        Some(frame) => frame.quality(pool, profiler, quality).ok().flatten(),
-                        None => sender.keyframe_qualities[q].as_ref(),
-                    };
-                    let Some(key) = key else {
+                    let Some(key) = sender.keyframe_quality(quality, pool, profiler) else {
                         choice.baseline_after = None;
                         return choice;
                     };
@@ -2375,6 +2445,7 @@ impl AvatarSyncSystem {
                 })
                 .collect::<Vec<_>>()
         });
+        let all_sender_indices = use_cohorts.then(|| (0..peer_states.len()).collect::<Vec<_>>());
         let fixed_unreliable_limit = transport.fixed_unreliable_payload_limit();
         let receiver_groups = receiver_plan
             .receivers
@@ -2426,14 +2497,17 @@ impl AvatarSyncSystem {
                     })
                     .unzip();
                 if use_cohorts && !rows.is_empty() {
-                    let all = (0..peer_states.len()).collect::<Vec<_>>();
+                    let mut common_scratch = Vec::with_capacity(peer_states.len());
+                    let mut packet_scratch = Vec::new();
                     packetize_cohort(
                         &mut rows,
-                        &all,
+                        all_sender_indices.as_deref().unwrap(),
                         &self.profiler,
                         config,
                         &bundle_cache,
                         templates.as_ref().unwrap(),
+                        &mut common_scratch,
+                        &mut packet_scratch,
                     );
                 }
                 sessions
@@ -2606,7 +2680,9 @@ impl AvatarSyncSystem {
             config.strip_additional_data_at_low_quality,
         ) {
             let now = Instant::now();
+            #[cfg(test)]
             let qualities = lazy_frame_eager_view(&frame);
+            #[cfg(test)]
             let keyframe_payloads = quality_payloads(&qualities);
             self.states.insert(
                 update.peer_id,
@@ -2620,8 +2696,11 @@ impl AvatarSyncSystem {
                     last_inbound_sequence: update.inbound_sequence,
                     outbound_sequence: 0,
                     has_received_first: true,
+                    #[cfg(test)]
                     keyframe_qualities: qualities.clone(),
+                    #[cfg(test)]
                     keyframe_payloads,
+                    #[cfg(test)]
                     deltas: [None, None, None, None],
                     keyframe_generation: generation,
                     keyframe_sequence: 0,
@@ -2629,6 +2708,7 @@ impl AvatarSyncSystem {
                     keyframe_stretch_shift: 0,
                     small_delta_streak: 0,
                     current_is_keyframe: true,
+                    #[cfg(test)]
                     qualities,
                     lazy_current: Some(Arc::clone(&frame)),
                     lazy_keyframe: Some(frame),
@@ -2982,14 +3062,9 @@ impl AvatarSyncSystem {
                 }
                 continue;
             }
-            let current_packet = match sender_state.lazy_current.as_ref() {
-                Some(frame) => frame
-                    .quality(&self.payload_pool, &self.profiler, current_quality)
-                    .ok()
-                    .flatten(),
-                None => sender_state.qualities[quality_index as usize].as_ref(),
-            };
-            let Some(current_packet) = current_packet else {
+            let Some(current_packet) =
+                sender_state.current_quality(current_quality, &self.payload_pool, &self.profiler)
+            else {
                 continue;
             };
             tracking.last_seen_generation = sender_state.generation;
@@ -3025,13 +3100,7 @@ impl AvatarSyncSystem {
                         &bundle_cache.codec,
                     )
                 }) {
-                match sender_state.lazy_deltas.as_ref() {
-                    Some(deltas) => deltas
-                        .quality(&self.payload_pool, &self.profiler, current_quality)
-                        .ok()
-                        .flatten(),
-                    None => sender_state.deltas[quality_index as usize].as_ref(),
-                }
+                sender_state.delta_quality(current_quality, &self.payload_pool, &self.profiler)
             } else {
                 None
             };
@@ -3057,16 +3126,11 @@ impl AvatarSyncSystem {
                     if current_is_newer_than_keyframe {
                         current_packet
                     } else {
-                        let keyframe = match sender_state.lazy_keyframe.as_ref() {
-                            Some(frame) => frame
-                                .quality(&self.payload_pool, &self.profiler, current_quality)
-                                .ok()
-                                .flatten(),
-                            None => {
-                                sender_state.keyframe_qualities[quality_index as usize].as_ref()
-                            }
-                        };
-                        let Some(keyframe) = keyframe else {
+                        let Some(keyframe) = sender_state.keyframe_quality(
+                            current_quality,
+                            &self.payload_pool,
+                            &self.profiler,
+                        ) else {
                             continue;
                         };
                         keyframe
@@ -3480,6 +3544,7 @@ fn env_bool(name: &str) -> Option<bool> {
 // node and residual entries. Passing only the residual down ensures that each
 // eligible sender is emitted once per receiver. Raw fallback frames are shared
 // just like compressed packets, preserving their own interval patches.
+#[allow(clippy::too_many_arguments)]
 fn packetize_cohort<'a>(
     rows: &mut [OutboundAvatarBatch<'a>],
     indices: &[usize],
@@ -3487,6 +3552,8 @@ fn packetize_cohort<'a>(
     config: &AvatarSyncConfig,
     cache: &AvatarBundleCache,
     templates: &[SenderTemplates<'a>],
+    common: &mut Vec<BundleAvatarSend<'a>>,
+    packets: &mut Vec<OutboundAvatarSend<'a>>,
 ) {
     if rows.is_empty() || indices.is_empty() {
         return;
@@ -3500,12 +3567,38 @@ fn packetize_cohort<'a>(
         .all(|r| r.plan.as_ref().unwrap().wire_budget == budget);
     if !equal_mtu {
         let (left, right) = rows.split_at_mut(split);
-        packetize_cohort(left, indices, profiler, config, cache, templates);
-        packetize_cohort(right, indices, profiler, config, cache, templates);
+        packetize_cohort(
+            left, indices, profiler, config, cache, templates, common, packets,
+        );
+        packetize_cohort(
+            right, indices, profiler, config, cache, templates, common, packets,
+        );
         return;
     }
 
-    let mut common = Vec::with_capacity(indices.len());
+    common.clear();
+    if rows.len() == 1 {
+        for &index in indices {
+            let token = first.entries[index];
+            if token.present() {
+                common.push(templates[index].resolve(token));
+            }
+        }
+        if !common.is_empty() {
+            emit_greedy_avatar_bundles(
+                &mut rows[0].sends,
+                common,
+                &mut ratio,
+                profiler,
+                config,
+                cache,
+                budget,
+            );
+            rows[0].plan.as_mut().unwrap().ratio = ratio;
+        }
+        return;
+    }
+
     let mut residual = Vec::new();
     for &index in indices {
         let token = first.entries[index];
@@ -3526,25 +3619,21 @@ fn packetize_cohort<'a>(
         }
     }
     if !common.is_empty() {
-        let mut packets = Vec::new();
-        emit_greedy_avatar_bundles(
-            &mut packets,
-            &common,
-            &mut ratio,
-            profiler,
-            config,
-            cache,
-            budget,
-        );
+        packets.clear();
+        emit_greedy_avatar_bundles(packets, common, &mut ratio, profiler, config, cache, budget);
         for row in rows.iter_mut() {
-            row.sends.extend_from_slice(&packets);
+            row.sends.extend_from_slice(packets);
             row.plan.as_mut().unwrap().ratio = ratio;
         }
     }
     if split > 0 && !residual.is_empty() {
         let (left, right) = rows.split_at_mut(split);
-        packetize_cohort(left, &residual, profiler, config, cache, templates);
-        packetize_cohort(right, &residual, profiler, config, cache, templates);
+        packetize_cohort(
+            left, &residual, profiler, config, cache, templates, common, packets,
+        );
+        packetize_cohort(
+            right, &residual, profiler, config, cache, templates, common, packets,
+        );
     }
 }
 
@@ -3703,6 +3792,7 @@ fn emit_greedy_avatar_bundles<'a>(
 
     let mut cursor = 0usize;
     let count = bundle.len();
+    let mut slice_scratch = Vec::new();
     while count - cursor >= config.bundle_min_messages.max(1) {
         let target_raw = ((wire_budget as f32 * 0.95) / valid_bundle_ratio(*bundle_ratio)) as usize;
         let mut end = pick_bundle_chunk_end(bundle, cursor, count, target_raw);
@@ -3732,6 +3822,7 @@ fn emit_greedy_avatar_bundles<'a>(
                 config,
                 bundle_cache,
                 wire_budget,
+                &mut slice_scratch,
             ) {
                 Ok(BundleEmit::Emitted {
                     raw_len,
@@ -3788,33 +3879,33 @@ enum BundleEmit {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_emit_bundle_range<'a>(
     direct: &mut Vec<OutboundAvatarSend<'a>>,
-    bundle: &[BundleAvatarSend<'_>],
+    bundle: &[BundleAvatarSend<'a>],
     range: Range<usize>,
     profiler: &BsrProfiler,
     config: &AvatarSyncConfig,
     bundle_cache: &AvatarBundleCache,
     wire_budget: usize,
+    slices: &mut Vec<AvatarBundleSlice<'a>>,
 ) -> Result<BundleEmit> {
     let delta_only = bundle[range.clone()]
         .iter()
         .all(|item| item.original_channel == channels::DELTA_AVATAR);
     let compression = bundle_cache.codec.selected_codec(config, delta_only);
     let cell = bundle_cache.cell_for(&bundle[range.clone()], compression);
-    let encode = || {
+    let mut encode = || {
         // Cache hits already own the encoded bytes. Only construct the borrowed
         // encoder input when this caller actually needs to encode a bundle.
-        let slices = bundle[range.clone()]
-            .iter()
-            .map(|item| AvatarBundleSlice {
-                original_channel: item.original_channel,
-                payload: item.payload,
-                interval_patch: Some((item.interval_offset, item.interval_byte)),
-            })
-            .collect::<Vec<_>>();
+        slices.clear();
+        slices.extend(bundle[range.clone()].iter().map(|item| AvatarBundleSlice {
+            original_channel: item.original_channel,
+            payload: item.payload,
+            interval_patch: Some((item.interval_offset, item.interval_byte)),
+        }));
         bundle_cache.codec.encode(
-            &slices,
+            slices,
             compression,
             config,
             delta_only,
@@ -3989,6 +4080,7 @@ fn process_pending_update(peer_id: PeerId, update: PendingAvatarUpdate) -> Proce
     }
 }
 
+#[cfg(test)]
 fn quality_payloads(qualities: &[Option<PreSerializedQuality>; 4]) -> [Option<Bytes>; 4] {
     std::array::from_fn(|index| {
         qualities[index].as_ref().and_then(|packet| {
@@ -4004,6 +4096,7 @@ fn quality_payloads(qualities: &[Option<PreSerializedQuality>; 4]) -> [Option<By
     })
 }
 
+#[cfg(test)]
 fn lazy_frame_eager_view(frame: &LazyQualityFrame) -> [Option<PreSerializedQuality>; 4] {
     let mut qualities = [None, None, None, None];
     if let Some(Ok(Some(packet))) = frame.qualities[frame.source_quality as usize].get() {
@@ -4144,7 +4237,8 @@ fn update_lazy_outbound_delta_state(
         || now.duration_since(state.last_keyframe)
             >= Duration::from_millis(keyframe_interval.max(1));
 
-    let high_delta = if !is_keyframe {
+    let mut high_delta = None;
+    if !is_keyframe {
         let baseline = state
             .lazy_keyframe
             .as_ref()
@@ -4153,38 +4247,41 @@ fn update_lazy_outbound_delta_state(
             .flatten();
         match (baseline, current_payload) {
             (Some(baseline), Some(current_payload)) => {
-                match build_delta(
+                let mut delta = pool.take(0);
+                match build_delta_into(
                     baseline.as_ref(),
                     current_payload.as_ref(),
                     BitQuality::High,
+                    &mut delta,
                 ) {
-                    Ok(delta) if delta.len() < BitQuality::High.payload_len() => {
-                        update_keyframe_stretch(state, config, delta.len());
-                        Some(delta)
+                    Ok(len) if len < BitQuality::High.payload_len() => {
+                        update_keyframe_stretch(state, config, len);
+                        high_delta = Some(delta);
                     }
                     Ok(_) | Err(_) => {
+                        pool.put(delta);
                         is_keyframe = true;
                         state.keyframe_stretch_shift = 0;
                         state.small_delta_streak = 0;
-                        None
                     }
                 }
             }
             _ => {
                 is_keyframe = true;
-                None
             }
         }
-    } else {
-        None
-    };
+    }
 
+    #[cfg(test)]
     let current_qualities = lazy_frame_eager_view(&current);
     if is_keyframe {
-        state.keyframe_qualities = current_qualities.clone();
-        state.keyframe_payloads = quality_payloads(&current_qualities);
+        #[cfg(test)]
+        {
+            state.keyframe_qualities = current_qualities.clone();
+            state.keyframe_payloads = quality_payloads(&current_qualities);
+            state.deltas = [None, None, None, None];
+        }
         state.lazy_keyframe = Some(Arc::clone(&current));
-        state.deltas = [None, None, None, None];
         state.lazy_deltas = None;
         state.keyframe_generation = generation;
         state.keyframe_sequence = state.outbound_sequence;
@@ -4196,22 +4293,30 @@ fn update_lazy_outbound_delta_state(
             .as_ref()
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("missing lazy keyframe frame"))?;
-        let high_delta = high_delta
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("missing High delta for non-keyframe"))?;
-        state.lazy_deltas = Some(LazyDeltaFrame::new(
+        let Some(delta_buf) = high_delta else {
+            anyhow::bail!("missing High delta for non-keyframe");
+        };
+        let built = LazyDeltaFrame::new(
             Arc::clone(&current),
             baseline,
             state.outbound_sequence,
             state.keyframe_sequence,
-            high_delta,
+            &delta_buf,
             pool,
             profiler,
-        )?);
-        state.deltas = [None, None, None, None];
+        );
+        pool.put(delta_buf);
+        state.lazy_deltas = Some(built?);
+        #[cfg(test)]
+        {
+            state.deltas = [None, None, None, None];
+        }
         state.current_is_keyframe = false;
     }
-    state.qualities = current_qualities;
+    #[cfg(test)]
+    {
+        state.qualities = current_qualities;
+    }
     state.lazy_current = Some(current);
     Ok(())
 }
@@ -4751,6 +4856,7 @@ mod tests {
         assert_eq!(key.flags, expected(&bundle).bytes[0]);
         for _ in 0..2 {
             let mut direct = Vec::new();
+            let mut slices = Vec::new();
             let result = try_emit_bundle_range(
                 &mut direct,
                 &bundle,
@@ -4759,6 +4865,7 @@ mod tests {
                 &config,
                 &cache,
                 AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
+                &mut slices,
             )
             .unwrap();
             assert!(matches!(result, BundleEmit::Emitted { .. }));
@@ -4769,6 +4876,7 @@ mod tests {
 
         bundle[0].interval_byte += 1;
         let mut direct = Vec::new();
+        let mut slices = Vec::new();
         try_emit_bundle_range(
             &mut direct,
             &bundle,
@@ -4777,6 +4885,7 @@ mod tests {
             &config,
             &cache,
             AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
+            &mut slices,
         )
         .unwrap();
         assert_eq!(direct[0].payload(), expected(&bundle).bytes);
@@ -4932,6 +5041,7 @@ mod tests {
         let config = receiver_build_test_config();
         let profiler = BsrProfiler::new(false);
         let mut direct = Vec::new();
+        let mut slices = Vec::new();
         assert!(matches!(
             try_emit_bundle_range(
                 &mut direct,
@@ -4941,6 +5051,7 @@ mod tests {
                 &config,
                 &cache,
                 AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
+                &mut slices,
             )
             .unwrap(),
             BundleEmit::Overshot { .. }
@@ -4955,6 +5066,7 @@ mod tests {
                 &config,
                 &cache,
                 1392 - AVATAR_BUNDLE_MTU_HEADROOM_BYTES,
+                &mut slices,
             )
             .unwrap(),
             BundleEmit::Emitted { .. }
@@ -5013,6 +5125,7 @@ mod tests {
             .unwrap();
             assert!(expected.bytes.len() > AVATAR_BUNDLE_WIRE_BUDGET_BYTES);
             let mut direct = Vec::new();
+            let mut slices = Vec::new();
             let actual = try_emit_bundle_range(
                 &mut direct,
                 &bundle,
@@ -5021,6 +5134,7 @@ mod tests {
                 &config,
                 &cache,
                 AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
+                &mut slices,
             )
             .unwrap();
             assert!(matches!(
@@ -5191,6 +5305,8 @@ mod tests {
                 )
                 .into_iter()
                 .collect::<Vec<_>>();
+            let mut common = Vec::new();
+            let mut packets = Vec::new();
             packetize_cohort(
                 &mut actual,
                 &(0..peers.len()).collect::<Vec<_>>(),
@@ -5198,6 +5314,8 @@ mod tests {
                 &config,
                 &cohort_cache,
                 &templates,
+                &mut common,
+                &mut packets,
             );
             for row in &mut actual {
                 assert!(cohort.finish_cohort_plan(row.receiver, &row.plan.take().unwrap(), &peers));
@@ -5335,6 +5453,8 @@ mod tests {
                 }
             })
             .collect();
+        let mut common = Vec::new();
+        let mut packets = Vec::new();
         packetize_cohort(
             &mut rows,
             &(0..payloads.len()).collect::<Vec<_>>(),
@@ -5342,6 +5462,8 @@ mod tests {
             &config,
             &cache,
             &templates,
+            &mut common,
+            &mut packets,
         );
         for row in rows {
             let plan = row.plan.unwrap();
