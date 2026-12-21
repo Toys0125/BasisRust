@@ -1,4 +1,8 @@
-# Avatar tick pacing at 601 peers
+# Avatar tick pacing at 600 and 601 peers
+
+See the [latest matched results](#matched-benchmark-results-601-and-600-peers)
+for the comparison with C# and the previous Rust scheduler. Earlier sections
+describe how the worker and batching defaults evolved.
 
 The Rust loop used to start another pass as soon as 4 ms had elapsed. At
 601 active avatars, a full pass can check 360,600 directed pairs. The default
@@ -43,8 +47,9 @@ millisecond and by the available send budget, rounding up. The budget is
 60% of the requested tick period by default, so a 12 ms tick allows 7.2 ms.
 The avatar base interval still controls the intended per-pair cadence.
 
-The estimate uses the actual receiver count, including a shorter last slice,
-and the number of build jobs the slice can fill. It discounts older samples
+Each measurement uses the actual receiver count, including a shorter last
+slice. The controller weights build and flush time by their respective job
+counts so that a serial flush counts as one worker. It discounts older samples
 by 10% per pass and ignores passes shorter than 0.25 ms for throughput.
 The controller gives back one worker per step as demand falls. It can
 double the worker count per step while smoothed process CPU is at most 70%
@@ -139,10 +144,10 @@ roster and adaptive slicing. It expects 72 selections for 20 ms and 50 ms
 sources and 40 for 90 ms sources. The original pacing patch selected only
 50 of 72 poses for the 50 ms source with adaptive slicing.
 
-On Linux, `BASIS_AVATAR_SENDMMSG` (enabled by default as of the CPU-parity pass;
-set `BASIS_AVATAR_SENDMMSG=false` to disable) groups up to 64 complete UDP
-datagrams across receivers in the same flush job, paired with a Linux default of
-`BASIS_AVATAR_FLUSH_LANES=1` to avoid single-socket kernel lock contention. It
+On Linux, `sendmmsg` groups up to 64 complete UDP datagrams across receivers
+in the same flush job. Since `c72001e` this is enabled by default with
+`BASIS_AVATAR_FLUSH_LANES=1` to limit contention on the shared socket.
+Set `BASIS_AVATAR_SENDMMSG=false` to disable batching. The batched path
 uses the same compact framing as ordinary sends. Large multi-MTU bursts
 (`>= 16` packets totaling at least `4 * mtu` bytes) retain the existing per-peer
 segmentation path. On error or partial progress the sender tries only the
@@ -152,8 +157,7 @@ counts datagrams accepted through `sendmmsg` separately from fallbacks.
 ### Matched runs after the delivery fixes
 
 These batching runs used `63f3b97` before automatic worker sizing.
-
-Keep `BASIS_AVATAR_SENDMMSG` off by default. Batching reduced mean server CPU
+That revision left `BASIS_AVATAR_SENDMMSG` off by default. Batching reduced mean server CPU
 by 2.97 percentage points for mixed cadences. For the walk, the change went
 from a 5.51 point increase in the first pair to a 2.81 point decrease in the
 second. Two short windows per setting cannot establish a consistent saving.
@@ -298,7 +302,7 @@ One additional 20 s test with `RAYON_NUM_THREADS=2` and
 It recorded 149 pending replacements during the final five seconds, when
 the maximum tick time reached 107 ms. Worker defaults remain unchanged.
 
-## CPU parity pass at 600–601 peers
+## CPU comparison at 600–601 peers
 
 Starting from commit `aa2a345` (historical mean 37.98% CPU on 601-peer
 `rust-walk` and 35.62% on 601-peer `mixed`; historical C# `a7bef0d507` median
@@ -328,13 +332,13 @@ Three sources dominated the excess CPU:
 ### Verified changes retained
 
 - **Receive path and in-place decryption (`basis-transport`):**
-  - Default `udp_receive_worker_count()` to `1` (overridable via
-    `BASIS_UDP_RECEIVE_WORKERS`).
+  - Default `udp_receive_worker_count()` to `1` on all platforms. Set
+    `BASIS_UDP_RECEIVE_WORKERS` to override the count.
   - On Linux when `receive_workers == 1`, bind the socket blocking with a 50 ms
     read timeout on a dedicated `BSR-UdpRecv` thread (never registering it on
     the main Tokio epoll reactor), synchronously handle `Unreliable` and `Pong`
     packets via `try_process_realtime_unreliable_sync`, and use
-    `rustix::net::sendto(..., SendFlags::DONTWAIT)` for all outbound sends.
+    nonblocking sends on the shared socket.
     Windows and macOS (and Linux with `receive_workers > 1`) retain the async
     `tokio::net::UdpSocket` `read_loop` with up to 32-datagram burst draining.
   - Added `InboundSeal::open_in_place` to decrypt ChaCha20Poly1305 frames in
@@ -397,7 +401,7 @@ Three sources dominated the excess CPU:
 
 ### Matched benchmark results (601 and 600 peers)
 
-All 28 runs in `captures/avatar-cpu-parity-600/{results.csv,measurements.zip}`
+The 28 attempts in `captures/avatar-cpu-parity-600/{results.csv,measurements.zip}`
 used the same WSL2 Ryzen 7 9800X3D host (16 logical CPUs), CPU affinity
 `server=0,2,4,6` and `client=8-15`, external process CPU
 (`cpu_seconds / (elapsed_seconds * 4)`), Rust `1.99.0` `--locked --release`
@@ -405,11 +409,9 @@ builds, C# `a7bef0d507` published `.NET 10` `linux-x64` self-contained release
 build, slow ramp (10/250 ms), 7 s warmup, 20 s window, and the same release
 `basis-rust-client` binary. Each `(workload, clients)` group ran in alternating
 ABC-CBA order (`aa2a345`, optimized Rust, fresh C# `a7bef0d507`, then reversed)
-with no concurrent builds or load tests. Two startup runs—one `aa2a345`
-(`walk601-base-B`) and one optimized Rust (`walk600-opt-B`)—hit the pre-existing
-single-client join timeout before reaching readiness; both remain recorded in
-`results.csv` and were paired with fresh replacement runs (`walk601-base-C`,
-`walk600-opt-C`).
+with no concurrent builds or load tests. Two runs timed out before reaching
+the requested population. The logs retain `walk601-base-B` and `walk600-opt-B`.
+The comparison uses the replacement runs `walk601-base-C` and `walk600-opt-C`.
 
 | Workload | Clients | Build | Valid | CPU A / B | Mean CPU | Applied/s | Gap p95 (ms) | Eligible % | Weakest peer % | 50 ms group % | Unapplied deltas | Stale peers |
 | --- | ---: | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -431,46 +433,64 @@ single-client join timeout before reaching readiness; both remain recorded in
 Across all 10 completed optimized Rust runs (including both `sendmmsg=false`
 checks), `pending_replacements`, `protocol_errors`, `decode_errors`,
 `unapplied_deltas`, `stale_peers_500ms`, `avatar_rejected`, and `would_block`
-send drops were all `0`. Lifetime upstream `avatar_coalesced` was `0` on every
-`rust-walk` run and `3–44` on `mixed` (vs `0–63` on `aa2a345`); `pending_buffered`
+send attempts were all `0`. Lifetime upstream `avatar_coalesced` was `0` on every
+`rust-walk` run and `3–44` on `mixed` (vs `0–63` on `aa2a345`). The `pending_buffered` count
 was `0` on `rust-walk` and `63–277` on `mixed`. Peak RSS stayed at 76–83 MB for
 Rust vs 243–254 MB for C#.
 
 #### Assessment and remaining gap
 
-- **Historical C# (`29.07%` median):** Optimized Rust beats historical C# on
-  every workload by **6.0–8.7 percentage points** (`22.86%–23.05%` on
-  `rust-walk`, `20.34%–20.41%` on `mixed`) and cuts matched `aa2a345` CPU by
-  **10.0–12.4 percentage points** (`-30%` to `-38%` relative; `-15 pp` vs
-  historical `aa2a345` averages).
-- **Fresh C# `a7bef0d507` on `rust-walk` (601 and 600):** Optimized Rust
-  **beats fresh C#** (`22.86%` vs `24.17%` at 601; `23.05%` vs `24.51%` at 600)
-  with 0 unapplied deltas and 99.55% weakest peer, whereas C# failed all four
-  runs with 135–712 unapplied deltas and 76.68%–87.84% weakest peer.
-- **Fresh C# `a7bef0d507` on `mixed` (601 and 600):** Fresh C# averaged
-  `18.07%` (601) / `17.79%` (600) vs optimized Rust's `20.41%` / `20.34%`
-  (**+2.3–2.5 pp gap**). However, fresh C# failed every `mixed` run by dropping
-  ~17% of the 50 ms close-peer updates (`group50` 82.8%–83.1%, weakest peer
-  82.75%, ~200 fewer applied poses/s), while Rust delivered 99.79%–99.88% of
-  the 50 ms group and 99.25%–99.55% weakest peer. Per-thread profiling of
-  `mixed601` (`prof6-mixed601`) showed that when Rust stays mostly on 1 send
-  worker (`BSR-TickLoop` 12.72% = 5.00% user + 7.72% sys; `BSR-UdpRecv` 2.15%;
-  `BSR-AvatarInput` 0.77%; `tokio-rt-worker` 0.21% total), total CPU is
-  **17.74%** (matching fresh C# even with full 50 ms delivery). The remaining
-  ~2.5 pp on `mixed` comes from two bottlenecks:
-  1. Sending ~49,000 ~467-byte UDP datagrams/s at 82 Hz (`7.72%` kernel sys CPU
-     on `BSR-TickLoop` alone, filling <40% of the 1,185-byte MTU per tick).
-  2. Transient widening to 2 send workers during brief `mixed` jitter
-     (`4–9/20` samples in the matched suite, adding ~2–3 pp of Rayon sync and
-     cache-line bounce overhead).
+The matched runs compare Rust `c72001e` with its parent `aa2a345` and C#
+`a7bef0d507`. The older C# median of 29.07% came from a different round.
+Each mean here uses two completed 20-second windows. The observer is one
+Rust client, included in the total population.
+
+On the walk, Rust used 1.46 percentage points less CPU than C# at 600
+clients and 1.31 points less at 601. All four optimized Rust walks passed.
+All four C# walks failed the delivery checks with 135–712 unapplied deltas
+per window. At 600 clients Rust's mean p95 gap fell about 7.13 ms from the
+previous Rust revision and remained 1.95 ms above C#.
+
+On mixed inputs, Rust used 2.56 percentage points more CPU than C# at
+600 clients and 2.34 points more at 601. The observer applied about 200
+more poses per second with Rust. The 50 ms senders reached 99.79–99.88%
+of target on Rust and 82.82–83.05% on C#. The observer measures effective
+cadence and cannot identify where a particular update was lost. At 600
+clients the mixed p95 gap increased by 1.41 ms from the previous Rust
+revision, and mean applied poses fell by about seven per second. These
+small differences are hard to separate from run-to-run variation.
+
+One separate 601-client profile recorded 17.74% CPU while the scheduler
+mostly used one worker. The tick thread spent 7.72% of the four CPUs in
+the kernel. This points to socket costs and changes in worker count as
+areas to investigate. The profile alone cannot attribute the gap to either.
+
+#### Follow-up with one send worker
+
+Two additional 600-client mixed runs used the same release binaries and CPU
+sets as the optimized runs. They kept Linux batching enabled and added
+`--send-workers 1`. Both passed with zero unapplied deltas, decode errors,
+stale peers and pending queue overflows.
+
+| Run | CPU | Applied/s | Gap p95 (ms) | Eligible | Weakest peer | 50 ms group |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 17.94% | 7,184.05 | 97.32 | 100.05% | 99.55% | 100.08% |
+| B | 19.72% | 7,177.95 | 99.20 | 99.96% | 99.00% | 99.52% |
+
+One worker averaged 18.83% CPU and 99.80% of the 50 ms group's target.
+That leaves a 1.04 percentage point gap to C# on this workload. These
+follow-up runs were separate from the alternating comparison and only
+tested mixed traffic. They do not establish that pinning one worker is
+better for other rooms. The captures are in
+`captures/avatar-cpu-parity-600/one-worker.zip`.
 
 ### Trade-offs and regression tests
 
-- Defaulting Linux `BASIS_UDP_RECEIVE_WORKERS=1`, `BASIS_AVATAR_SENDMMSG=true`,
-  and `BASIS_AVATAR_FLUSH_LANES=1` optimizes single-socket UDP servers (the
-  standard configuration); multi-socket or high-ingress deployments can still
-  override all three via environment variables, and Windows/macOS keep their
-  existing async `tokio::net::UdpSocket` and 6-lane flush defaults.
+- The CPU measurements cover Linux under WSL2. Windows and macOS retain
+  asynchronous UDP receive, but the default receive worker count changed
+  from a CPU-based count to one on every platform. Windows still caps the
+  flush at six lanes. macOS uses the selected build width. Linux defaults
+  to one flush lane. These are separate from the adaptive build worker count.
 - Added targeted regression tests across all touched crates:
   - `basis-protocol`: `delta_bundle_transpose_handles_ragged_lengths_and_tail_patches`
   - `basis-transport`: `open_in_place_decrypts_and_preserves_unsealed_large_control_packets`,

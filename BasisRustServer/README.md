@@ -22,9 +22,16 @@ poses discarded on overflow (`pending_replacements`). The corresponding
 `/health` fields are `avatarTiming.tickPeriodMs`, `avatarSync.pendingBuffered`
 and `avatarSync.pendingReplacements` in extended metrics.
 
-Linux servers can opt into cross-receiver UDP batching with
-`BASIS_AVATAR_SENDMMSG=true`. It is off by default. See the
-[601-peer CPU and delivery comparison](../docs/performance/avatar-tick-pacing.md).
+Linux servers batch avatar datagrams across receivers with `sendmmsg` by
+default. Set `BASIS_AVATAR_SENDMMSG=false` to disable it. The default Linux
+flush uses one lane to limit contention on the shared UDP socket. Set
+`BASIS_AVATAR_FLUSH_LANES=0` to let the flush use all selected build workers.
+See the [600- and 601-peer benchmarks](../docs/performance/avatar-tick-pacing.md#matched-benchmark-results-601-and-600-peers).
+
+The transport defaults to one UDP receive worker on all platforms.
+`BASIS_UDP_RECEIVE_WORKERS` accepts 1–64. Linux uses a dedicated receive
+thread with one worker and asynchronous receive tasks with two or more.
+Windows and macOS always use asynchronous receive tasks.
 
 ### Avatar send workers
 
