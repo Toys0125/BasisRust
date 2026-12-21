@@ -117,6 +117,7 @@ async fn movement_waits_for_post_login_metadata_in_both_scheduling_modes() {
                 Arc::new(Mutex::new(vec![client.clone()])),
                 shutdown.clone(),
                 crate::simulation::CadenceOptions {
+                    mixed_avatar_cadence: false,
                     sync_batching,
                     unity_avatar_policy: false,
                     unity_frame_rate: 60,

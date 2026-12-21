@@ -51,6 +51,7 @@ pub struct ClientOptions {
     pub unity_pose_amplitude_degrees: f32,
     /// Base interval between avatar movement sends in the synthetic Rust load mode.
     pub movement_interval_ms: u64,
+    pub mixed_avatar_cadence: bool,
     /// Maximum movement interval jitter in percent when randomized cadence is active.
     pub movement_jitter_percent: u8,
     /// Maximum voice packet timing jitter in percent when randomized cadence is active.
@@ -116,6 +117,7 @@ impl Default for ClientOptions {
             unity_frame_rate: 60,
             unity_pose_amplitude_degrees: 20.0,
             movement_interval_ms: 90,
+            mixed_avatar_cadence: false,
             movement_jitter_percent: 10,
             voice_jitter_percent: 5,
             duration_secs: None,

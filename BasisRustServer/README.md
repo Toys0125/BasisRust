@@ -12,6 +12,20 @@ recipient turns. Avatar pose/delta input uses a separate thread; avatar downlink
 retain their tick and flush workers. See the
 [voice processing and load-test report](../docs/performance/voice-isolation.md).
 
+The avatar loop normally targets 4 ms between passes. When sustained work
+exceeds the tick budget, it can batch updates for up to 12 ms between passes.
+The base send interval and receiver slice count limit that delay. A late
+visit carries at most half an interval forward to avoid accumulating delay.
+With `HealthIncludeExtendedMetrics=true`, verbose status shows the target
+`tick_period_ms`, extra poses buffered during bursts (`pending_buffered`) and
+poses discarded on overflow (`pending_replacements`). The corresponding
+`/health` fields are `avatarTiming.tickPeriodMs`, `avatarSync.pendingBuffered`
+and `avatarSync.pendingReplacements` in extended metrics.
+
+Linux servers can opt into cross-receiver UDP batching with
+`BASIS_AVATAR_SENDMMSG=true`. It is off by default. See the
+[601-peer CPU and delivery comparison](../docs/performance/avatar-tick-pacing.md).
+
 ## Run
 
 Requires Rust 1.95.0 or later. Both workspaces are checked on Rust 1.95.0 in PR

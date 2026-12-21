@@ -73,6 +73,9 @@ pub(crate) struct Args {
     /// Base interval between avatar movement sends in the synthetic Rust load mode.
     #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u64).range(1..))]
     movement_interval_ms: u64,
+    /// Interleave 20 ms and 50 ms senders with the base cadence (one each per 20 clients).
+    #[arg(long, conflicts_with_all = ["sync_batching", "unity_avatar_policy"])]
+    mixed_avatar_cadence: bool,
     /// Maximum movement interval jitter in percent when randomized cadence is active.
     #[arg(long, default_value_t = 10)]
     movement_jitter_percent: u8,
@@ -161,6 +164,7 @@ impl From<Args> for ClientOptions {
             unity_frame_rate: args.unity_frame_rate,
             unity_pose_amplitude_degrees: args.unity_pose_amplitude_degrees,
             movement_interval_ms: args.movement_interval_ms,
+            mixed_avatar_cadence: args.mixed_avatar_cadence,
             movement_jitter_percent: args.movement_jitter_percent,
             voice_jitter_percent: args.voice_jitter_percent,
             duration_secs: args.duration_secs,
@@ -220,6 +224,17 @@ mod tests {
                 .into();
         assert_eq!(disabled.persistence_upload, Some(false));
         assert!(Args::try_parse_from(["client", "--persistence-interval-secs", "0"]).is_err());
+    }
+
+    #[test]
+    fn mixed_avatar_cadence_uses_only_the_per_client_scheduler() {
+        let options: ClientOptions = Args::try_parse_from(["client", "--mixed-avatar-cadence"])
+            .unwrap()
+            .into();
+        assert!(options.mixed_avatar_cadence);
+        for flag in ["--sync-batching", "--unity-avatar-policy"] {
+            assert!(Args::try_parse_from(["client", "--mixed-avatar-cadence", flag]).is_err());
+        }
     }
 
     #[test]

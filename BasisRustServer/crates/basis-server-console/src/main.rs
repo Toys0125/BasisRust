@@ -995,10 +995,13 @@ async fn async_main(
                         outbound_batches: avatar.outbound_batches,
                         active_states: avatar.active_states,
                         pending_updates: avatar.pending_updates,
+                        pending_replacements: avatar.pending_replacements,
+                        pending_buffered: avatar.pending_buffered,
                         receiver_slices: avatar.slice_count,
                     },
                     avatar_timing: AvatarTimingMetrics {
                         ticks: avatar.tick_count,
+                        tick_period_ms: avatar.tick_period_ms,
                         avg_tick_us: avatar.avg_tick_micros,
                         smooth_tick_us: avatar.smoothed_tick_micros,
                         avg_build_us: avatar

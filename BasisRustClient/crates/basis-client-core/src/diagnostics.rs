@@ -75,7 +75,33 @@ pub(crate) async fn client_avatar_diagnostic_window(
     window_duration: Duration,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
+    // Resolve the actual elected observer rather than assuming connection order.
+    let observer_file = std::env::var_os("BASIS_AVATAR_DIAGNOSTIC_OBSERVER_FILE");
+    let mut published = None;
     loop {
+        if let Some(path) = &observer_file {
+            let observer = {
+                let clients = clients.lock().await;
+                clients
+                    .iter()
+                    .find(|c| {
+                        c.avatar_observer.as_ref().is_some_and(|session| {
+                            session
+                                .lock()
+                                .is_some_and(|s| s.owner == Some((c.index, c.connect_time)))
+                        })
+                    })
+                    .cloned()
+            };
+            if let Some(observer) = observer {
+                if let Some(peer) = observer.remote_peer_id().await {
+                    if published != Some(peer) {
+                        std::fs::write(path, peer.to_string())?;
+                        published = Some(peer);
+                    }
+                }
+            }
+        }
         if marker_path.exists() {
             break;
         }

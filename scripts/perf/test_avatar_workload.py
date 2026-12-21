@@ -1,9 +1,12 @@
 """Avatar benchmark gates require actual application and sustained senders."""
 import csv
 import importlib.util
+import io
 import pathlib
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('avatar_workload', pathlib.Path(__file__).with_name('run-avatar-workload.py'))
 runner = importlib.util.module_from_spec(spec)
@@ -11,8 +14,11 @@ spec.loader.exec_module(runner)
 
 
 class AvatarCaptureTests(unittest.TestCase):
-    def capture(self, path, corrupt=False, stalled=False):
+    def capture(self, path, corrupt=False, stalled=False, sent=500):
         observer = {'window_started': 'true', 'window_ms': '10000', 'near_peers': '1',
+                    'near_segment': '0', 'near_segment_ms': '10000', 'non_newer_sequences': '0',
+                    'discontinuities': '0', 'sequence_ambiguities': '0', 'sequence_resyncs': '0',
+                    'sequence_order_unknown_gaps': '0',
                     'missing_expected_peers': '0', 'stale_peers_500ms': '0',
                     'decode_errors': '1' if corrupt else '0', 'unapplied_deltas': '0',
                     'malformed_items': '0', 'applied_full_items': '100', 'applied_delta_items': '0'}
@@ -21,7 +27,7 @@ class AvatarCaptureTests(unittest.TestCase):
         with (path / 'observer.sender.csv').open('w', newline='') as file:
             writer = csv.DictWriter(file, fieldnames=['socket_sent_full', 'socket_sent_delta', 'send_errors', 'connected_at_end'])
             writer.writeheader()
-            writer.writerows([{'socket_sent_full': 0 if stalled else 500, 'socket_sent_delta': 0,
+            writer.writerows([{'socket_sent_full': 0 if stalled else sent, 'socket_sent_delta': 0,
                                'send_errors': 0, 'connected_at_end': 'true'}] * 2)
         return [{'elapsed_seconds': 10, 'server_cpu_seconds': 5, 'client_cpu_seconds': 2,
                  'server_rss_bytes': 1024, 'client_rss_bytes': 2048}]
@@ -40,6 +46,98 @@ class AvatarCaptureTests(unittest.TestCase):
                 path = pathlib.Path(directory)
                 result = runner.summarize_capture(path, 2, 10, self.capture(path, corrupt, stalled), 0, 0)
                 self.assertFalse(result['valid'])
+
+    def test_delivery_gate_excludes_observer_and_detects_thinning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory)
+            samples = self.capture(path)
+            with (path / 'observer.csv').open('a', newline='') as file:
+                csv.writer(file).writerows([['near_segment', '0'], ['observed_channel', 'packets'],
+                                            ['52', '20'], ['peer_id', 'updates'], ['12', '100']])
+            with (path / 'observer.sender.csv').open('w', newline='') as file:
+                csv.writer(file).writerows([
+                    ['remote_peer_id_start', 'remote_peer_id_end', 'socket_sent_full',
+                     'socket_sent_delta', 'send_errors', 'connected_at_end'],
+                    ['12', '12', '81', '44', '0', 'true'], ['3', '3', '110', '0', '0', 'true']])
+            result = runner.summarize_capture(path, 2, 10, samples, 0, 0, 90, .98)
+            self.assertEqual(result['observed_sender_items'], 125)
+            self.assertEqual(result['observer_applied_ratio'], .8)
+            self.assertEqual(result['failed_checks'], ['applied_ratio'])
+            self.assertTrue(runner.summarize_capture(path, 2, 10, samples, 0, 0, 90, .8)['valid'])
+
+    def test_delivery_gate_requires_stable_identifiable_senders(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory)
+            result = runner.summarize_capture(path, 2, 10, self.capture(path), 0, 0, 90, .98)
+            self.assertIsNone(result['observer_applied_ratio'])
+            self.assertEqual(result['failed_checks'], ['applied_ratio'])
+        first = dict(remote_peer_id_start='1', remote_peer_id_end='1',
+                     socket_sent_full='100', socket_sent_delta='0')
+        for start, end in [('1', '1'), ('2', '3'), ('3', '3')]:
+            second = dict(first, remote_peer_id_start=start, remote_peer_id_end=end)
+            self.assertIsNone(runner.observed_senders([first, second], {'2'}, 2))
+
+    def test_mixed_rates_and_weak_peer_without_channel_header(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory)
+            samples = self.capture(path)
+            with (path / 'observer.csv').open('a', newline='') as file:
+                csv.writer(file).writerows([
+                    ['near_peers', '3'], ['applied_full_items', '507'],
+                    ['peer_id', 'updates', 'p95_gap_ms'], ['1', '200', '60'],
+                    ['2', '191', '65'], ['3', '116', '90']])
+            with (path / 'observer.sender.csv').open('w', newline='') as file:
+                writer = csv.writer(file)
+                writer.writerow(['logical_client_index', 'remote_peer_id_start', 'remote_peer_id_end',
+                                 'socket_sent_full', 'socket_sent_delta', 'send_errors', 'connected_at_end'])
+                writer.writerows([[i, i, i, sent, 0, 0, 'true'] for i, sent in enumerate([110, 500, 200, 116])])
+            (path / 'server-pairs.csv').write_text('observer_id\n0\n')
+            (path / 'server-pairs.global.csv').write_text('elapsed_ms,pending_replacements\n0,284\n10000,284\n')
+            result = runner.summarize_capture(path, 4, 10, samples, 0, 0, 90, .98, .96, 0, True)
+            self.assertEqual(result['failed_checks'], ['per_peer_ratio'])
+            self.assertEqual(result['minimum_peer_ratio'], 191 / 200)
+            self.assertEqual(result['pending_replacements'], 0)
+            self.assertEqual(result['observer_applied_ratio'], 507 / 816)
+            self.assertEqual(result['eligible_ratio'], 507 / 516)
+            (path / 'server-pairs.csv').write_text('observer_id\n2\n')
+            (path / 'server-pairs.global.csv').write_text('elapsed_ms,pending_replacements\n0,284\n10000,285\n')
+            result = runner.summarize_capture(path, 4, 10, samples, 0, 0, 90, .98, .95, 0, True)
+            self.assertEqual(result['failed_checks'], ['diagnostic_observer', 'pending_replacements'])
+
+    def test_partial_segments_and_sequence_anomalies_fail(self):
+        for row in ('near_segment,1', 'near_segment_ms,9999', 'completed_observer_segment,peer_id,updates',
+                    'sequence_resyncs,1', 'discontinuities,1', 'non_newer_sequences,1',
+                    'sequence_ambiguities,1', 'sequence_order_unknown_gaps,1'):
+            with self.subTest(row=row), tempfile.TemporaryDirectory() as directory:
+                path = pathlib.Path(directory)
+                samples = self.capture(path)
+                with (path / 'observer.csv').open('a') as file:
+                    file.write(row + '\n')
+                self.assertFalse(runner.summarize_capture(path, 2, 10, samples, 0, 0)['valid'])
+
+    def test_walk_profile_uses_server_defaults_and_its_own_cadence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory)
+            self.assertEqual(runner.server_fixture('unity', path), runner.FIXTURES / 'avatar-1500-server.xml')
+            tree = ET.parse(runner.server_fixture('rust-walk', path))
+            self.assertEqual(tree.findtext('BSRSMillisecondDefaultInterval'), '50')
+            self.assertEqual(tree.findtext('BSRSIncreaseRate'), '0.005')
+            self.assertEqual(tree.findtext('EnableComputeOffload'), 'false')
+            samples = self.capture(path, sent=100)
+            self.assertTrue(runner.summarize_capture(path, 2, 10, samples, 0, 0, 90)['valid'])
+            self.assertFalse(runner.summarize_capture(path, 2, 10, samples, 0, 0)['valid'])
+            samples = self.capture(path, sent=99)
+            result = runner.summarize_capture(path, 2, 10, samples, 0, 0, 90)
+            self.assertEqual(result['failed_checks'], ['sender_cadence'])
+
+    def test_invalid_delivery_gates_fail_before_startup(self):
+        for flag, value in [('--min-applied-ratio', '1.01'), ('--min-peer-ratio', '-0.1'),
+                            ('--min-peer-ratio', 'nan'), ('--max-pending-replacements', '-1')]:
+            with self.subTest(flag=flag, value=value), patch('sys.stderr', new_callable=io.StringIO) as err, \
+                    patch('sys.argv', ['run-avatar-workload.py', '--output', 'unused', flag, value]):
+                with self.assertRaises(SystemExit):
+                    runner.main()
+                self.assertIn(flag[2:], err.getvalue().split('error:')[-1])
 
 
 if __name__ == '__main__':

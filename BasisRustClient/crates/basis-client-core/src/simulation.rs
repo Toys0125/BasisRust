@@ -78,10 +78,21 @@ pub(crate) struct CadenceOptions {
     pub(crate) unity_frame_rate: u32,
     pub(crate) unity_pose_amplitude_radians: f32,
     pub(crate) movement_interval: Duration,
+    pub(crate) mixed_avatar_cadence: bool,
     pub(crate) movement_jitter_percent: u8,
     pub(crate) voice_jitter_percent: u8,
     pub(crate) allow_position_drift: bool,
     pub(crate) additional_avatar_bytes: u8,
+}
+
+impl CadenceOptions {
+    fn interval_for(self, index: usize) -> Duration {
+        match (self.mixed_avatar_cadence, index % 20) {
+            (true, 1) => Duration::from_millis(20),
+            (true, 2) => Duration::from_millis(50),
+            _ => self.movement_interval,
+        }
+    }
 }
 
 pub(crate) fn worker_phase_offset(
@@ -329,7 +340,6 @@ pub(crate) async fn movement_workers(
             // Random phases make deadlines dense. A min-heap preserves those phases while
             // allowing clients added from the console to join the schedule on the next refresh.
             let now = time::Instant::now();
-            let interval_us = cadence.movement_interval.as_micros() as u64;
             let mut deadlines = BinaryHeap::<Reverse<(time::Instant, usize, u64)>>::with_capacity(
                 initial_len.div_ceil(worker_count),
             );
@@ -357,6 +367,7 @@ pub(crate) async fn movement_workers(
                             continue;
                         }
                         let mut cadence_state = cadence_seed(index, 0x4d4f_5645_4d45_4e54);
+                        let interval_us = cadence.interval_for(index).as_micros() as u64;
                         let phase_us = cadence_next(&mut cadence_state) % interval_us.max(1);
                         deadlines.push(Reverse((
                             current + Duration::from_micros(phase_us),
@@ -385,7 +396,7 @@ pub(crate) async fn movement_workers(
                         }
                     }
                     let interval = jittered_duration(
-                        cadence.movement_interval,
+                        cadence.interval_for(index),
                         cadence.movement_jitter_percent,
                         &mut cadence_state,
                     );

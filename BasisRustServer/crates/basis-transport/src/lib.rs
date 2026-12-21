@@ -1,4 +1,6 @@
 mod datagram_batch;
+#[cfg(target_os = "linux")]
+mod multi_send;
 mod pre_auth;
 mod reliable_send;
 #[cfg(test)]
@@ -2714,21 +2716,26 @@ impl TransportHandle {
                 None => self.try_send_many_unreliable_merged_packets(state, packets),
             };
         }
-        let packet_at = |index: usize| -> &T {
-            filtered
-                .as_ref()
-                .map_or(&packets[index], |valid| valid[index])
-        };
+        let mut batch = datagram_batch::DatagramBatch::new(self, state.addr, packet_count);
+        match filtered.as_ref() {
+            Some(valid) => Self::emit_compact(state, valid, |packet| batch.push(packet))?,
+            None => Self::emit_compact(state, packets, |packet| batch.push(packet))?,
+        }
+        batch.finish()
+    }
 
-        if packet_count == 1 {
+    fn emit_compact<T: UnreliablePacket>(
+        state: &PeerState,
+        packets: &[T],
+        mut emit: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if packets.len() == 1 {
             return with_unreliable_send_scratch(|_, single| {
-                write_bare_unreliable_packet(single, state.connection_number, packet_at(0));
-                self.try_send_non_reliable_raw_to(single, state.addr)
-                    .map(usize::from)
+                write_bare_unreliable_packet(single, state.connection_number, &packets[0]);
+                emit(single)
             });
         }
 
-        let mut batch = datagram_batch::DatagramBatch::new(self, state.addr, packet_count);
         let mtu = state.confirmed_mtu.load(Ordering::Relaxed);
         with_unreliable_send_scratch(|current, single| {
             current.clear();
@@ -2738,8 +2745,7 @@ impl TransportHandle {
             current.push(PacketProperty::CompactMerged as u8 | (state.connection_number << 5));
             let mut current_count = 0usize;
 
-            for index in 0..packet_count {
-                let packet = packet_at(index);
+            for packet in packets {
                 let payload = packet.payload();
                 let channel = packet.channel();
                 // The compact tag carries a 6-bit channel. Anything outside that range
@@ -2748,22 +2754,22 @@ impl TransportHandle {
                 let compact_eligible =
                     channel & !COMPACT_CHANNEL_MASK == 0 && payload.len() <= u16::MAX as usize;
                 if !compact_eligible {
-                    self.flush_compact_current(state, current, current_count, &mut batch)?;
+                    Self::flush_compact_current(state, current, current_count, &mut emit)?;
                     current_count = 0;
                     write_bare_unreliable_packet(single, state.connection_number, packet);
-                    batch.push(single)?;
+                    emit(single)?;
                     continue;
                 }
 
                 let framed_len = compact_entry_header_len(payload.len()) + payload.len();
                 if current_count > 0 && current.len() + framed_len > mtu {
-                    self.flush_compact_current(state, current, current_count, &mut batch)?;
+                    Self::flush_compact_current(state, current, current_count, &mut emit)?;
                     current_count = 0;
                 }
 
                 if framed_len + 1 > mtu {
                     write_bare_unreliable_packet(single, state.connection_number, packet);
-                    batch.push(single)?;
+                    emit(single)?;
                     continue;
                 }
 
@@ -2772,8 +2778,7 @@ impl TransportHandle {
                 current_count += 1;
             }
 
-            self.flush_compact_current(state, current, current_count, &mut batch)?;
-            batch.finish()
+            Self::flush_compact_current(state, current, current_count, &mut emit)
         })
     }
 
@@ -2836,11 +2841,10 @@ impl TransportHandle {
     /// single-entry wrapper costs framing bytes and a parse step while
     /// saving nothing. Both forms borrow the accumulator for the synchronous send.
     fn flush_compact_current(
-        &self,
         state: &PeerState,
         current: &mut Vec<u8>,
         current_count: usize,
-        batch: &mut datagram_batch::DatagramBatch,
+        emit: &mut impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         if current_count == 0 {
             return Ok(());
@@ -2860,7 +2864,7 @@ impl TransportHandle {
         } else {
             &current[..]
         };
-        batch.push(packet)?;
+        emit(packet)?;
         current.clear();
         current.push(PacketProperty::CompactMerged as u8 | (state.connection_number << 5));
         Ok(())
@@ -12454,6 +12458,102 @@ mod tests {
         assert_eq!(accepted.peer_id(), 0, "failed accept ID should be reusable");
         assert!(handle.is_current_session(&accepted));
         handle.shutdown();
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn sendmmsg_matches_scalar_bytes_source_port_and_counters_across_sessions() {
+        let (handle, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
+        handle.shutdown();
+        let sender = handle.dedicated_unreliable_sender().unwrap();
+        let mut targets = Vec::new();
+        for id in 0..3 {
+            let socket = UdpSocket::bind(loopback_addr(0)).await.unwrap();
+            let mut peer = test_peer_state(id);
+            Arc::get_mut(&mut peer).unwrap().addr = socket.local_addr().unwrap();
+            handle.peers.insert(id, peer);
+            targets.push((socket, handle.peer_session(id).unwrap()));
+        }
+        let packets = [
+            (channels::VOICE, vec![5; 25], Some((3, 42))),
+            (channels::VOICE_LARGE, vec![7; 290], None),
+        ];
+        let groups = [
+            (&targets[0].1, &packets[..]),
+            (&targets[1].1, &packets[..1]),
+        ];
+        let mut expected = Vec::new();
+        for (index, (session, frames)) in groups.iter().enumerate() {
+            assert_eq!(
+                sender
+                    .try_send_session_many_unreliable_packets(session, frames)
+                    .unwrap(),
+                1
+            );
+            let mut bytes = [0; 1200];
+            let n = time::timeout(Duration::from_secs(1), targets[index].0.recv(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+            expected.push(bytes[..n].to_vec());
+        }
+        let before = sender.stats_snapshot();
+        // Reuse the last ID before the flush. No queued bytes can go to its old address.
+        handle.peers.insert(2, test_peer_state(2));
+        let requests = groups
+            .into_iter()
+            .cycle()
+            .take(34)
+            .chain([(&targets[2].1, &packets[..])]);
+        assert_eq!(sender.try_send_unreliable_groups(requests).unwrap(), 34);
+        for (i, (socket, _)) in targets.iter().take(2).enumerate() {
+            for _ in 0..17 {
+                let mut bytes = [0; 1200];
+                let (n, source) =
+                    time::timeout(Duration::from_secs(1), socket.recv_from(&mut bytes))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(source, handle.local_addr().unwrap());
+                assert_eq!(bytes[..n], expected[i]);
+            }
+        }
+        let stats = sender.stats_snapshot();
+        assert_eq!(stats.raw_packets_sent - before.raw_packets_sent, 34);
+        assert_eq!(
+            stats.raw_bytes_sent - before.raw_bytes_sent,
+            before.raw_bytes_sent * 17
+        );
+        assert!(targets[2].0.try_recv(&mut [0; 1200]).is_err());
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn sendmmsg_fallback_never_replays_a_successful_prefix() {
+        let (handle, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
+        handle.shutdown();
+        let sender = handle.dedicated_unreliable_sender().unwrap();
+        let socket = UdpSocket::bind(loopback_addr(0)).await.unwrap();
+        let mut peer = test_peer_state(0);
+        Arc::get_mut(&mut peer).unwrap().addr = socket.local_addr().unwrap();
+        handle.peers.insert(0, peer);
+        let session = handle.peer_session(0).unwrap();
+        let valid = [(channels::VOICE, Bytes::from_static(b"one"))];
+        // The second datagram cannot fit in any UDP packet. Linux accepts
+        // the prefix, then the ordinary path reports the oversized suffix.
+        let invalid = [(channels::VOICE, Bytes::from(vec![0u8; 65536]))];
+        let result =
+            sender.try_send_unreliable_groups([(&session, &valid[..]), (&session, &invalid[..])]);
+        assert!(result.is_err());
+        let mut bytes = [0; 32];
+        let n = time::timeout(Duration::from_secs(1), socket.recv(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&bytes[2..n], b"one");
+        assert_eq!(sender.stats_snapshot().raw_packets_sent, 1);
+        assert_eq!(sender.stats_snapshot().raw_bytes_sent, n as u64);
+        assert!(socket.try_recv(&mut bytes).is_err());
     }
 
     #[tokio::test]

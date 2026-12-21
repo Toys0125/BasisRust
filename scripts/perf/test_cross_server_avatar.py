@@ -35,8 +35,8 @@ class ReadinessTests(unittest.TestCase):
         path = pathlib.Path('/capture')
         flags = mixed_client_options(args, path, path / 'observe-start.marker')
         self.assertEqual(flags, ['--additional-avatar-bytes', '128', '--scene-data-bytes', '128',
-            '--scene-data-interval-ms', '50', '--observe-scene-csv', '/capture/scene.csv',
-            '--scene-start-file', '/capture/observe-start.marker'])
+            '--scene-data-interval-ms', '50', '--observe-scene-csv', str(path / 'scene.csv'),
+            '--scene-start-file', str(path / 'observe-start.marker')])
 
 
 class AnalysisTests(unittest.TestCase):

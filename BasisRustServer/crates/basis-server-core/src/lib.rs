@@ -992,7 +992,7 @@ impl ServerState {
             );
         }
         format!(
-            "Server is running and healthy\nPlayers: {}\nReliable: pending={} queued={} window_fills={} retransmits={} dispatch_passes={} peers_visited={} acks_in={} acks_released={} acks_unknown_chan={} window_stalls={}\nApp messages: inbound={} outbound={} protocol_errors={}\nAvatar input: received={} coalesced={} rejected={} processed={}\nRaw UDP: packets_in={} packets_out={} bytes_in={} bytes_out={} would_block={}\nAvatar sync: inbound_updates={} outbound_messages={} outbound_logical_avatar_sends={} outbound_batches={} active_states={} pending_updates={} receiver_slices={}\nAvatar timing: ticks={} avg_tick_us={} smooth_tick_us={} avg_build_us={} avg_flush_us={} max_tick_us={} receiver_cycle_ms={} cycle_budget_ms={} tick_budget_ms={}",
+            "Server is running and healthy\nPlayers: {}\nReliable: pending={} queued={} window_fills={} retransmits={} dispatch_passes={} peers_visited={} acks_in={} acks_released={} acks_unknown_chan={} window_stalls={}\nApp messages: inbound={} outbound={} protocol_errors={}\nAvatar input: received={} coalesced={} rejected={} processed={}\nRaw UDP: packets_in={} packets_out={} bytes_in={} bytes_out={} would_block={}\nAvatar sync: inbound_updates={} outbound_messages={} outbound_logical_avatar_sends={} outbound_batches={} active_states={} pending_updates={} receiver_slices={} pending_replacements={} pending_buffered={}\nAvatar timing: ticks={} avg_tick_us={} smooth_tick_us={} avg_build_us={} avg_flush_us={} max_tick_us={} receiver_cycle_ms={} cycle_budget_ms={} tick_budget_ms={} tick_period_ms={}",
             players,
             self.transport.pending_reliable_count(),
             self.transport.queued_reliable_count(),
@@ -1023,6 +1023,8 @@ impl ServerState {
             avatar.active_states,
             avatar.pending_updates,
             avatar.slice_count,
+            avatar.pending_replacements,
+            avatar.pending_buffered,
             avatar.tick_count,
             avatar.avg_tick_micros,
             avatar.smoothed_tick_micros,
@@ -1038,6 +1040,7 @@ impl ServerState {
             avatar.receiver_cycle_micros / 1000,
             avatar.receiver_cycle_budget_micros / 1000,
             avatar.tick_budget_micros / 1000,
+            avatar.tick_period_ms,
         )
     }
 
@@ -7435,6 +7438,30 @@ mod tests {
             identity_challenge_ttl(usize::MAX, i32::MAX),
             Duration::from_secs(60)
         );
+    }
+
+    #[tokio::test]
+    async fn verbose_status_reports_avatar_pacing_only_with_extended_metrics() {
+        let config = ServerConfig {
+            has_file_support: false,
+            use_auth: false,
+            set_port: 0,
+            override_auto_discovery_of_ipv: true,
+            ipv4_address: "127.0.0.1".into(),
+            health_include_extended_metrics: true,
+            ..ServerConfig::default()
+        };
+        let (server, _shutdown_tx) = ServerState::start(config, &std::env::temp_dir())
+            .await
+            .unwrap();
+        let status = server.status_text_with_detail(true);
+        assert!(status.contains("tick_period_ms=4"));
+        assert!(status.contains("pending_replacements=0 pending_buffered=0"));
+        server.config.write().health_include_extended_metrics = false;
+        assert!(!server
+            .status_text_with_detail(true)
+            .contains("tick_period_ms="));
+        server.shutdown().await.unwrap();
     }
 
     #[test]
