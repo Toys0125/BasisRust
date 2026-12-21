@@ -172,6 +172,7 @@ fn should_relay_voice_to_recipient(shout: bool, is_offloaded: impl FnOnce() -> b
     shout || !is_offloaded()
 }
 
+#[cfg(test)]
 fn admit_upload(
     peers: &DashMap<PeerId, ConnectedPeer>,
     budget: &upload_budget::UploadBudget,
@@ -193,6 +194,7 @@ fn admit_upload(
 pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> {
     let voice = Arc::new(VoiceInbox::default());
     let avatars = Arc::new(Mutex::new(HashMap::<PeerId, AvatarPending>::new()));
+    let avatar_wake = Arc::new(parking_lot::Condvar::new());
     let logical_processors = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -207,85 +209,97 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
         .collect::<Vec<_>>();
     let mut threads = Vec::new();
     // Retain partially started threads in the lifecycle owner if a later spawn fails.
-    let started =
-        (|| -> Result<()> {
-            for (index, lane) in lanes.iter().enumerate() {
-                let lane = lane.clone();
-                let state = state.clone();
-                let sender = state.transport.dedicated_unreliable_sender()?;
-                threads.push(
-                    thread::Builder::new()
-                        .name(format!("BSR-VoiceSend-{index}"))
-                        .spawn(move || {
-                            send_loop(&state, &sender, &lane, index);
-                        })?,
-                );
-            }
-            let coordinator_state = state.clone();
-            let coordinator_voice = voice.clone();
-            threads.push(thread::Builder::new().name("BSR-VoiceBatch".into()).spawn(
-                move || {
-                    voice_loop(&coordinator_state, &coordinator_voice, &lanes);
-                },
-            )?);
-            let avatar_state = state.clone();
-            let avatar_input = avatars.clone();
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
+    let started = (|| -> Result<()> {
+        for (index, lane) in lanes.iter().enumerate() {
+            let lane = lane.clone();
+            let state = state.clone();
+            let sender = state.transport.dedicated_unreliable_sender()?;
             threads.push(
                 thread::Builder::new()
-                    .name("BSR-AvatarInput".into())
+                    .name(format!("BSR-VoiceSend-{index}"))
                     .spawn(move || {
-                        let mut batch = HashMap::new();
-                        while !avatar_state.shutdown.load(Ordering::Relaxed) {
-                            avatar_state.avatar_sync.poll_memory_reclaim();
-                            std::mem::swap(&mut batch, &mut *avatar_input.lock());
-                            for (peer, pending) in batch.drain() {
-                                for input in pending.into_inputs() {
-                                    let Some(_lease) = input.session.try_read_lease() else {
-                                        avatar_state
-                                            .statistics
-                                            .avatar_rejected
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        continue;
-                                    };
-                                    if !avatar_state.transport.is_current_session(&input.session)
-                                        || !avatar_state.authenticated_peers.contains_key(&peer)
-                                    {
-                                        avatar_state
-                                            .statistics
-                                            .avatar_rejected
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        continue;
-                                    }
-                                    if let Err(error) = runtime.block_on(handle_message(
-                                        &avatar_state,
-                                        peer,
-                                        Some(&input.session),
-                                        input.channel,
-                                        input.delivery,
-                                        input.payload,
-                                        false,
-                                        true,
-                                        true,
-                                    )) {
-                                        // Handled avatar rejections return Ok; only
-                                        // failures escaping processing reach this path.
-                                        avatar_state
-                                            .statistics
-                                            .avatar_rejected
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        warn!("avatar input failed: {error:#}");
-                                    }
-                                }
-                            }
-                            thread::sleep(Duration::from_millis(1));
-                        }
+                        send_loop(&state, &sender, &lane, index);
                     })?,
             );
-            Ok(())
-        })();
+        }
+        let coordinator_state = state.clone();
+        let coordinator_voice = voice.clone();
+        threads.push(
+            thread::Builder::new()
+                .name("BSR-VoiceBatch".into())
+                .spawn(move || {
+                    voice_loop(&coordinator_state, &coordinator_voice, &lanes);
+                })?,
+        );
+        let avatar_state = state.clone();
+        let avatar_input = avatars.clone();
+        let avatar_input_wake = avatar_wake.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        threads.push(
+            thread::Builder::new()
+                .name("BSR-AvatarInput".into())
+                .spawn(move || {
+                    let mut batch = HashMap::new();
+                    while !avatar_state.shutdown.load(Ordering::Relaxed) {
+                        avatar_state.avatar_sync.poll_memory_reclaim();
+                        {
+                            let mut pending = avatar_input.lock();
+                            if pending.is_empty() {
+                                avatar_input_wake.wait_for(&mut pending, Duration::from_millis(50));
+                            }
+                            std::mem::swap(&mut batch, &mut *pending);
+                        }
+                        if batch.is_empty() {
+                            continue;
+                        }
+                        for (peer, pending) in batch.drain() {
+                            for input in pending.into_inputs() {
+                                let Some(_lease) = input.session.try_read_lease() else {
+                                    avatar_state
+                                        .statistics
+                                        .avatar_rejected
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                };
+                                if !avatar_state.transport.is_current_session(&input.session)
+                                    || !avatar_state.authenticated_peers.contains_key(&peer)
+                                {
+                                    avatar_state
+                                        .statistics
+                                        .avatar_rejected
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                if let Err(error) = runtime.block_on(handle_message(
+                                    &avatar_state,
+                                    peer,
+                                    Some(&input.session),
+                                    input.channel,
+                                    input.delivery,
+                                    input.payload,
+                                    false,
+                                    true,
+                                    true,
+                                )) {
+                                    // Handled avatar rejections return Ok; only
+                                    // failures escaping processing reach this path.
+                                    avatar_state
+                                        .statistics
+                                        .avatar_rejected
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    warn!("avatar input failed: {error:#}");
+                                }
+                            }
+                        }
+                        // Batch brief arrival bursts rather than futex-waking on every datagram.
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                })?,
+        );
+        Ok(())
+    })();
     if let Err(error) = started {
         state.realtime_threads.lock().extend(threads);
         return Err(error);
@@ -325,9 +339,13 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
                 statistics.avatar_received.fetch_add(1, Ordering::Relaxed);
             }
             // Do not allocate queues for unauthenticated senders.
-            if !authenticated.contains_key(peer)
-                || (is_voice && (payload.is_empty() || payload.len() > MAX_VOICE_PAYLOAD))
-            {
+            let Some(upload_bucket) = authenticated.get(peer).and_then(|connected| {
+                connected
+                    .session
+                    .as_ref()
+                    .filter(|current| current.same_connection(&session))
+                    .map(|_| connected.upload_bucket.clone())
+            }) else {
                 if is_voice {
                     statistics.voice_rejected.fetch_add(1, Ordering::Relaxed);
                 }
@@ -335,15 +353,12 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
                     statistics.avatar_rejected.fetch_add(1, Ordering::Relaxed);
                 }
                 return true;
+            };
+            if is_voice && (payload.is_empty() || payload.len() > MAX_VOICE_PAYLOAD) {
+                statistics.voice_rejected.fetch_add(1, Ordering::Relaxed);
+                return true;
             }
-            if !admit_upload(
-                &authenticated,
-                &upload_budget,
-                *peer,
-                &session,
-                payload.len(),
-                *delivery,
-            ) {
+            if !upload_budget.admit(&upload_bucket, payload.len(), *delivery) {
                 if is_avatar_input(event) {
                     statistics.avatar_rejected.fetch_add(1, Ordering::Relaxed);
                 }
@@ -373,9 +388,14 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
                 voice.push(*peer, input);
             } else {
                 let mut avatars = avatars.lock();
+                let was_empty = avatars.is_empty();
                 let mut input = input;
                 input.arrival_order = input_arrival_order.fetch_add(1, Ordering::Relaxed);
                 let (coalesced, rejected) = avatars.entry(*peer).or_default().push(input);
+                drop(avatars);
+                if was_empty {
+                    avatar_wake.notify_one();
+                }
                 statistics
                     .avatar_coalesced
                     .fetch_add(coalesced, Ordering::Relaxed);

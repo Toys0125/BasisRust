@@ -156,7 +156,7 @@ pub(super) fn record_pending_reliable_at_generation(
     if let Some(stats) = stats.filter(|stats| stats.extended_enabled.load(Ordering::Relaxed)) {
         stats.reliable_window_fills.fetch_add(1, Ordering::Relaxed);
     }
-    state.reliable_active.store(true, Ordering::Release);
+    state.mark_reliable_active();
     true
 }
 
@@ -322,6 +322,6 @@ fn enqueue_reliable_batch_fenced(
     state
         .admitted_generation
         .store(completion_generation, Ordering::Release);
-    state.reliable_active.store(true, Ordering::Release);
+    state.mark_reliable_active();
     Some(completion_generation)
 }

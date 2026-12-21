@@ -242,7 +242,6 @@ pub const LITENETLIB_FRAGMENTED_HEADER_SIZE: usize =
     LITENETLIB_CHANNELED_HEADER_SIZE + LITENETLIB_FRAGMENT_HEADER_SIZE;
 pub const RELIABLE_FRAGMENT_PAYLOAD_SIZE: usize =
     LITENETLIB_INITIAL_MTU - LITENETLIB_FRAGMENTED_HEADER_SIZE;
-const DEFAULT_MAX_RECEIVE_WORKERS: usize = 8;
 
 /// Reliable window refill cadence. This is the throughput ceiling: a peer can move at most
 /// `DEFAULT_WINDOW_SIZE` messages per channel per pass, so the aggregate reliable rate is
@@ -616,6 +615,20 @@ impl TransportStats {
     }
 }
 
+#[derive(Debug, Default)]
+struct ReliableDispatchWake {
+    dirty: AtomicBool,
+    notify: Notify,
+}
+
+impl ReliableDispatchWake {
+    #[inline]
+    fn wake(&self) {
+        self.dirty.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+}
+
 #[derive(Debug)]
 struct PeerState {
     id: PeerId,
@@ -666,6 +679,7 @@ struct PeerState {
     /// Set whenever this peer has queued payloads, in-flight packets, or dirty ACKs. The
     /// dispatch loop skips peers without it, so a settled server stops paying per-peer polling cost.
     reliable_active: AtomicBool,
+    dispatch_wake: Arc<ReliableDispatchWake>,
     confirmed_mtu: AtomicUsize,
     mtu_probe: parking_lot::Mutex<MtuProbeState>,
 }
@@ -673,6 +687,7 @@ struct PeerState {
 #[derive(Debug, Default)]
 struct SessionReadGate {
     state: parking_lot::Mutex<SessionReadGateState>,
+    closed: AtomicBool,
     drained: Notify,
     ordered_cleanup_pending: AtomicBool,
     ordered_callback_active: AtomicBool,
@@ -727,6 +742,7 @@ impl SessionReadGate {
         let drained = {
             let mut gate = self.state.lock();
             gate.closed = true;
+            self.closed.store(true, Ordering::Release);
             gate.readers == 0
         };
         if drained {
@@ -735,13 +751,14 @@ impl SessionReadGate {
     }
 
     fn is_closed(&self) -> bool {
-        self.state.lock().closed
+        self.closed.load(Ordering::Acquire)
     }
 
     fn close_and_claim_cleanup(&self) -> bool {
         let drained = {
             let mut gate = self.state.lock();
             gate.closed = true;
+            self.closed.store(true, Ordering::Release);
             if gate.cleanup_claimed {
                 return false;
             }
@@ -876,6 +893,18 @@ fn try_send_mtu_probe(
 }
 
 impl PeerState {
+    #[inline]
+    pub(crate) fn mark_reliable_active(&self) {
+        self.reliable_active.store(true, Ordering::Release);
+        self.dispatch_wake.wake();
+    }
+
+    #[inline]
+    fn mark_ordered_reorder_active(&self) {
+        self.ordered_reorder_active.store(true, Ordering::Release);
+        self.dispatch_wake.wake();
+    }
+
     fn total_pending(&self) -> usize {
         self.pending_total.load(Ordering::Relaxed)
     }
@@ -1564,7 +1593,8 @@ pub struct TransportHandle {
     initial_mtu: usize,
     fixed_mtu: bool,
     discover_mtu: bool,
-    socket: Arc<UdpSocket>,
+    raw_socket: Arc<std::net::UdpSocket>,
+    socket: Option<Arc<UdpSocket>>,
     synchronous_sender: Option<Arc<std::net::UdpSocket>>,
     peers: Arc<DashMap<PeerId, Arc<PeerState>>>,
     by_addr: Arc<DashMap<SocketAddr, PeerId>>,
@@ -1577,6 +1607,8 @@ pub struct TransportHandle {
     reusable_peer_ids: Arc<parking_lot::Mutex<VecDeque<PeerId>>>,
     retired_peer_ids: Arc<parking_lot::Mutex<HashSet<PeerId>>>,
     shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+    reliable_dispatch_wake: Arc<ReliableDispatchWake>,
     stats: Arc<TransportStats>,
     reorder_budget: Arc<ReorderBudget>,
     realtime_handler: Arc<parking_lot::RwLock<Option<Arc<RealtimeHandler>>>>,
@@ -1720,7 +1752,21 @@ impl TransportHandle {
         config
             .validate_transport()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-        let socket = Arc::new(bind_udp_socket(addr)?);
+        #[cfg(target_os = "linux")]
+        let use_blocking_recv_thread = receive_workers == 1;
+        #[cfg(not(target_os = "linux"))]
+        let use_blocking_recv_thread = false;
+
+        let std_socket = bind_std_udp_socket(addr, !use_blocking_recv_thread)?;
+        let (raw_socket, socket) = if use_blocking_recv_thread {
+            let _ = std_socket.set_read_timeout(Some(Duration::from_millis(50)));
+            (Arc::new(std_socket), None)
+        } else {
+            let cloned: std::net::UdpSocket =
+                socket2::SockRef::from(&std_socket).try_clone()?.into();
+            let async_socket = Arc::new(UdpSocket::from_std(std_socket)?);
+            (Arc::new(cloned), Some(async_socket))
+        };
         let (tx, rx) = mpsc::channel(event_capacity);
         let handle = Self {
             ping_interval: Duration::from_millis(config.ping_interval as u64),
@@ -1732,7 +1778,8 @@ impl TransportHandle {
             },
             fixed_mtu: config.mtu_override > 0,
             discover_mtu: config.mtu_discovery && config.mtu_override == 0,
-            socket: socket.clone(),
+            raw_socket: raw_socket.clone(),
+            socket,
             synchronous_sender: None,
             peers: Arc::new(DashMap::new()),
             by_addr: Arc::new(DashMap::new()),
@@ -1745,6 +1792,8 @@ impl TransportHandle {
             reusable_peer_ids: Arc::new(parking_lot::Mutex::new(VecDeque::new())),
             retired_peer_ids: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown_notify: Arc::new(Notify::new()),
+            reliable_dispatch_wake: Arc::new(ReliableDispatchWake::default()),
             stats: Arc::new(TransportStats::new(
                 enable_statistics,
                 enable_extended_statistics,
@@ -1766,8 +1815,32 @@ impl TransportHandle {
             #[cfg(test)]
             test_stale_connection_count: Arc::new(AtomicUsize::new(0)),
         };
-        for _ in 0..receive_workers {
-            tokio::spawn(read_loop(handle.clone(), tx.clone()));
+        #[cfg(target_os = "linux")]
+        if use_blocking_recv_thread {
+            let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _guard = drop_tx;
+                std::future::pending::<()>().await;
+            });
+            let rt_handle = tokio::runtime::Handle::current();
+            let recv_handle = handle.clone();
+            let recv_tx = tx.clone();
+            std::thread::Builder::new()
+                .name("BSR-UdpRecv".into())
+                .spawn(move || {
+                    blocking_read_thread(recv_handle, recv_tx, raw_socket, rt_handle, drop_rx);
+                })?;
+        } else {
+            for _ in 0..receive_workers {
+                tokio::spawn(read_loop(handle.clone(), tx.clone()));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = use_blocking_recv_thread;
+            for _ in 0..receive_workers {
+                tokio::spawn(read_loop(handle.clone(), tx.clone()));
+            }
         }
         tokio::spawn(timeout_loop(handle.clone(), tx.clone()));
         tokio::spawn(reliable_dispatch_loop(handle.clone(), tx.clone()));
@@ -1776,7 +1849,7 @@ impl TransportHandle {
     }
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.socket.local_addr()
+        self.raw_socket.local_addr()
     }
 
     pub fn set_realtime_handler(&self, handler: Option<Arc<RealtimeHandler>>) {
@@ -1824,12 +1897,19 @@ impl TransportHandle {
     /// A nonblocking send handle for a dedicated OS thread. It retains the server's
     /// bound address and shared peer/statistics state, without reactor readiness checks.
     pub fn dedicated_unreliable_sender(&self) -> std::io::Result<Self> {
-        let socket: std::net::UdpSocket = socket2::SockRef::from(self.socket.as_ref())
-            .try_clone()?
-            .into();
-        socket.set_nonblocking(true)?;
         let mut handle = self.clone();
-        handle.synchronous_sender = Some(Arc::new(socket));
+        #[cfg(target_os = "linux")]
+        {
+            handle.synchronous_sender = Some(Arc::clone(&self.raw_socket));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let socket: std::net::UdpSocket = socket2::SockRef::from(self.raw_socket.as_ref())
+                .try_clone()?
+                .into();
+            socket.set_nonblocking(true)?;
+            handle.synchronous_sender = Some(Arc::new(socket));
+        }
         Ok(handle)
     }
 
@@ -2022,6 +2102,8 @@ impl TransportHandle {
     pub fn shutdown(&self) {
         self.set_realtime_handler(None);
         self.shutdown.store(true, Ordering::SeqCst);
+        self.shutdown_notify.notify_waiters();
+        self.reliable_dispatch_wake.wake();
         let peers: Vec<Arc<PeerState>> = self
             .peers
             .iter()
@@ -2221,8 +2303,27 @@ impl TransportHandle {
         }
     }
 
+    #[cfg(test)]
+    async fn wait_writable(&self) {
+        if let Some(socket) = &self.socket {
+            socket.writable().await.unwrap();
+        }
+    }
+
     async fn send_raw_to(&self, bytes: &[u8], addr: SocketAddr) -> Result<usize> {
-        let sent = self.socket.send_to(bytes, addr).await?;
+        let sent = if let Some(socket) = &self.socket {
+            socket.send_to(bytes, addr).await?
+        } else {
+            loop {
+                match send_raw_dontwait(&self.raw_socket, bytes, addr) {
+                    Ok(sent) => break sent,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        };
         if self.statistics_enabled() {
             self.stats.raw_packets_sent.fetch_add(1, Ordering::Relaxed);
             self.stats
@@ -2242,9 +2343,10 @@ impl TransportHandle {
             }
             return Ok(false);
         }
-        let result = match &self.synchronous_sender {
-            Some(socket) => socket.send_to(bytes, addr),
-            None => self.socket.try_send_to(bytes, addr),
+        let result = match (&self.synchronous_sender, &self.socket) {
+            (Some(socket), _) => send_raw_dontwait(socket, bytes, addr),
+            (None, Some(socket)) => socket.try_send_to(bytes, addr),
+            (None, None) => send_raw_dontwait(&self.raw_socket, bytes, addr),
         };
         match result {
             Ok(sent) => {
@@ -2386,6 +2488,7 @@ impl TransportHandle {
                 queued_reliable_packets: AtomicUsize::new(0),
                 outgoing_acks: parking_lot::Mutex::new(HashMap::new()),
                 reliable_active: AtomicBool::new(false),
+                dispatch_wake: Arc::clone(&self.reliable_dispatch_wake),
                 confirmed_mtu: AtomicUsize::new(self.initial_mtu),
                 mtu_probe: parking_lot::Mutex::new(MtuProbeState::new(Instant::now())),
             });
@@ -2716,7 +2819,21 @@ impl TransportHandle {
                 None => self.try_send_many_unreliable_merged_packets(state, packets),
             };
         }
-        let mut batch = datagram_batch::DatagramBatch::new(self, state.addr, packet_count);
+        let mtu = state.confirmed_mtu.load(Ordering::Relaxed);
+        let gso_packets = if packet_count >= 16 {
+            let total_bytes: usize = match filtered.as_ref() {
+                Some(valid) => valid.iter().map(|p| p.payload().len()).sum(),
+                None => packets.iter().map(|p| p.payload().len()).sum(),
+            };
+            if total_bytes >= mtu.saturating_mul(4) {
+                packet_count
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let mut batch = datagram_batch::DatagramBatch::new(self, state.addr, gso_packets);
         match filtered.as_ref() {
             Some(valid) => Self::emit_compact(state, valid, |packet| batch.push(packet))?,
             None => Self::emit_compact(state, packets, |packet| batch.push(packet))?,
@@ -3428,7 +3545,26 @@ fn build_send_datagrams(
     }
 }
 
-fn bind_udp_socket(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+fn send_raw_dontwait(
+    socket: &std::net::UdpSocket,
+    bytes: &[u8],
+    addr: SocketAddr,
+) -> std::io::Result<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::net::{addr::SocketAddrArg, sendto, SendFlags};
+        sendto(socket, bytes, SendFlags::DONTWAIT, &addr.as_any()).map_err(std::io::Error::from)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        socket.send_to(bytes, addr)
+    }
+}
+
+fn bind_std_udp_socket(
+    addr: SocketAddr,
+    nonblocking: bool,
+) -> std::io::Result<std::net::UdpSocket> {
     let domain = match addr {
         SocketAddr::V4(_) => Domain::IPV4,
         SocketAddr::V6(_) => Domain::IPV6,
@@ -3440,9 +3576,9 @@ fn bind_udp_socket(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     let _ = socket.set_recv_buffer_size(SOCKET_BUFFER_SIZE);
     let _ = socket.set_send_buffer_size(SOCKET_BUFFER_SIZE);
     let _ = socket.set_ttl(SOCKET_TTL);
-    socket.set_nonblocking(true)?;
+    socket.set_nonblocking(nonblocking)?;
     socket.bind(&addr.into())?;
-    UdpSocket::from_std(socket.into())
+    Ok(socket.into())
 }
 
 fn udp_receive_worker_count() -> usize {
@@ -3451,16 +3587,22 @@ fn udp_receive_worker_count() -> usize {
             return parsed.clamp(1, 64);
         }
     }
-    std::thread::available_parallelism()
-        .map(|n| n.get().saturating_sub(1).max(1))
-        .unwrap_or(1)
-        .min(DEFAULT_MAX_RECEIVE_WORKERS)
+    // One receive task drains ready datagrams in batches from the single bound
+    // UDP socket, avoiding multi-worker Tokio epoll wakeup storms on the same fd.
+    1
 }
 
-async fn read_loop(handle: TransportHandle, tx: mpsc::Sender<ServerEvent>) {
+#[cfg(target_os = "linux")]
+fn blocking_read_thread(
+    handle: TransportHandle,
+    tx: mpsc::Sender<ServerEvent>,
+    raw_socket: Arc<std::net::UdpSocket>,
+    rt_handle: tokio::runtime::Handle,
+    mut drop_rx: tokio::sync::oneshot::Receiver<()>,
+) {
     let mut buf = vec![0u8; 64 * 1024];
     while !handle.shutdown.load(Ordering::Relaxed) {
-        match handle.socket.recv_from(&mut buf).await {
+        match raw_socket.recv_from(&mut buf) {
             Ok((len, remote_addr)) => {
                 if handle.statistics_enabled() {
                     handle
@@ -3472,11 +3614,142 @@ async fn read_loop(handle: TransportHandle, tx: mpsc::Sender<ServerEvent>) {
                         .raw_bytes_received
                         .fetch_add(len as u64, Ordering::Relaxed);
                 }
-                if let Err(err) = process_packet(&handle, &tx, remote_addr, &buf[..len]).await {
-                    warn!("transport packet processing failed: {err}");
+                if !try_process_realtime_unreliable_sync(
+                    &handle,
+                    &tx,
+                    &rt_handle,
+                    remote_addr,
+                    &mut buf[..len],
+                ) {
+                    if let Err(err) = rt_handle.block_on(process_packet_in_place(
+                        &handle,
+                        &tx,
+                        remote_addr,
+                        &mut buf[..len],
+                    )) {
+                        warn!("transport packet processing failed: {err}");
+                    }
                 }
             }
-            Err(err) => cold_recv_error(&tx, err).await,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if matches!(
+                    drop_rx.try_recv(),
+                    Ok(()) | Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+                ) {
+                    break;
+                }
+            }
+            Err(err) => {
+                rt_handle.block_on(cold_recv_error(&tx, err));
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn try_process_realtime_unreliable_sync(
+    handle: &TransportHandle,
+    tx: &mpsc::Sender<ServerEvent>,
+    rt_handle: &tokio::runtime::Handle,
+    remote_addr: SocketAddr,
+    bytes: &mut [u8],
+) -> bool {
+    let Some(header) = bytes.first().copied() else {
+        return true;
+    };
+    let property = PacketProperty::from_byte(header);
+    if !matches!(
+        property,
+        Some(PacketProperty::Unreliable | PacketProperty::Pong)
+    ) || server_info_payload(bytes).is_some()
+    {
+        return false;
+    }
+    let connection_number = (header & 0x60) >> 5;
+    let Some(peer_id) = handle.by_addr.get(&remote_addr).map(|peer| *peer) else {
+        return true;
+    };
+    let Some(peer) = handle.peers.get(&peer_id).map(|peer| peer.clone()) else {
+        return true;
+    };
+    if !matches_connection(handle, &peer, connection_number) {
+        return true;
+    }
+    let Some(opened) = peer.inbound_seal.lock().open_in_place(bytes) else {
+        return true;
+    };
+    if property == Some(PacketProperty::Pong) {
+        if is_valid_pong(opened) {
+            *peer.last_seen.lock() = Instant::now();
+        }
+        return true;
+    }
+    let Some(frame) = parse_message_packet(PacketProperty::Unreliable, opened) else {
+        return true;
+    };
+    *peer.last_seen.lock() = Instant::now();
+    let event = ServerEvent::Message {
+        peer: peer.id,
+        session: PeerSession {
+            peer: peer.id,
+            state: peer.clone(),
+        },
+        channel: frame.channel,
+        delivery: DeliveryMethod::Unreliable,
+        payload: Bytes::copy_from_slice(frame.payload),
+    };
+    if !handle.route_realtime(&event, &peer) && handle.is_current_peer_state(peer.id, &peer) {
+        let _ = rt_handle.block_on(enqueue_lossy_event(tx, event));
+    }
+    true
+}
+
+async fn read_loop(handle: TransportHandle, tx: mpsc::Sender<ServerEvent>) {
+    let Some(socket) = handle.socket.as_ref() else {
+        return;
+    };
+    const MAX_RECV_BURST: usize = 32;
+    let mut buf = vec![0u8; 64 * 1024];
+    while !handle.shutdown.load(Ordering::Relaxed) {
+        if let Err(err) = socket.readable().await {
+            cold_recv_error(&tx, err).await;
+            continue;
+        }
+        for _ in 0..MAX_RECV_BURST {
+            if handle.shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            match socket.try_recv_from(&mut buf) {
+                Ok((len, remote_addr)) => {
+                    if handle.statistics_enabled() {
+                        handle
+                            .stats
+                            .raw_packets_received
+                            .fetch_add(1, Ordering::Relaxed);
+                        handle
+                            .stats
+                            .raw_bytes_received
+                            .fetch_add(len as u64, Ordering::Relaxed);
+                    }
+                    if let Err(err) =
+                        process_packet_in_place(&handle, &tx, remote_addr, &mut buf[..len]).await
+                    {
+                        warn!("transport packet processing failed: {err}");
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => {
+                    cold_recv_error(&tx, err).await;
+                    break;
+                }
+            }
         }
     }
 }
@@ -3493,11 +3766,22 @@ async fn cold_recv_error(tx: &mpsc::Sender<ServerEvent>, err: std::io::Error) {
     let _ = tx.try_send(ServerEvent::NetworkError(err.to_string()));
 }
 
+#[cfg(test)]
 async fn process_packet(
     handle: &TransportHandle,
     tx: &mpsc::Sender<ServerEvent>,
     remote_addr: SocketAddr,
     bytes: &[u8],
+) -> Result<()> {
+    let mut owned = bytes.to_vec();
+    process_packet_in_place(handle, tx, remote_addr, &mut owned).await
+}
+
+async fn process_packet_in_place(
+    handle: &TransportHandle,
+    tx: &mpsc::Sender<ServerEvent>,
+    remote_addr: SocketAddr,
+    bytes: &mut [u8],
 ) -> Result<()> {
     if dispatch_server_info(handle, tx, remote_addr, bytes).await? {
         return Ok(());
@@ -3527,8 +3811,8 @@ async fn process_packet(
     };
 
     let opened = match active_peer.as_ref() {
-        Some(peer) => peer.inbound_seal.lock().open(bytes),
-        None => Some(std::borrow::Cow::Borrowed(bytes)),
+        Some(peer) => peer.inbound_seal.lock().open_in_place(bytes),
+        None => Some(&*bytes),
     };
     let Some(bytes) = opened else { return Ok(()) };
     match (property, active_peer.as_ref()) {
@@ -4228,7 +4512,7 @@ fn admit_reliable_ordered(
                                                 _budgets: budgets,
                                             },
                                         );
-                                        peer.ordered_reorder_active.store(true, Ordering::Release);
+                                        peer.mark_ordered_reorder_active();
                                         queue_ack(peer, channel_id, sequence);
                                     },
                                 )
@@ -4263,7 +4547,7 @@ fn admit_reliable_ordered(
                                         _budgets: budgets,
                                     },
                                 );
-                                peer.ordered_reorder_active.store(true, Ordering::Release);
+                                peer.mark_ordered_reorder_active();
                                 queue_ack(peer, channel_id, sequence);
                             },
                         )
@@ -4357,7 +4641,7 @@ fn admit_reliable_ordered(
                             _budgets: vec![budget],
                         },
                     );
-                    peer.ordered_reorder_active.store(true, Ordering::Release);
+                    peer.mark_ordered_reorder_active();
                     queue_ack(peer, channel_id, sequence);
                 },
             )
@@ -4654,7 +4938,7 @@ fn drain_ordered_state<'a>(
                             _budgets: budgets,
                         },
                     );
-                    peer.ordered_reorder_active.store(true, Ordering::Release);
+                    peer.mark_ordered_reorder_active();
                 }
                 return Err(TransportError::EventChannelClosed);
             }
@@ -5409,7 +5693,7 @@ fn queue_ack(peer: &PeerState, channel_id: u8, sequence: u16) {
         *byte |= 1 << (index % 8);
     }
     ack.dirty = true;
-    peer.reliable_active.store(true, Ordering::Release);
+    peer.mark_reliable_active();
 }
 
 /// Record the newest valid inbound ReliableSequenced packet and return the sequence the C#
@@ -5891,8 +6175,36 @@ async fn reliable_dispatch_loop(handle: TransportHandle, tx: mpsc::Sender<Server
     let mut peers: Vec<(PeerId, Arc<PeerState>)> = Vec::new();
     let mut built_acks: Vec<Vec<u8>> = Vec::new();
     let mut newly_queued: Vec<(u8, OutgoingReliable)> = Vec::new();
+    let mut active_last_pass = true;
     while !handle.shutdown.load(Ordering::Relaxed) {
-        tick.tick().await;
+        if active_last_pass
+            || handle
+                .reliable_dispatch_wake
+                .dirty
+                .swap(false, Ordering::AcqRel)
+        {
+            tick.tick().await;
+        } else {
+            let notified = handle.reliable_dispatch_wake.notify.notified();
+            if handle
+                .reliable_dispatch_wake
+                .dirty
+                .swap(false, Ordering::AcqRel)
+            {
+                tick.reset();
+            } else {
+                tokio::select! {
+                    _ = notified => {
+                        handle.reliable_dispatch_wake.dirty.store(false, Ordering::Release);
+                        tick.reset();
+                    }
+                    _ = time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        }
+        if handle.shutdown.load(Ordering::Relaxed) {
+            break;
+        }
         if handle.extended_statistics_enabled() {
             handle
                 .stats
@@ -5903,6 +6215,7 @@ async fn reliable_dispatch_loop(handle: TransportHandle, tx: mpsc::Sender<Server
         // Do not retain DashMap references while invoking realtime callbacks or looking the
         // peer up again: a pending removal writer could otherwise deadlock on the same shard.
         snapshot_active_peers(&handle.peers, &mut peers);
+        active_last_pass = !peers.is_empty();
         for (peer_id, peer_state) in peers.iter() {
             let peer_id = *peer_id;
             if peer_state.ordered_reorder_active.load(Ordering::Acquire) {
@@ -6331,11 +6644,14 @@ impl MergedDatagramBuilder {
         self.seal_datagram();
         if !self.datagrams.is_empty() {
             append_pending_datagrams(peer, self.datagrams.drain(..));
-            peer.reliable_active.store(true, Ordering::Release);
         }
-        peer_send_turn(peer, |datagram| {
+        let sent_all = peer_send_turn(peer, |datagram| {
             handle.try_send_raw_to(&datagram.bytes, addr)
-        })
+        });
+        if !sent_all {
+            peer.mark_reliable_active();
+        }
+        sent_all
     }
 
     #[cfg(test)]
@@ -6717,7 +7033,7 @@ mod tests {
         let (handle, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
         let receiver = UdpSocket::bind(loopback_addr(0)).await.unwrap();
         let addr = receiver.local_addr().unwrap();
-        handle.socket.writable().await.unwrap();
+        handle.wait_writable().await;
         let channel_id =
             DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableOrdered);
         let mut builder = MergedDatagramBuilder::new();
@@ -9336,6 +9652,7 @@ mod tests {
             queued_reliable_packets: AtomicUsize::new(0),
             outgoing_acks: parking_lot::Mutex::new(HashMap::new()),
             reliable_active: AtomicBool::new(false),
+            dispatch_wake: Arc::new(ReliableDispatchWake::default()),
             confirmed_mtu: AtomicUsize::new(LITENETLIB_INITIAL_MTU),
             mtu_probe: parking_lot::Mutex::new(MtuProbeState::new(Instant::now())),
         })
@@ -12778,7 +13095,7 @@ mod tests {
         }
 
         server.test_blocked_send_addrs.write().remove(&addr);
-        server.socket.writable().await.unwrap();
+        server.wait_writable().await;
         try_send_mtu_probe(
             &mut probe,
             now + MTU_PROBE_INTERVAL * u32::from(MAX_MTU_PROBE_ATTEMPTS + 1),
@@ -13211,6 +13528,7 @@ mod tests {
             queued_reliable_packets: AtomicUsize::new(0),
             outgoing_acks: parking_lot::Mutex::new(HashMap::new()),
             reliable_active: AtomicBool::new(false),
+            dispatch_wake: Arc::new(ReliableDispatchWake::default()),
             confirmed_mtu: AtomicUsize::new(LITENETLIB_INITIAL_MTU),
             mtu_probe: parking_lot::Mutex::new(MtuProbeState::new(Instant::now())),
         };
@@ -13667,5 +13985,72 @@ mod tests {
 
         handle.recycle_peer_id(first);
         assert_eq!(handle.allocate_peer_id().unwrap(), first);
+    }
+
+    #[tokio::test]
+    async fn synchronous_keepalive_ping_does_not_leave_peer_reliable_active() {
+        let (handle, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
+        let receiver = UdpSocket::bind(loopback_addr(0)).await.unwrap();
+        let mut peer = test_peer_state(0);
+        Arc::get_mut(&mut peer).unwrap().addr = receiver.local_addr().unwrap();
+        Arc::get_mut(&mut peer).unwrap().dispatch_wake = Arc::clone(&handle.reliable_dispatch_wake);
+        handle.peers.insert(0, Arc::clone(&peer));
+        handle.wait_writable().await;
+
+        let mut builder = MergedDatagramBuilder::new();
+        send_keepalive_pings(&handle, &mut builder);
+        assert!(
+            !peer.reliable_active.load(Ordering::Acquire),
+            "synchronously sent keepalive ping should not wake reliable dispatch"
+        );
+        let mut buf = [0u8; 64];
+        let n = time::timeout(Duration::from_secs(1), receiver.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            PacketProperty::from_byte(buf[0]),
+            Some(PacketProperty::Ping)
+        );
+        assert!(n >= 3);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn sendmmsg_batches_many_small_messages_per_receiver_without_gso_kickout() {
+        let (handle, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
+        handle.shutdown();
+        let sender = handle.dedicated_unreliable_sender().unwrap();
+        let mut targets = Vec::new();
+        for id in 0..4 {
+            let socket = UdpSocket::bind(loopback_addr(0)).await.unwrap();
+            let mut peer = test_peer_state(id);
+            Arc::get_mut(&mut peer).unwrap().addr = socket.local_addr().unwrap();
+            handle.peers.insert(id, peer);
+            targets.push((socket, handle.peer_session(id).unwrap()));
+        }
+        // 24 small messages per receiver pack into 1 compact datagram each, so all
+        // 4 receivers should travel via sendmmsg rather than kicking out to GSO.
+        let packets: Vec<(u8, Vec<u8>, Option<(usize, u8)>)> = (0..24)
+            .map(|i| (channels::DELTA_AVATAR, vec![i as u8; 24], None))
+            .collect();
+        let groups: Vec<_> = targets
+            .iter()
+            .map(|(_, session)| (session, packets.as_slice()))
+            .collect();
+        assert_eq!(sender.try_send_unreliable_groups(groups).unwrap(), 4);
+        for (socket, _) in &targets {
+            let mut buf = [0u8; 1500];
+            let n = time::timeout(Duration::from_secs(1), socket.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                PacketProperty::from_byte(buf[0]),
+                Some(PacketProperty::CompactMerged)
+            );
+            assert!(n > 24);
+        }
     }
 }

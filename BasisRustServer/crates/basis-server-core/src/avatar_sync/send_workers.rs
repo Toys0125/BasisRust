@@ -182,18 +182,36 @@ impl SendWorkers {
         }
     }
 
+    #[cfg(test)]
     pub fn record(&mut self, pairs: u64, jobs: usize, period_ms: u64, elapsed: Duration) {
-        let busy_ms = elapsed.as_secs_f64() * 1000.0;
+        self.record_phases(pairs, jobs, jobs, period_ms, elapsed, Duration::ZERO);
+    }
+
+    pub fn record_phases(
+        &mut self,
+        pairs: u64,
+        build_jobs: usize,
+        flush_jobs: usize,
+        period_ms: u64,
+        build_elapsed: Duration,
+        flush_elapsed: Duration,
+    ) {
+        let build_ms = build_elapsed.as_secs_f64() * 1000.0;
+        let flush_ms = flush_elapsed.as_secs_f64() * 1000.0;
+        let busy_ms = build_ms + flush_ms;
         let duty = busy_ms / self.budget_ms(period_ms);
         smooth(&mut self.stats.duty, duty, 0.1);
-        if pairs == 0 || jobs == 0 || busy_ms < 0.25 {
+        if pairs == 0 || build_jobs == 0 || busy_ms < 0.25 {
             self.untimed_passes = self.untimed_passes.saturating_add(1);
             return;
         }
         self.untimed_passes = 0;
         let rate = pairs as f64 / busy_ms;
+        let flush_width = flush_jobs.max(1) as f64;
+        let worker_ms = build_ms * build_jobs as f64 + flush_ms * flush_width;
+        let per_worker_rate = pairs as f64 / worker_ms.max(busy_ms);
         smooth(&mut self.aggregate_rate, rate, 0.1);
-        smooth(&mut self.stats.pairs_per_worker_ms, rate / jobs as f64, 0.1);
+        smooth(&mut self.stats.pairs_per_worker_ms, per_worker_rate, 0.1);
         if let Some(trial) = &mut self.trial {
             trial.samples += 1;
         }
@@ -368,5 +386,36 @@ mod tests {
         assert_eq!(controller.stats.pairs_per_worker_ms, 0.0);
         controller.tune(now + STEP * 2, 0, 0, 4);
         assert_eq!(controller.stats.duty, 0.0);
+    }
+
+    #[test]
+    fn serial_flush_phase_does_not_pin_unnecessary_build_workers() {
+        let now = Instant::now();
+        let mut controller = SendWorkers::with_capacity(4, 4, 0, 60);
+        // Seed at 2 workers after a heavy tick.
+        controller.record_phases(
+            10_000,
+            1,
+            1,
+            12,
+            Duration::from_millis(5),
+            Duration::from_millis(4),
+        );
+        controller.tune(now, 100, 1, 12);
+        assert_eq!(controller.stats.workers, 2);
+        // Complete trial with a faster build and serial flush (1 lane).
+        for _ in 0..TRIAL_PASSES {
+            controller.record_phases(
+                10_000,
+                2,
+                1,
+                12,
+                Duration::from_millis(1),
+                Duration::from_millis(4),
+            );
+        }
+        // Single-worker cost is 2*1ms + 4ms = 6ms <= 7.2ms budget, so it scales back to 1.
+        controller.tune(now + STEP, 100, 1, 12);
+        assert_eq!(controller.stats.workers, 1);
     }
 }

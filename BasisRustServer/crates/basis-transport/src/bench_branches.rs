@@ -127,6 +127,7 @@ fn test_peer_state() -> PeerState {
         queued_reliable_packets: AtomicUsize::new(0),
         outgoing_acks: parking_lot::Mutex::new(HashMap::new()),
         reliable_active: AtomicBool::new(false),
+        dispatch_wake: Arc::new(ReliableDispatchWake::default()),
         confirmed_mtu: AtomicUsize::new(MAX_MERGED_PACKET_SIZE),
         mtu_probe: parking_lot::Mutex::new(MtuProbeState::new(Instant::now())),
     }

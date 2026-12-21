@@ -139,12 +139,15 @@ roster and adaptive slicing. It expects 72 selections for 20 ms and 50 ms
 sources and 40 for 90 ms sources. The original pacing patch selected only
 50 of 72 poses for the 50 ms source with adaptive slicing.
 
-On Linux, `BASIS_AVATAR_SENDMMSG=true` groups up to 32 complete UDP
-datagrams across receivers in the same flush job. It uses the same compact
-framing as ordinary sends. Large groups retain the existing per-peer
+On Linux, `BASIS_AVATAR_SENDMMSG` (enabled by default as of the CPU-parity pass;
+set `BASIS_AVATAR_SENDMMSG=false` to disable) groups up to 64 complete UDP
+datagrams across receivers in the same flush job, paired with a Linux default of
+`BASIS_AVATAR_FLUSH_LANES=1` to avoid single-socket kernel lock contention. It
+uses the same compact framing as ordinary sends. Large multi-MTU bursts
+(`>= 16` packets totaling at least `4 * mtu` bytes) retain the existing per-peer
 segmentation path. On error or partial progress the sender tries only the
-remaining datagrams through the ordinary nonblocking path. The diagnostic
-CSV counts datagrams accepted through `sendmmsg` separately from fallbacks.
+remaining datagrams through the ordinary nonblocking path. The diagnostic CSV
+counts datagrams accepted through `sendmmsg` separately from fallbacks.
 
 ### Matched runs after the delivery fixes
 
@@ -294,6 +297,194 @@ One additional 20 s test with `RAYON_NUM_THREADS=2` and
 `BASIS_UDP_RECEIVE_WORKERS=1` used 33.82% CPU and delivered 6,643 poses/s.
 It recorded 149 pending replacements during the final five seconds, when
 the maximum tick time reached 107 ms. Worker defaults remain unchanged.
+
+## CPU parity pass at 600–601 peers
+
+Starting from commit `aa2a345` (historical mean 37.98% CPU on 601-peer
+`rust-walk` and 35.62% on 601-peer `mixed`; historical C# `a7bef0d507` median
+29.07%), per-thread `/proc` profiling on the 4-CPU WSL2 setup showed that
+nearly the entire gap against C# was kernel (`sys`) CPU: `aa2a345` burned
+14.91% user + 22.37% sys vs fresh C# `a7bef0d507` at 13.65% user + 12.05% sys.
+
+Three sources dominated the excess CPU:
+
+1. **UDP receive wakeup storms and 500 Hz reliable polling (~7.9% of 4 CPUs):**
+   Three async `read_loop` tasks contended on one `tokio::net::UdpSocket` fd,
+   and `MergedDatagramBuilder::flush_for_peer` unconditionally set
+   `reliable_active = true` even when keepalive pings flushed synchronously,
+   causing `reliable_dispatch_loop` to run ~493 DashMap passes/s (~400
+   peers/s visited) on an otherwise idle reliable plane.
+2. **Multi-lane Linux socket contention (+9.2 percentage points):**
+   Flushing `sendmmsg` from two Rayon lanes onto a single Linux UDP socket
+   caused heavy kernel socket lock contention (38.27% with 2 lanes vs 29.06%
+   with 1 lane on the same build).
+3. **Cohort/window mismatch on both workloads:**
+   `order_receiver_cohorts` returned `false` for colocated rooms (`mixed`) and
+   `true` for spread-out rooms (`rust-walk`), causing 64-sender window
+   fragmentation on `mixed` (~1.2–1.36M outbound messages/s, ~60 MB/s) and
+   5-level cohort-tree fragmentation on `rust-walk` (~220k outbound
+   messages/s, ~58 MB/s).
+
+### Verified changes retained
+
+- **Receive path and in-place decryption (`basis-transport`):**
+  - Default `udp_receive_worker_count()` to `1` (overridable via
+    `BASIS_UDP_RECEIVE_WORKERS`).
+  - On Linux when `receive_workers == 1`, bind the socket blocking with a 50 ms
+    read timeout on a dedicated `BSR-UdpRecv` thread (never registering it on
+    the main Tokio epoll reactor), synchronously handle `Unreliable` and `Pong`
+    packets via `try_process_realtime_unreliable_sync`, and use
+    `rustix::net::sendto(..., SendFlags::DONTWAIT)` for all outbound sends.
+    Windows and macOS (and Linux with `receive_workers > 1`) retain the async
+    `tokio::net::UdpSocket` `read_loop` with up to 32-datagram burst draining.
+  - Added `InboundSeal::open_in_place` to decrypt ChaCha20Poly1305 frames in
+    place without per-packet `Vec` allocations.
+  - Made `reliable_dispatch_loop` wake-driven (`ReliableDispatchWake` with a
+    50 ms fallback when idle) and stopped `flush_for_peer` from flagging
+    `reliable_active` when `peer_send_turn` drains completely. Combined
+    `BSR-UdpRecv` + `tokio-rt-worker` CPU fell from ~7.9% to ~2.0% on
+    `rust-walk` (lower than C#'s single blocking `ReceiveThread`).
+- **Linux batching and single-lane flush (`basis-transport`, `avatar_sync`):**
+  - Default Linux `BASIS_AVATAR_SENDMMSG=true` and `BASIS_AVATAR_FLUSH_LANES=1`
+    (Windows keeps its existing 6-lane default; both remain env-overridable).
+  - Raised `multi_send` batch size from 32 to 64 with thread-local scratch,
+    lock-free `SessionReadGate::is_closed()` (`AtomicBool`), single session
+    validation per receiver, and a GSO kick-out threshold requiring both
+    `packets.len() >= 16` and `total_bytes >= mtu * 4`.
+- **Avatar sync hot path (`basis-server-core`, `basis-protocol`):**
+  - Replaced `order_receiver_cohorts` with `peers_are_colocated`: colocated
+    rooms (`mixed`) use 16-receiver cohorts with sparse active-sender tracking
+    (cutting outbound messages from ~1.25M/s to ~155k/s and egress from ~60 MB/s
+    to ~23.7 MB/s); spread-out rooms (`rust-walk`) use direct full-MTU greedy
+    bundling without DashMap cache overhead (cutting outbound messages from
+    ~220k/s to ~60k/s and egress from ~57.9 MB/s to ~53.5 MB/s) while keeping
+    `codec_for_tick(use_cohorts || large_room)` so adaptive LZ4/Zstd selection
+    remains active.
+  - Added a dense `last_seen_dense: Vec<u64>` generation mirror on
+    `SenderTracking` + tick-scoped `sender_generations`, staggered initial
+    500 ms distance-refresh deadlines for rooms with `>= 64` peers, inlined
+    `process_pending_updates` for `< 256` updates, switched `live_players` to
+    `PeerIdMap`, avoided redundant `bundle_ratios` writes, made `flush_tick`
+    synchronous, and updated `SendWorkers::record_phases` to account for serial
+    flush lanes so `mixed` can scale back down to 1 worker when within budget.
+  - Optimized `DELTA_CHANNEL` column-major transpose in `write_bundle_group`
+    with sequential writes over `0..min_len` and a compact active-row list over
+    ragged tails.
+  - Combined the duplicate `authenticated_peers` lookup in `realtime.rs` and
+    parked `BSR-AvatarInput` on a `Condvar` (50 ms timeout) when idle while
+    keeping 1 ms active burst batching.
+
+### Failed or abandoned trials
+
+- **Second Tokio `current_thread` runtime on `BSR-UdpRecv`:** Kept
+  `handle.socket` registered on the main Tokio reactor, causing every UDP
+  datagram to wake both epoll reactors (8.4% combined CPU). Replaced with the
+  blocking Linux `BSR-UdpRecv` thread and `MSG_DONTWAIT` sends (~2.0% total).
+- **Per-packet `Condvar` wakes without active batching in `BSR-AvatarInput`:**
+  Triggered ~7,000 futex wakes/s, raising `BSR-AvatarInput` CPU from 0.73% to
+  1.41%. Reverted to idle-only `Condvar` park plus 1 ms active batching
+  (~0.67–0.77% CPU, keeping `avatar_coalesced` at 0 on `rust-walk`).
+- **2-lane Linux `sendmmsg`:** Added +9.2 pp kernel socket lock contention vs
+  1-lane `sendmmsg` (38.27% vs 29.06% on the same build).
+- **Cohort tree packetization on spread-out `rust-walk`:** Fragmented bundles
+  across 5 tree levels (~221k messages/s, ~58 MB/s vs ~60k messages/s, ~53.5
+  MB/s with direct per-receiver full-MTU bundling).
+- **Forgetting `large_room` in `codec_for_tick`:** Passing only `use_cohorts`
+  accidentally disabled adaptive LZ4/Zstd selection on spread-out `rust-walk`,
+  forcing Zstd on all ~60k bundles/s (+2–3 pp CPU). Passing
+  `use_cohorts || large_room` restored LZ4 selection and dropped `rust-walk`
+  from ~25.1% to ~22.9% CPU and p95 from ~101.6 ms to ~97.7 ms.
+
+### Matched benchmark results (601 and 600 peers)
+
+All 28 runs in `captures/avatar-cpu-parity-600/{results.csv,measurements.zip}`
+used the same WSL2 Ryzen 7 9800X3D host (16 logical CPUs), CPU affinity
+`server=0,2,4,6` and `client=8-15`, external process CPU
+(`cpu_seconds / (elapsed_seconds * 4)`), Rust `1.99.0` `--locked --release`
+builds, C# `a7bef0d507` published `.NET 10` `linux-x64` self-contained release
+build, slow ramp (10/250 ms), 7 s warmup, 20 s window, and the same release
+`basis-rust-client` binary. Each `(workload, clients)` group ran in alternating
+ABC-CBA order (`aa2a345`, optimized Rust, fresh C# `a7bef0d507`, then reversed)
+with no concurrent builds or load tests. Two startup runs—one `aa2a345`
+(`walk601-base-B`) and one optimized Rust (`walk600-opt-B`)—hit the pre-existing
+single-client join timeout before reaching readiness; both remain recorded in
+`results.csv` and were paired with fresh replacement runs (`walk601-base-C`,
+`walk600-opt-C`).
+
+| Workload | Clients | Build | Valid | CPU A / B | Mean CPU | Applied/s | Gap p95 (ms) | Eligible % | Weakest peer % | 50 ms group % | Unapplied deltas | Stale peers |
+| --- | ---: | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `rust-walk` | 601 | `aa2a345` | 2/2 | 35.58% / 30.12% | 32.85% | 6,665.9 | 109.47 | 99.97% | 99.10% | — | 0, 0 | 0, 0 |
+| `rust-walk` | 601 | **Optimized Rust** | **2/2** | **22.09% / 23.64%** | **22.86%** | **6,671.7** | **97.67** | **100.05%** | **99.55%** | — | **0, 0** | **0, 0** |
+| `rust-walk` | 601 | Opt (`sendmmsg=false`) | 1/1 | 23.04% | 23.04% | 6,669.9 | 97.51 | 100.03% | 99.10% | — | 0 | 0 |
+| `rust-walk` | 601 | Fresh C# `a7bef0d507` | 0/2 | 26.52% / 21.81% | 24.17% | 6,643.8 | 102.83 | 99.64% | 76.68% | — | 135, 712 | 0, 0 |
+| `rust-walk` | 600 | `aa2a345` | 1/2 | 31.81% / 36.45% | 34.13% | 6,639.9 | 110.02 | 99.74% | 88.69% | — | 0, 0 | 0, 0 |
+| `rust-walk` | 600 | **Optimized Rust** | **2/2** | **22.74% / 23.36%** | **23.05%** | **6,656.8** | **102.88** | **100.00%** | **99.55%** | — | **0, 0** | **0, 0** |
+| `rust-walk` | 600 | Fresh C# `a7bef0d507` | 0/2 | 23.09% / 25.93% | 24.51% | 6,643.5 | 100.94 | 99.81% | 87.33% | — | 300, 386 | 0, 0 |
+| `mixed` | 601 | `aa2a345` | 2/2 | 32.64% / 29.51% | 31.07% | 7,198.3 | 97.39 | 100.03% | 99.55% | 100.00% | 0, 0 | 0, 0 |
+| `mixed` | 601 | **Optimized Rust** | **2/2** | **20.90% / 19.93%** | **20.41%** | **7,191.6** | **97.98** | **100.01%** | **99.25%** | **99.88%** | **0, 0** | **0, 0** |
+| `mixed` | 601 | Opt (`sendmmsg=false`) | 1/1 | 21.81% | 21.81% | 7,199.4 | 98.31 | 100.00% | 99.50% | 99.72% | 0 | 0 |
+| `mixed` | 601 | Fresh C# `a7bef0d507` | 0/2 | 17.15% / 19.00% | 18.07% | 6,990.5 | 98.89 | 97.20% | 82.75% | 82.82% | 0, 0 | 0, 0 |
+| `mixed` | 600 | `aa2a345` | 2/2 | 32.60% / 32.85% | 32.72% | 7,187.7 | 96.74 | 99.98% | 99.55% | 100.03% | 0, 0 | 0, 0 |
+| `mixed` | 600 | **Optimized Rust** | **2/2** | **19.90% / 20.79%** | **20.34%** | **7,180.4** | **98.15** | **99.99%** | **99.25%** | **99.79%** | **0, 0** | **0, 0** |
+| `mixed` | 600 | Fresh C# `a7bef0d507` | 0/2 | 18.26% / 17.31% | 17.79% | 6,984.4 | 98.79 | 97.21% | 82.75% | 83.05% | 0, 0 | 0, 0 |
+
+Across all 10 completed optimized Rust runs (including both `sendmmsg=false`
+checks), `pending_replacements`, `protocol_errors`, `decode_errors`,
+`unapplied_deltas`, `stale_peers_500ms`, `avatar_rejected`, and `would_block`
+send drops were all `0`. Lifetime upstream `avatar_coalesced` was `0` on every
+`rust-walk` run and `3–44` on `mixed` (vs `0–63` on `aa2a345`); `pending_buffered`
+was `0` on `rust-walk` and `63–277` on `mixed`. Peak RSS stayed at 76–83 MB for
+Rust vs 243–254 MB for C#.
+
+#### Assessment and remaining gap
+
+- **Historical C# (`29.07%` median):** Optimized Rust beats historical C# on
+  every workload by **6.0–8.7 percentage points** (`22.86%–23.05%` on
+  `rust-walk`, `20.34%–20.41%` on `mixed`) and cuts matched `aa2a345` CPU by
+  **10.0–12.4 percentage points** (`-30%` to `-38%` relative; `-15 pp` vs
+  historical `aa2a345` averages).
+- **Fresh C# `a7bef0d507` on `rust-walk` (601 and 600):** Optimized Rust
+  **beats fresh C#** (`22.86%` vs `24.17%` at 601; `23.05%` vs `24.51%` at 600)
+  with 0 unapplied deltas and 99.55% weakest peer, whereas C# failed all four
+  runs with 135–712 unapplied deltas and 76.68%–87.84% weakest peer.
+- **Fresh C# `a7bef0d507` on `mixed` (601 and 600):** Fresh C# averaged
+  `18.07%` (601) / `17.79%` (600) vs optimized Rust's `20.41%` / `20.34%`
+  (**+2.3–2.5 pp gap**). However, fresh C# failed every `mixed` run by dropping
+  ~17% of the 50 ms close-peer updates (`group50` 82.8%–83.1%, weakest peer
+  82.75%, ~200 fewer applied poses/s), while Rust delivered 99.79%–99.88% of
+  the 50 ms group and 99.25%–99.55% weakest peer. Per-thread profiling of
+  `mixed601` (`prof6-mixed601`) showed that when Rust stays mostly on 1 send
+  worker (`BSR-TickLoop` 12.72% = 5.00% user + 7.72% sys; `BSR-UdpRecv` 2.15%;
+  `BSR-AvatarInput` 0.77%; `tokio-rt-worker` 0.21% total), total CPU is
+  **17.74%** (matching fresh C# even with full 50 ms delivery). The remaining
+  ~2.5 pp on `mixed` comes from two bottlenecks:
+  1. Sending ~49,000 ~467-byte UDP datagrams/s at 82 Hz (`7.72%` kernel sys CPU
+     on `BSR-TickLoop` alone, filling <40% of the 1,185-byte MTU per tick).
+  2. Transient widening to 2 send workers during brief `mixed` jitter
+     (`4–9/20` samples in the matched suite, adding ~2–3 pp of Rayon sync and
+     cache-line bounce overhead).
+
+### Trade-offs and regression tests
+
+- Defaulting Linux `BASIS_UDP_RECEIVE_WORKERS=1`, `BASIS_AVATAR_SENDMMSG=true`,
+  and `BASIS_AVATAR_FLUSH_LANES=1` optimizes single-socket UDP servers (the
+  standard configuration); multi-socket or high-ingress deployments can still
+  override all three via environment variables, and Windows/macOS keep their
+  existing async `tokio::net::UdpSocket` and 6-lane flush defaults.
+- Added targeted regression tests across all touched crates:
+  - `basis-protocol`: `delta_bundle_transpose_handles_ragged_lengths_and_tail_patches`
+  - `basis-transport`: `open_in_place_decrypts_and_preserves_unsealed_large_control_packets`,
+    `synchronous_keepalive_ping_does_not_leave_peer_reliable_active`, and
+    `sendmmsg_batches_many_small_messages_per_receiver_without_gso_kickout`
+    (Linux)
+  - `basis-server-core`: `sender_tracking_fast_seen_stays_synced_across_resets_growth_and_reclaim`,
+    `peers_are_colocated_distinguishes_dense_spread_and_non_finite`, and
+    `serial_flush_phase_does_not_pin_unnecessary_build_workers`
+- Verified both platforms: Linux workspace unit tests (`cargo +1.99.0 test --locked --workspace --lib`,
+  598 passed, 0 failed, 7 ignored), Windows unit tests for touched crates
+  (`cargo test --locked -p basis-protocol -p basis-transport -p basis-server-core --lib`,
+  503 passed, 0 failed, 7 ignored), Windows `cargo check --locked --workspace --tests`,
+  and `cargo fmt --check`.
 
 ## Reproduce the delivery and batching tests
 

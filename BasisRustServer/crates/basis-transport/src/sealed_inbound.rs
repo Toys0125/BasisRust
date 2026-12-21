@@ -4,6 +4,7 @@ use chacha20poly1305::{
     aead::{AeadInPlace, KeyInit},
     ChaCha20Poly1305, Nonce, Tag,
 };
+#[cfg(test)]
 use std::borrow::Cow;
 
 const OVERHEAD: usize = 24; // Poly1305 tag (16) + little-endian counter (8)
@@ -84,12 +85,20 @@ impl InboundSeal {
     /// C#'s BasisPeerCipherLayer seals *every* outgoing property. Before a key is
     /// proven, non-user control datagrams can still be cleartext. After proof,
     /// only ShutdownOk may be cleartext. User packets always require a seal.
+    #[cfg(test)]
     pub(crate) fn open<'a>(&mut self, packet: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+        let mut owned = packet.to_vec();
+        let len = self.open_in_place(&mut owned)?.len();
+        owned.truncate(len);
+        Some(Cow::Owned(owned))
+    }
+
+    pub(crate) fn open_in_place<'a>(&mut self, packet: &'a mut [u8]) -> Option<&'a [u8]> {
         let property = packet.first()? & 0x1f;
         let user_data = matches!(property, 0 | 1 | 12 | 18);
         match self {
-            Self::Plain => Some(Cow::Borrowed(packet)),
-            Self::AwaitingKey => (!user_data).then_some(Cow::Borrowed(packet)),
+            Self::Plain => Some(packet),
+            Self::AwaitingKey => (!user_data).then_some(packet),
             Self::Active {
                 cipher,
                 window,
@@ -99,26 +108,26 @@ impl InboundSeal {
                     let tag_start = packet.len() - OVERHEAD;
                     let counter = i64::from_le_bytes(packet[packet.len() - 8..].try_into().ok()?);
                     if counter > 0 && window.could_accept(counter as u64) {
-                        let mut plain = packet[..tag_start].to_vec();
                         let mut nonce = [0u8; 12];
                         nonce[..8].copy_from_slice(&counter.to_le_bytes());
-                        let tag = Tag::from_slice(&packet[tag_start..tag_start + 16]);
+                        let tag = *Tag::from_slice(&packet[tag_start..tag_start + 16]);
+                        let header = [packet[0]];
                         if cipher
                             .decrypt_in_place_detached(
                                 Nonce::from_slice(&nonce),
-                                &packet[..1],
-                                &mut plain[1..],
-                                tag,
+                                &header,
+                                &mut packet[1..tag_start],
+                                &tag,
                             )
                             .is_ok()
                         {
                             window.accept(counter as u64);
                             *proven = true;
-                            return Some(Cow::Owned(plain));
+                            return Some(&packet[..tag_start]);
                         }
                     }
                 }
-                (!user_data && (!*proven || property == 13)).then_some(Cow::Borrowed(packet))
+                (!user_data && (!*proven || property == 13)).then_some(packet)
             }
         }
     }
@@ -169,5 +178,35 @@ mod tests {
         }
         assert!(!win.could_accept(1));
         assert!(!win.could_accept(0));
+    }
+
+    #[test]
+    fn open_in_place_decrypts_and_preserves_unsealed_large_control_packets() {
+        let key = [42; 32];
+        let mut seal_state = InboundSeal::AwaitingKey;
+        assert!(seal_state.activate(&key));
+
+        // Before proof, a cleartext control packet larger than OVERHEAD (e.g. MtuCheck = 8)
+        // must pass through intact even if its trailing bytes look like a valid counter.
+        let mut mtu_check = vec![8u8; 64];
+        for (i, b) in mtu_check.iter_mut().enumerate().skip(1) {
+            *b = (i as u8).wrapping_mul(7);
+        }
+        mtu_check[56..64].copy_from_slice(&1i64.to_le_bytes());
+        let expected_mtu = mtu_check.clone();
+        assert_eq!(
+            seal_state.open_in_place(&mut mtu_check),
+            Some(expected_mtu.as_slice())
+        );
+        assert_eq!(mtu_check, expected_mtu);
+
+        // Sealed user packet decrypts in place without allocating and proves the key.
+        let mut datagram = seal(&key, &[0, 9, 10, 11, 12], 5);
+        assert_eq!(
+            seal_state.open_in_place(&mut datagram),
+            Some(&[0u8, 9, 10, 11, 12][..])
+        );
+        // Once proven, cleartext control packets other than ShutdownOk (13) are rejected.
+        assert!(seal_state.open_in_place(&mut mtu_check).is_none());
     }
 }
