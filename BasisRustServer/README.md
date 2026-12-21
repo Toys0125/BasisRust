@@ -26,6 +26,22 @@ Linux servers can opt into cross-receiver UDP batching with
 `BASIS_AVATAR_SENDMMSG=true`. It is off by default. See the
 [601-peer CPU and delivery comparison](../docs/performance/avatar-tick-pacing.md).
 
+### Avatar send workers
+
+Leave `BSRMaxDegreeOfParallelism` at `0` for automatic sizing. The server
+detects available CPUs and the Rayon pool size, then spreads each receiver
+slice across workers according to measured build and send times. A positive
+value pins the worker limit, capped by available CPUs and the Rayon pool.
+`BSRSendPhaseBudgetPercent` defaults to `0` for a 60% share of the paced
+tick. Positive values are clamped to 20–85%. Both settings support runtime
+configuration refresh.
+
+With extended metrics enabled, the verbose `Avatar workers` line shows the
+selected worker count and current ceiling, measured pairs per worker per
+millisecond, budget usage and process CPU. A `send_duty` of 1.0 means the
+pass used its entire budget. See the [worker policy and measurements](../docs/performance/avatar-tick-pacing.md#automatic-send-workers)
+for the corresponding health fields and how to compare a pinned setting.
+
 ## Run
 
 Requires Rust 1.95.0 or later. Both workspaces are checked on Rust 1.95.0 in PR

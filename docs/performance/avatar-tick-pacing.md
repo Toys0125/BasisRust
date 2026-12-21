@@ -32,6 +32,96 @@ updates also reduces the number of small per-receiver flushes.
   application input queue can still coalesce frames before they reach this
   stage. None of these counters measures UDP delivery.
 
+## Automatic send workers
+
+The server sizes the receiver build and flush phases together. It uses the
+[C# send controller](https://github.com/BasisVR/Basis/blob/a7bef0d507a83b3f3dce58bcd3503d60a902d368/Basis%20Server/BasisNetworkServer/Reduction/BasisServerReductionSystemEvents.Parallelism.cs)
+as a reference. Once every 100 ms it estimates the work for a slice from
+the active population multiplied by the number of receivers in a full
+slice. It divides those pairs by the measured pairs per worker per busy
+millisecond and by the available send budget, rounding up. The budget is
+60% of the requested tick period by default, so a 12 ms tick allows 7.2 ms.
+The avatar base interval still controls the intended per-pair cadence.
+
+The estimate uses the actual receiver count, including a shorter last slice,
+and the number of build jobs the slice can fill. It discounts older samples
+by 10% per pass and ignores passes shorter than 0.25 ms for throughput.
+The controller gives back one worker per step as demand falls. It can
+double the worker count per step while smoothed process CPU is at most 70%
+of the available CPUs. After 24 timed passes it keeps a wider assignment
+only if aggregate throughput improved by at least 5%. A failed trial limits
+the ceiling for 30 seconds or until population changes by more than 25%.
+An empty room resets the estimate. A run of 24 short passes ends a pending
+trial and lets the scheduler return to its starting width.
+
+Rust shares Rayon's existing pool. One job runs on the tick thread. Larger
+passes split whole compression groups across jobs, keeping each receiver's
+packets in order. Voice workers, UDP receive threads and avatar input
+processing keep their own scheduling. Rust has one send socket and no C#
+core allocator shared with the peer update loop. Automatic mode reserves
+up to two CPUs (at most half the available CPUs), starts with half the
+remainder rounded down and clamped to 1–4 workers, and can try up to eight
+workers within that remainder. A four-CPU process starts at one and may
+try two. The Rayon pool size always bounds the job count. A positive
+`BASIS_AVATAR_FLUSH_LANES` can further limit concurrent socket sends.
+
+`/health` exposes `sendWorkers`, `sendWorkerCap`, `sendBudgetPercent`,
+`sendDuty` and `pairsPerWorkerMs` in `extended.avatarTiming` and in
+`bsr.load` when the corresponding metrics are enabled. The BSR load fields
+`intervalMs` and `hz` describe the paced tick used for sizing. Extended timing
+also reports `availableCores` and `processCpuFraction`. The CPU sample is
+process time divided by elapsed time and detected CPU count, smoothed with
+30% weight on the latest sample. Linux, macOS and Windows have CPU clocks
+for this check. If unavailable, the throughput trial still applies.
+
+Use the [workload commands](#reproduce-the-delivery-and-batching-tests) with
+`BASIS_AVATAR_SENDMMSG=false` for both profiles. Compare `--send-workers 0`
+with `--send-workers 1`. The optional `--send-budget-percent` changes only
+the run's local fixture. Read `readiness.csv` for one-second worker samples.
+
+### Worker comparison at 601 peers
+
+The previous scheduler is commit `63f3b97`. Automatic and pinned runs used
+the same updated release binary. All used the same Rust client binary and
+the four-CPU WSL2 setup described below. Each fresh run used a 7 s warmup
+after the ramp and a 20 s window. Cross-receiver `sendmmsg` was off. The
+first round ran previous walk, previous mixed, automatic mixed, automatic
+walk. The second reversed the order. One automatic mixed startup reached
+only 600 active peers and a client disconnected. I stopped it before the
+measurement window and repeated it from a fresh process. Its cause remains
+unknown. All eight completed comparison windows passed the delivery checks.
+
+| Profile | Scheduler | CPU A / B | Mean CPU | Applied/s | Gap p95 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 90 ms walk | Previous | 40.26% / 42.04% | 41.15% | 6,679 | 103.89 |
+| 90 ms walk | Automatic | 36.82% / 39.14% | 37.98% | 6,664 | 108.27 |
+| Mixed | Previous | 42.62% / 36.85% | 39.74% | 7,199 | 98.81 |
+| Mixed | Automatic | 33.31% / 37.94% | 35.62% | 7,186 | 102.77 |
+
+The last two columns average the observer's per-run pose rates and p95
+gaps. Automatic mode saved 3.17 percentage points of CPU on the walk and
+4.11 on mixed traffic. The mixed result varied by run and the second round
+favored the previous scheduler. Mean p95 gaps grew by about 4 ms. The
+automatic runs delivered 99.83–100.04% of the aggregate eligible rate, with
+at least 97.29% per sender. The 50 ms group reached 99.14% and 99.56%.
+There were no sync queue overflows, unapplied deltas, decode errors or stale
+peers at the end. The last periodic status recorded 60 and 63 coalesced
+inputs in the mixed runs, including warmup, and none in the walks.
+
+Both automatic walks used two workers at all 40 one-second samples. The
+mixed runs used two workers at 29 samples and one at 11. During the first
+mixed run the controller lowered its ceiling to one after a throughput trial.
+
+For comparison, pinning one worker for one additional window per profile
+used 29.84% CPU on the walk and 31.92% on mixed traffic. Both windows passed.
+The walk delivered 6,580 poses/s (98.68% of eligible sends) with a 112.41 ms
+p95 gap. Mixed traffic delivered 7,188 poses/s (99.94%) with a 107.84 ms
+p95 gap. Automatic mode kept the walk closer to its target and had shorter
+p95 gaps on both profiles, so it remains the default.
+
+These short runs measure one Rust observer. They cannot guarantee delivery
+on a remote server or tell us what a Unity observer would render.
+
 ## Delivery and Linux batching
 
 A receiver visited every 24 ms with a 50 ms interval must wait until 72 ms
@@ -57,6 +147,8 @@ remaining datagrams through the ordinary nonblocking path. The diagnostic
 CSV counts datagrams accepted through `sendmmsg` separately from fallbacks.
 
 ### Matched runs after the delivery fixes
+
+These batching runs used `63f3b97` before automatic worker sizing.
 
 Keep `BASIS_AVATAR_SENDMMSG` off by default. Batching reduced mean server CPU
 by 2.97 percentage points for mixed cadences. For the walk, the change went

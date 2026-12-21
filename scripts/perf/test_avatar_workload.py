@@ -130,9 +130,21 @@ class AvatarCaptureTests(unittest.TestCase):
             result = runner.summarize_capture(path, 2, 10, samples, 0, 0, 90)
             self.assertEqual(result['failed_checks'], ['sender_cadence'])
 
+    def test_worker_overrides_only_change_the_local_fixture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory)
+            for profile in ['unity', 'mixed', 'rust-walk']:
+                fixture = runner.server_fixture(profile, path, 2, 65)
+                self.assertEqual(fixture.parent, path)
+                tree = ET.parse(fixture)
+                self.assertEqual(tree.findtext('BSRMaxDegreeOfParallelism'), '2')
+                self.assertEqual(tree.findtext('BSRSendPhaseBudgetPercent'), '65')
+                self.assertEqual(tree.findtext('BSRSMillisecondDefaultInterval'), '20' if profile == 'unity' else '50')
+
     def test_invalid_delivery_gates_fail_before_startup(self):
         for flag, value in [('--min-applied-ratio', '1.01'), ('--min-peer-ratio', '-0.1'),
-                            ('--min-peer-ratio', 'nan'), ('--max-pending-replacements', '-1')]:
+                            ('--min-peer-ratio', 'nan'), ('--max-pending-replacements', '-1'),
+                            ('--send-workers', '-1'), ('--send-budget-percent', '10')]:
             with self.subTest(flag=flag, value=value), patch('sys.stderr', new_callable=io.StringIO) as err, \
                     patch('sys.argv', ['run-avatar-workload.py', '--output', 'unused', flag, value]):
                 with self.assertRaises(SystemExit):

@@ -44,15 +44,22 @@ def health(port):
         return json.loads(response.read())
 
 
-def server_fixture(profile, output):
-    if profile == 'unity':
+def server_fixture(profile, output, send_workers=None, send_budget_percent=None):
+    if profile == 'unity' and send_workers is None and send_budget_percent is None:
         return FIXTURES / 'avatar-1500-server.xml'
     # Keep the dedicated benchmark credentials and use the servers' normal
     # distance policy. The dense Unity fixture sets the increase rate to zero.
-    tree = ET.parse(FIXTURES / 'avatar-cpu-only-server.xml')
-    tree.find('BSRSMillisecondDefaultInterval').text = '50'
-    tree.find('BSRSIncreaseRate').text = '0.005'
-    fixture = output / 'walk-server.xml'
+    if profile == 'unity':
+        tree = ET.parse(FIXTURES / 'avatar-1500-server.xml')
+    else:
+        tree = ET.parse(FIXTURES / 'avatar-cpu-only-server.xml')
+        tree.find('BSRSMillisecondDefaultInterval').text = '50'
+        tree.find('BSRSIncreaseRate').text = '0.005'
+    if send_workers is not None:
+        tree.find('BSRMaxDegreeOfParallelism').text = str(send_workers)
+    if send_budget_percent is not None:
+        tree.find('BSRSendPhaseBudgetPercent').text = str(send_budget_percent)
+    fixture = output / ('unity-server.xml' if profile == 'unity' else 'walk-server.xml')
     tree.write(fixture, encoding='utf-8', xml_declaration=True)
     return fixture
 
@@ -207,6 +214,8 @@ def main():
                         help="minimum aggregate fraction of eligible poses applied (0..1)")
     parser.add_argument("--min-peer-ratio", type=float, help="minimum eligible fraction per peer (0..1)")
     parser.add_argument("--max-pending-replacements", type=int, help="Rust pending overwrite limit in the window")
+    parser.add_argument("--send-workers", type=int, help="BSRMaxDegreeOfParallelism (0 = automatic)")
+    parser.add_argument("--send-budget-percent", type=int, help="BSRSendPhaseBudgetPercent (0 = default)")
     parser.add_argument("--port", type=int, default=4296)
     parser.add_argument("--health-port", type=int, default=10666)
     parser.add_argument("--server-cpus", help="optional taskset CPU list, for example 0-7")
@@ -222,6 +231,10 @@ def main():
         parser.error("min-peer-ratio must be in 0..1")
     if args.max_pending_replacements is not None and (args.max_pending_replacements < 0 or args.server_kind != 'rust'):
         parser.error("max-pending-replacements requires Rust and a nonnegative limit")
+    if args.send_workers is not None and not 0 <= args.send_workers <= 2**31 - 1:
+        parser.error("send-workers must be a nonnegative 32-bit integer")
+    if args.send_budget_percent and not 20 <= args.send_budget_percent <= 85:
+        parser.error("send-budget-percent must be 0 or 20..85")
     if not 0 <= args.additional_avatar_bytes <= 255:
         parser.error("additional-avatar-bytes must be 0..255")
     if args.clients < 2 or args.warmup_seconds < 0 or args.window_seconds < 1 or args.ready_timeout < 1:
@@ -239,7 +252,7 @@ def main():
     walking = args.profile == 'rust-walk'
     mixed = args.profile == 'mixed'
     movement_ms, jitter, batch_size = (90, 10 if walking else 0, 10) if walking or mixed else (20, 0, 25)
-    fixture = server_fixture(args.profile, output)
+    fixture = server_fixture(args.profile, output, args.send_workers, args.send_budget_percent)
     base_dir = pathlib.Path(tempfile.mkdtemp(prefix="basis-avatar-server-"))
     raw_server_cmd, server_config, server_metadata = prepare_server(args.server_kind, server_bin, base_dir,
         fixture, args.port, args.health_port)
@@ -334,7 +347,10 @@ def main():
         marker.write_text(f"{time.time():.6f}\n")
         readiness_path = output / "readiness.csv"
         with readiness_path.open("w", newline="") as readiness_file:
-            writer = csv.DictWriter(readiness_file, fieldnames=["unix_seconds", "players_online", "active_states"])
+            worker_fields = ["sendWorkers", "sendWorkerCap", "sendBudgetPercent", "sendDuty",
+                             "pairsPerWorkerMs", "processCpuFraction", "availableCores"]
+            writer = csv.DictWriter(readiness_file, fieldnames=["unix_seconds", "players_online", "active_states",
+                                                               *worker_fields])
             writer.writeheader()
             deadline = time.monotonic() + args.window_seconds
             while time.monotonic() < deadline:
@@ -350,7 +366,9 @@ def main():
                     sample[label + '_cpu_seconds'] = counters['cpu_seconds'] - process_baseline[label]['cpu_seconds']
                     sample[label + '_rss_bytes'] = counters['rss_bytes']
                 process_samples.append(sample)
-                writer.writerow({"unix_seconds": time.time(), "players_online": player_count, "active_states": active_count})
+                timing = (status.get('extended') or {}).get('avatarTiming') or {}
+                writer.writerow({"unix_seconds": time.time(), "players_online": player_count,
+                                 "active_states": active_count, **{k: timing.get(k) for k in worker_fields}})
                 readiness_file.flush()
                 if player_count != args.clients or (args.server_kind == 'rust' and active_count != args.clients):
                     raise RuntimeError(f"peer readiness dropped during measurement: {status}, active_states={active_count}")
@@ -380,6 +398,8 @@ def main():
             "min_applied_ratio": args.min_applied_ratio,
             "min_peer_ratio": args.min_peer_ratio, "max_pending_replacements": args.max_pending_replacements,
             "sendmmsg": server_env.get("BASIS_AVATAR_SENDMMSG"),
+            "send_workers": args.send_workers,
+            "send_budget_percent": args.send_budget_percent,
             "additional_avatar_bytes": args.additional_avatar_bytes,
             "profile": args.profile, "clients": args.clients, "connect_batch_size": batch_size,
             "movement_interval_ms": movement_ms, "jitter_percent": jitter,

@@ -530,6 +530,8 @@ pub struct ServerState {
 
 fn avatar_sync_config(config: &ServerConfig) -> AvatarSyncConfig {
     AvatarSyncConfig {
+        max_degree_of_parallelism: config.bsrmax_degree_of_parallelism,
+        send_phase_budget_percent: config.bsrsend_phase_budget_percent,
         default_interval_ms: config.bsrsmillisecond_default_interval.max(1) as u64,
         base_multiplier: config.bsrbase_multiplier as f32,
         increase_rate: config.bsrsincrease_rate,
@@ -992,7 +994,7 @@ impl ServerState {
             );
         }
         format!(
-            "Server is running and healthy\nPlayers: {}\nReliable: pending={} queued={} window_fills={} retransmits={} dispatch_passes={} peers_visited={} acks_in={} acks_released={} acks_unknown_chan={} window_stalls={}\nApp messages: inbound={} outbound={} protocol_errors={}\nAvatar input: received={} coalesced={} rejected={} processed={}\nRaw UDP: packets_in={} packets_out={} bytes_in={} bytes_out={} would_block={}\nAvatar sync: inbound_updates={} outbound_messages={} outbound_logical_avatar_sends={} outbound_batches={} active_states={} pending_updates={} receiver_slices={} pending_replacements={} pending_buffered={}\nAvatar timing: ticks={} avg_tick_us={} smooth_tick_us={} avg_build_us={} avg_flush_us={} max_tick_us={} receiver_cycle_ms={} cycle_budget_ms={} tick_budget_ms={} tick_period_ms={}",
+            "Server is running and healthy\nPlayers: {}\nReliable: pending={} queued={} window_fills={} retransmits={} dispatch_passes={} peers_visited={} acks_in={} acks_released={} acks_unknown_chan={} window_stalls={}\nApp messages: inbound={} outbound={} protocol_errors={}\nAvatar input: received={} coalesced={} rejected={} processed={}\nRaw UDP: packets_in={} packets_out={} bytes_in={} bytes_out={} would_block={}\nAvatar sync: inbound_updates={} outbound_messages={} outbound_logical_avatar_sends={} outbound_batches={} active_states={} pending_updates={} receiver_slices={} pending_replacements={} pending_buffered={}\nAvatar timing: ticks={} avg_tick_us={} smooth_tick_us={} avg_build_us={} avg_flush_us={} max_tick_us={} receiver_cycle_ms={} cycle_budget_ms={} tick_budget_ms={} tick_period_ms={}\nAvatar workers: send={}/{} pairs_per_worker_ms={:.0} send_duty={:.2} budget_percent={} process_cpu={:.1}% cores={}",
             players,
             self.transport.pending_reliable_count(),
             self.transport.queued_reliable_count(),
@@ -1041,6 +1043,13 @@ impl ServerState {
             avatar.receiver_cycle_budget_micros / 1000,
             avatar.tick_budget_micros / 1000,
             avatar.tick_period_ms,
+            avatar.send.workers,
+            avatar.send.cap,
+            avatar.send.pairs_per_worker_ms,
+            avatar.send.duty,
+            avatar.send.budget_percent,
+            avatar.send.cpu_fraction * 100.0,
+            avatar.send.cores,
         )
     }
 
@@ -7457,6 +7466,17 @@ mod tests {
         let status = server.status_text_with_detail(true);
         assert!(status.contains("tick_period_ms=4"));
         assert!(status.contains("pending_replacements=0 pending_buffered=0"));
+        assert!(status.contains("Avatar workers: send="));
+        assert!(status.contains("budget_percent=60"));
+        {
+            let mut settings = server.config.write();
+            settings.bsrmax_degree_of_parallelism = 1;
+            settings.bsrsend_phase_budget_percent = 75;
+        }
+        server.refresh_runtime_config();
+        let pinned = server.status_text_with_detail(true);
+        assert!(pinned.contains("Avatar workers: send=1/1"));
+        assert!(pinned.contains("budget_percent=75"));
         server.config.write().health_include_extended_metrics = false;
         assert!(!server
             .status_text_with_detail(true)

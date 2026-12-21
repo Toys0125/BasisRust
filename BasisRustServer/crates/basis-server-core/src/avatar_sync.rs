@@ -1,6 +1,8 @@
 mod bundle_codec;
+mod send_workers;
 
 use self::bundle_codec::{AvatarRuntimeConfig, TickBundleCodec};
+pub use self::send_workers::SendWorkerStats;
 use anyhow::Result;
 #[cfg(test)]
 use basis_protocol::avatar_delta::build_delta;
@@ -95,6 +97,8 @@ type PeerIdMap<V> = HashMap<PeerId, V, BuildHasherDefault<PeerIdHasher>>;
 
 #[derive(Debug, Clone)]
 pub struct AvatarSyncConfig {
+    pub max_degree_of_parallelism: i32,
+    pub send_phase_budget_percent: i32,
     pub default_interval_ms: u64,
     pub base_multiplier: f32,
     pub increase_rate: f32,
@@ -698,6 +702,7 @@ struct ReceiverCycle {
 
 struct ReceiverSlicePlan {
     receiver_cycle: usize,
+    tick_period_ms: u64,
     receivers: Vec<(PeerId, Arc<PlayerAvatarState>)>,
     effective_tick_interval_ms: u64,
     bypass_empty: bool,
@@ -1388,6 +1393,7 @@ impl AvatarBundleCache {
 
 #[derive(Debug, Clone, Default)]
 pub struct AvatarSyncStats {
+    pub send: SendWorkerStats,
     pub gpu_distance: GpuDistanceStats,
     pub inbound_updates: u64,
     /// Poses discarded on overflow before a tick drained them.
@@ -2021,8 +2027,7 @@ pub struct AvatarSyncSystem {
     offloaded_pairs: Arc<DashMap<u64, ()>>,
     bypass_reduction_ids: Arc<DashMap<PeerId, ()>>,
     diagnostics: Option<Arc<AvatarSyncDiagnostics>>,
-    // Zero keeps the existing Rayon scheduling; positive values bound send
-    // concurrency independently of the pool used to build receiver packets.
+    // Optional additional socket concurrency limit, independent of the build.
     receiver_flush_lanes: usize,
     #[cfg(target_os = "linux")]
     sendmmsg: bool,
@@ -2359,7 +2364,9 @@ impl AvatarSyncSystem {
             .load(Ordering::Relaxed)
             .checked_div(tick_count)
             .unwrap_or(0);
+        let send = runtime.workers.lock().stats();
         AvatarSyncStats {
+            send,
             gpu_distance: self.distance_offload.lock().stats(),
             inbound_updates: self.counters.inbound_updates.load(Ordering::Relaxed),
             pending_replacements: self.counters.pending_replacements.load(Ordering::Relaxed),
@@ -2453,6 +2460,12 @@ impl AvatarSyncSystem {
         // same wire ID width together in compressed groups.
         peer_states.sort_unstable_by_key(|(id, _)| *id);
         let mut receiver_plan = self.advance_slice_state(&peer_states, config);
+        let workers = runtime_config.workers.lock().begin(
+            tick_start,
+            peer_states.len(),
+            receiver_plan.receiver_cycle,
+            receiver_plan.tick_period_ms,
+        );
         let use_windows = config.enable_bundle_compression
             && !config.spatial_cull_enabled
             && !self.profiler.enabled()
@@ -2544,14 +2557,17 @@ impl AvatarSyncSystem {
         });
         let all_sender_indices = use_cohorts.then(|| (0..peer_states.len()).collect::<Vec<_>>());
         let fixed_unreliable_limit = transport.fixed_unreliable_payload_limit();
-        let receiver_groups = receiver_plan
-            .receivers
-            .par_chunks(if use_cohorts {
-                RECEIVER_COHORT_SIZE
-            } else {
-                RECEIVER_BUILD_MIN_BATCH
-            })
-            .map_init(ReceiverBuildScratch::default, |scratch, receivers| {
+        let group_size = if use_cohorts {
+            RECEIVER_COHORT_SIZE
+        } else {
+            RECEIVER_BUILD_MIN_BATCH
+        };
+        let jobs = workers.min(receiver_plan.receivers.len().div_ceil(group_size));
+        let receiver_groups = build_receiver_groups(
+            &receiver_plan.receivers,
+            group_size,
+            jobs,
+            |scratch, receivers| {
                 let (sessions, mut rows): (Vec<_>, Vec<_>) = receivers
                     .iter()
                     .filter_map(|(receiver_id, receiver_state)| {
@@ -2622,10 +2638,8 @@ impl AvatarSyncSystem {
                         Some((session, batch))
                     })
                     .collect::<Vec<_>>()
-            })
-            // The outer iterator already distributes receiver groups across workers.
-            .flatten_iter()
-            .collect::<Vec<_>>();
+            },
+        );
         let build_micros = build_start.elapsed().as_micros() as u64;
         if collect_extended_metrics || self.profiler.enabled() {
             // Count the final, MTU-filtered batches once, off the parallel build path.
@@ -2658,10 +2672,20 @@ impl AvatarSyncSystem {
             transport.clone(),
             receiver_groups,
             self.diagnostics.as_deref(),
-            self.receiver_flush_lanes,
+            if self.receiver_flush_lanes == 0 {
+                jobs
+            } else {
+                jobs.min(self.receiver_flush_lanes)
+            },
             #[cfg(target_os = "linux")]
             self.sendmmsg,
         )?;
+        runtime_config.workers.lock().record(
+            peer_states.len() as u64 * receiver_plan.receivers.len() as u64,
+            jobs,
+            receiver_plan.tick_period_ms,
+            build_start.elapsed(),
+        );
         if let Some(diagnostics) = self.diagnostics.as_ref() {
             diagnostics.maybe_emit(&self.states, &self.tracking);
         }
@@ -3482,6 +3506,7 @@ impl AvatarSyncSystem {
             .max(state.smoothed_tick_micros.div_ceil(1_000));
         ReceiverSlicePlan {
             receiver_cycle,
+            tick_period_ms: state.tick_period_ms,
             receivers: selected,
             effective_tick_interval_ms,
             bypass_empty,
@@ -3816,6 +3841,31 @@ fn packetize_cohort<'a>(
     }
 }
 
+// Partition whole groups, never individual receivers within a compression
+// cohort. One job runs inline without waking the pool. Each job owns scratch.
+fn build_receiver_groups<T: Sync, S: Default, R: Send>(
+    receivers: &[T],
+    group_size: usize,
+    jobs: usize,
+    build: impl Fn(&mut S, &[T]) -> Vec<R> + Sync,
+) -> Vec<R> {
+    let groups = receivers.len().div_ceil(group_size);
+    let run = |job: usize| {
+        let start = (job * groups / jobs) * group_size;
+        let end = (((job + 1) * groups / jobs) * group_size).min(receivers.len());
+        let mut scratch = S::default();
+        let mut results = Vec::with_capacity(end - start);
+        for group in receivers[start..end].chunks(group_size) {
+            results.extend(build(&mut scratch, group));
+        }
+        results
+    };
+    if jobs == 1 {
+        return run(0);
+    }
+    (0..jobs).into_par_iter().flat_map_iter(run).collect()
+}
+
 fn flush_receiver_groups_parallel<'a>(
     transport: TransportHandle,
     receiver_groups: Vec<(basis_transport::PeerSession, OutboundAvatarBatch<'a>)>,
@@ -3830,7 +3880,7 @@ fn flush_receiver_groups_parallel<'a>(
         } else {
             receiver_groups.len().div_ceil(flush_lanes)
         };
-        return receiver_groups.par_chunks(width).try_for_each(|chunk| {
+        let send_chunk = |chunk: &[(basis_transport::PeerSession, OutboundAvatarBatch<'a>)]| {
             let record = |diagnostics: &AvatarSyncDiagnostics, queued| {
                 for (_, batch) in chunk {
                     diagnostics.record_batch(batch.receiver, &batch.diagnostic_items, queued);
@@ -3852,7 +3902,11 @@ fn flush_receiver_groups_parallel<'a>(
                 record(diagnostics, true);
             }
             Ok(())
-        });
+        };
+        if flush_lanes == 1 {
+            return send_chunk(&receiver_groups);
+        }
+        return receiver_groups.par_chunks(width).try_for_each(send_chunk);
     }
     let flush_batch = |(session, batch): &(
         basis_transport::PeerSession,
@@ -3876,6 +3930,9 @@ fn try_for_each_receiver_flush<T: Sync>(
     flush_lanes: usize,
     flush_batch: impl Fn(&T) -> Result<()> + Sync + Send,
 ) -> Result<()> {
+    if flush_lanes == 1 {
+        return receivers.iter().try_for_each(flush_batch);
+    }
     if flush_lanes > 0 {
         // Partition into at most N jobs, rather than changing the global build
         // pool or creating more threads. Each job emits its receivers serially.
@@ -4849,6 +4906,64 @@ mod tests {
     }
 
     #[test]
+    fn worker_spread_preserves_cohort_boundaries_and_visits_each_receiver_once() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .unwrap();
+        for size in [RECEIVER_BUILD_MIN_BATCH, RECEIVER_COHORT_SIZE] {
+            for count in [1, 15, 16, 17, 129, 601] {
+                let receivers = (0..count).collect::<Vec<_>>();
+                for workers in [1, 2, 3, 5, 8] {
+                    let jobs = workers.min(receivers.len().div_ceil(size));
+                    let allocations = AtomicUsize::new(0);
+                    let active = AtomicUsize::new(0);
+                    let result = pool.install(|| {
+                        let caller = thread::current().id();
+                        build_receiver_groups(&receivers, size, jobs, |used: &mut bool, group| {
+                            if !*used {
+                                *used = true;
+                                allocations.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if jobs == 1 {
+                                assert_eq!(thread::current().id(), caller);
+                            }
+                            assert!(active.fetch_add(1, Ordering::SeqCst) < jobs);
+                            assert_eq!(group[0] % size, 0);
+                            assert_eq!(group.len(), size.min(count - group[0]));
+                            thread::yield_now();
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            group.to_vec()
+                        })
+                    });
+                    assert_eq!(result, receivers);
+                    assert_eq!(allocations.load(Ordering::Relaxed), jobs);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn send_settings_refresh_isolated_from_old_ticks_and_unrelated_edits() {
+        let mut settings = receiver_build_test_config();
+        let system = AvatarSyncSystem::new(settings.clone());
+        let before = system.config.read().workers.clone();
+        settings.bundle_zstd_level += 1;
+        system.update_config(settings.clone());
+        assert!(Arc::ptr_eq(&before, &system.config.read().workers));
+        settings.max_degree_of_parallelism = 1;
+        system.update_config(settings.clone());
+        let pinned = system.config.read().workers.clone();
+        assert!(!Arc::ptr_eq(&before, &pinned));
+        settings.send_phase_budget_percent = 70;
+        system.update_config(settings);
+        pinned.lock().record(1_000, 1, 4, Duration::from_millis(1));
+        let send = system.stats().send;
+        assert_eq!((send.workers, send.cap, send.budget_percent), (1, 1, 70));
+        assert_eq!(send.pairs_per_worker_ms, 0.0);
+    }
+
+    #[test]
     fn receiver_flush_visits_every_receiver_once_with_bounded_concurrency() {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(8)
@@ -5767,6 +5882,8 @@ mod tests {
 
     pub(super) fn receiver_build_test_config() -> AvatarSyncConfig {
         AvatarSyncConfig {
+            max_degree_of_parallelism: 0,
+            send_phase_budget_percent: 0,
             default_interval_ms: 1,
             base_multiplier: 1.0,
             increase_rate: 0.005,
@@ -8033,6 +8150,8 @@ mod tests {
     #[test]
     fn interval_byte_matches_csharp_formula() {
         let config = AvatarSyncConfig {
+            max_degree_of_parallelism: 0,
+            send_phase_budget_percent: 0,
             default_interval_ms: 50,
             base_multiplier: 1.0,
             increase_rate: 0.005,
@@ -8068,6 +8187,8 @@ mod tests {
     #[test]
     fn adaptive_keyframe_interval_matches_current_csharp_rules() {
         let mut config = AvatarSyncConfig {
+            max_degree_of_parallelism: 0,
+            send_phase_budget_percent: 0,
             default_interval_ms: 50,
             base_multiplier: 1.0,
             increase_rate: 0.005,
@@ -8329,6 +8450,8 @@ mod tests {
     fn slicing_adapts_from_cycle_wall_time_with_hysteresis() {
         let finished_at = Instant::now();
         let config = AvatarSyncConfig {
+            max_degree_of_parallelism: 0,
+            send_phase_budget_percent: 0,
             default_interval_ms: 50,
             base_multiplier: 1.0,
             increase_rate: 0.005,
