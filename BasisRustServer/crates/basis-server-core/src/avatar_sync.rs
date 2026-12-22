@@ -1449,6 +1449,7 @@ pub struct AvatarSyncStats {
 #[derive(Debug, Default)]
 struct AvatarSyncCounters {
     sendmmsg_datagrams: AtomicU64,
+    overlapped_passes: AtomicU64,
     inbound_updates: AtomicU64,
     pending_replacements: AtomicU64,
     pending_buffered: AtomicU64,
@@ -1528,7 +1529,7 @@ impl AvatarSyncDiagnostics {
 
     fn write_global_sample(&self, elapsed_ms: u64) {
         let line = format!(
-            "{elapsed_ms},{},{},{},{},{},{},{},{},{},{}\n",
+            "{elapsed_ms},{},{},{},{},{},{},{},{},{},{},{}\n",
             self.counters.inbound_updates.load(Ordering::Relaxed),
             self.counters
                 .outbound_logical_avatar_sends
@@ -1541,6 +1542,7 @@ impl AvatarSyncDiagnostics {
             self.counters.pending_replacements.load(Ordering::Relaxed),
             self.counters.sendmmsg_datagrams.load(Ordering::Relaxed),
             self.counters.pending_buffered.load(Ordering::Relaxed),
+            self.counters.overlapped_passes.load(Ordering::Relaxed),
         );
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
@@ -1615,7 +1617,7 @@ impl AvatarSyncDiagnostics {
             }
             if std::fs::write(
                 &self.global_output_path,
-                "elapsed_ms,inbound_updates,outbound_logical_avatar_sends,tick_count,tick_micros,build_micros,flush_micros,outbound_messages,pending_replacements,sendmmsg_datagrams,pending_buffered\n",
+                "elapsed_ms,inbound_updates,outbound_logical_avatar_sends,tick_count,tick_micros,build_micros,flush_micros,outbound_messages,pending_replacements,sendmmsg_datagrams,pending_buffered,overlapped_passes\n",
             )
             .is_err()
             {
@@ -2058,6 +2060,7 @@ pub struct AvatarSyncSystem {
     diagnostics: Option<Arc<AvatarSyncDiagnostics>>,
     // Optional additional socket concurrency limit, independent of the build.
     receiver_flush_lanes: usize,
+    overlap_avatar_sends: bool,
     #[cfg(target_os = "linux")]
     sendmmsg: bool,
 }
@@ -2096,6 +2099,7 @@ impl AvatarSyncSystem {
             diagnostics,
             #[cfg(target_os = "linux")]
             sendmmsg: env_bool("BASIS_AVATAR_SENDMMSG").unwrap_or(true),
+            overlap_avatar_sends: env_bool("BASIS_AVATAR_OVERLAP_SENDS").unwrap_or(false),
             receiver_flush_lanes: env_usize("BASIS_AVATAR_FLUSH_LANES")
                 .unwrap_or(if cfg!(windows) {
                     6
@@ -2582,10 +2586,35 @@ impl AvatarSyncSystem {
             RECEIVER_BUILD_MIN_BATCH
         };
         let jobs = workers.min(receiver_plan.receivers.len().div_ceil(group_size));
-        let receiver_groups = build_receiver_groups(
+        let flush_jobs = if self.receiver_flush_lanes == 0 {
+            jobs
+        } else {
+            jobs.min(self.receiver_flush_lanes)
+        };
+        // When the serial socket flush is holding up the next snapshot,
+        // send finished chunks while the pool builds the rest of this tick.
+        // Keep pinned widths and the colocated compression path unchanged.
+        let overlap = cfg!(target_os = "linux")
+            && self.overlap_avatar_sends
+            && large_room
+            && !use_cohorts
+            && config.max_degree_of_parallelism <= 0
+            && self.receiver_flush_lanes == 1
+            && receiver_plan.receivers.len() >= 256
+            && receiver_plan.effective_tick_interval_ms
+                > MAX_AVATAR_TICK_INTERVAL_MS + AVATAR_TICK_INTERVAL_MS
+            && rayon::current_num_threads() > 1
+            && rayon::current_thread_index().is_none();
+        if overlap && self.diagnostics.is_some() {
+            self.counters
+                .overlapped_passes
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let (build_work, flush_elapsed) = run_receiver_pass(
             &receiver_plan.receivers,
             group_size,
             jobs,
+            overlap,
             |scratch: &mut ReceiverBuildScratch<'_>, receivers, out| {
                 if !use_cohorts {
                     for (receiver_id, receiver_state) in receivers {
@@ -2712,57 +2741,54 @@ impl AvatarSyncSystem {
                     out.push((session, batch));
                 }
             },
-        );
-        let build_elapsed = build_start.elapsed();
-        let build_micros = build_elapsed.as_micros() as u64;
-        if collect_extended_metrics || self.profiler.enabled() {
-            // Count the final, MTU-filtered batches once, off the parallel build path.
-            let mut logical = 0u64;
-            let mut messages = 0u64;
-            for (_, batch) in &receiver_groups {
-                logical += batch.logical_sends as u64;
-                messages += batch.sends.len() as u64;
-            }
-            self.profiler.add_sends(logical);
-            if collect_extended_metrics {
-                self.counters
-                    .build_micros
-                    .fetch_add(build_micros, Ordering::Relaxed);
-                self.counters
-                    .outbound_logical_avatar_sends
-                    .fetch_add(logical, Ordering::Relaxed);
-                self.counters
-                    .outbound_messages
-                    .fetch_add(messages, Ordering::Relaxed);
-                self.counters
-                    .outbound_batches
-                    .fetch_add(receiver_groups.len() as u64, Ordering::Relaxed);
-            }
+            |receiver_groups| {
+                if collect_extended_metrics || self.profiler.enabled() {
+                    // Count the final, MTU-filtered batches once, off the parallel build path.
+                    let mut logical = 0u64;
+                    let mut messages = 0u64;
+                    for (_, batch) in &receiver_groups {
+                        logical += batch.logical_sends as u64;
+                        messages += batch.sends.len() as u64;
+                    }
+                    self.profiler.add_sends(logical);
+                    if collect_extended_metrics {
+                        self.counters
+                            .outbound_logical_avatar_sends
+                            .fetch_add(logical, Ordering::Relaxed);
+                        self.counters
+                            .outbound_messages
+                            .fetch_add(messages, Ordering::Relaxed);
+                        self.counters
+                            .outbound_batches
+                            .fetch_add(receiver_groups.len() as u64, Ordering::Relaxed);
+                    }
+                }
+                flush_receiver_groups_parallel(
+                    transport.clone(),
+                    receiver_groups,
+                    self.diagnostics.as_deref(),
+                    flush_jobs,
+                    #[cfg(target_os = "linux")]
+                    self.sendmmsg,
+                )
+            },
+        )?;
+        let pass_elapsed = build_start.elapsed();
+        // Charge overlapped time once to the tick, and each builder's actual
+        // work to the worker controller.
+        let build_micros = pass_elapsed.saturating_sub(flush_elapsed).as_micros() as u64;
+        if collect_extended_metrics {
+            self.counters
+                .build_micros
+                .fetch_add(build_micros, Ordering::Relaxed);
         }
         self.profiler
             .add_phase_micros(BsrPhase::Update, build_micros);
-        let flush_start = Instant::now();
-        let flush_jobs = if self.receiver_flush_lanes == 0 {
-            jobs
-        } else {
-            jobs.min(self.receiver_flush_lanes)
-        };
-        flush_receiver_groups_parallel(
-            transport.clone(),
-            receiver_groups,
-            self.diagnostics.as_deref(),
-            flush_jobs,
-            #[cfg(target_os = "linux")]
-            self.sendmmsg,
-        )?;
-        let flush_elapsed = flush_start.elapsed();
-        runtime_config.workers.lock().record_phases(
+        runtime_config.workers.lock().record_pass(
             peer_states.len() as u64 * receiver_plan.receivers.len() as u64,
-            jobs,
-            flush_jobs,
             receiver_plan.tick_period_ms,
-            build_elapsed,
-            flush_elapsed,
+            pass_elapsed,
+            build_work + flush_elapsed * flush_jobs as u32,
         );
         if let Some(diagnostics) = self.diagnostics.as_ref() {
             diagnostics.maybe_emit(&self.states, &self.tracking);
@@ -3995,6 +4021,68 @@ fn packetize_cohort<'a>(
     }
 }
 
+const RECEIVERS_PER_FLUSH: usize = 48;
+
+fn receiver_partition<T>(receivers: &[T], group_size: usize, jobs: usize, job: usize) -> &[T] {
+    let groups = receivers.len().div_ceil(group_size);
+    let first = (job * groups / jobs) * group_size;
+    let end = (((job + 1) * groups / jobs) * group_size).min(receivers.len());
+    &receivers[first..end]
+}
+
+// The tick thread is the only consumer. Builders borrow this tick's snapshot
+// and join before the next one, so no recipient's updates can overtake a tick.
+fn run_receiver_pass<T: Sync, S: Default, R: Send>(
+    receivers: &[T],
+    group_size: usize,
+    jobs: usize,
+    overlap: bool,
+    build: impl Fn(&mut S, &[T], &mut Vec<R>) + Sync,
+    mut flush: impl FnMut(Vec<R>) -> Result<()>,
+) -> Result<(Duration, Duration)> {
+    if !overlap {
+        let start = Instant::now();
+        let groups = build_receiver_groups(receivers, group_size, jobs, build);
+        let work = start.elapsed() * jobs as u32;
+        let start = Instant::now();
+        flush(groups)?;
+        return Ok((work, start.elapsed()));
+    }
+    rayon::in_place_scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(jobs);
+        let chunk = RECEIVERS_PER_FLUSH.div_ceil(group_size) * group_size;
+        for job in 0..jobs {
+            let partition = receiver_partition(receivers, group_size, jobs, job);
+            let tx = tx.clone();
+            let build = &build;
+            scope.spawn(move |_| {
+                let mut scratch = S::default();
+                for part in partition.chunks(chunk) {
+                    let start = Instant::now();
+                    let mut out = Vec::with_capacity(part.len());
+                    for group in part.chunks(group_size) {
+                        build(&mut scratch, group, &mut out);
+                    }
+                    if tx.send((out, start.elapsed())).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let mut build_work = Duration::ZERO;
+        let mut flush_time = Duration::ZERO;
+        // Dropping rx on error also unblocks any builder waiting for space.
+        for (batches, elapsed) in rx {
+            build_work += elapsed;
+            let start = Instant::now();
+            flush(batches)?;
+            flush_time += start.elapsed();
+        }
+        Ok((build_work, flush_time))
+    })
+}
+
 // Partition whole groups, never individual receivers within a compression
 // cohort. One job runs inline without waking the pool. Each job owns scratch.
 fn build_receiver_groups<T: Sync, S: Default, R: Send>(
@@ -4003,13 +4091,11 @@ fn build_receiver_groups<T: Sync, S: Default, R: Send>(
     jobs: usize,
     build: impl Fn(&mut S, &[T], &mut Vec<R>) + Sync,
 ) -> Vec<R> {
-    let groups = receivers.len().div_ceil(group_size);
     let run = |job: usize| {
-        let start = (job * groups / jobs) * group_size;
-        let end = (((job + 1) * groups / jobs) * group_size).min(receivers.len());
+        let partition = receiver_partition(receivers, group_size, jobs, job);
         let mut scratch = S::default();
-        let mut results = Vec::with_capacity(end - start);
-        for group in receivers[start..end].chunks(group_size) {
+        let mut results = Vec::with_capacity(partition.len());
+        for group in partition.chunks(group_size) {
             build(&mut scratch, group, &mut results);
         }
         results
@@ -5057,6 +5143,73 @@ mod tests {
         assert_eq!(row.get(&u16::MAX).unwrap().incarnation, 9);
         row.remove(&100);
         assert!(row.get(&100).is_none());
+    }
+
+    #[test]
+    fn overlapped_pass_flushes_before_build_finishes_and_preserves_receiver_order() {
+        let count = RECEIVERS_PER_FLUSH * 5 + 3;
+        let receivers: Vec<_> = (0..count).collect();
+        let tick = thread::current().id();
+        let sent = AtomicUsize::new(0);
+        let mut delivered = Vec::new();
+        run_receiver_pass(
+            &receivers,
+            RECEIVER_BUILD_MIN_BATCH,
+            1,
+            true,
+            |_: &mut (), group, out| {
+                // With one builder and one queued chunk, the first flush
+                // must finish before the fourth chunk can start.
+                if group[0] >= 3 * RECEIVERS_PER_FLUSH {
+                    assert!(sent.load(Ordering::Acquire) > 0);
+                }
+                out.extend_from_slice(group);
+            },
+            |chunk| {
+                assert_eq!(thread::current().id(), tick);
+                assert!(chunk.len() <= RECEIVERS_PER_FLUSH);
+                sent.fetch_add(chunk.len(), Ordering::Release);
+                delivered.extend(chunk);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(delivered, receivers);
+    }
+
+    #[test]
+    fn overlapped_jobs_visit_uneven_groups_once_and_stop_on_flush_error() {
+        let receivers: Vec<_> = (0..601).collect();
+        for fail in [false, true] {
+            let mut seen = Vec::new();
+            let mut calls = 0;
+            let result = run_receiver_pass(
+                &receivers,
+                RECEIVER_BUILD_MIN_BATCH,
+                3,
+                true,
+                |_: &mut (), group, out| {
+                    assert_eq!(group[0] % RECEIVER_BUILD_MIN_BATCH, 0);
+                    out.extend_from_slice(group);
+                },
+                |chunk| {
+                    calls += 1;
+                    if fail {
+                        anyhow::bail!("stop sending");
+                    }
+                    seen.extend(chunk);
+                    Ok(())
+                },
+            );
+            if fail {
+                assert_eq!(result.unwrap_err().to_string(), "stop sending");
+                assert_eq!(calls, 1);
+            } else {
+                result.unwrap();
+                seen.sort_unstable();
+                assert_eq!(seen, receivers);
+            }
+        }
     }
 
     #[test]
