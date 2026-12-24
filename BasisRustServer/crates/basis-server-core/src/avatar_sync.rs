@@ -590,6 +590,15 @@ impl SenderTracking {
         }
     }
 
+    // A partial send may have lost a keyframe. Send full poses on the next
+    // update without replaying the successfully delivered prefix.
+    fn invalidate_delta_baselines(&mut self) {
+        for sender in self.values_mut() {
+            sender.baseline_keyframe_generation = 0;
+            sender.baseline_quality = u8::MAX;
+        }
+    }
+
     fn reset_all_baselines(&mut self) {
         self.last_seen_dense.fill(0);
         for sender in self.values_mut() {
@@ -2760,7 +2769,7 @@ impl AvatarSyncSystem {
         flush_receiver_groups_parallel(
             transport.clone(),
             receiver_groups,
-            self.diagnostics.as_deref(),
+            self,
             flush_jobs,
             #[cfg(target_os = "linux")]
             self.sendmmsg,
@@ -4033,10 +4042,23 @@ fn build_receiver_groups<T: Sync, S: Default, R: Send>(
 fn flush_receiver_groups_parallel<'a>(
     transport: TransportHandle,
     receiver_groups: Vec<(basis_transport::PeerSession, OutboundAvatarBatch<'a>)>,
-    diagnostics: Option<&AvatarSyncDiagnostics>,
+    system: &AvatarSyncSystem,
     flush_lanes: usize,
     #[cfg(target_os = "linux")] sendmmsg: bool,
 ) -> Result<()> {
+    let diagnostics = system.diagnostics.as_deref();
+    let invalidate = |session: &basis_transport::PeerSession| {
+        let Some(row) = system
+            .tracking
+            .get(&session.peer_id())
+            .map(|row| Arc::clone(row.value()))
+        else {
+            return;
+        };
+        if transport.is_current_session(session) {
+            row.lock().senders.invalidate_delta_baselines();
+        }
+    };
     #[cfg(target_os = "linux")]
     if sendmmsg && receiver_groups.len() > 1 {
         let width = if flush_lanes == 0 {
@@ -4053,10 +4075,11 @@ fn flush_receiver_groups_parallel<'a>(
             if let Some(diagnostics) = diagnostics {
                 record(diagnostics, false);
             }
-            let batched = transport.try_send_unreliable_groups(
+            let batched = transport.try_send_unreliable_groups_with_failures(
                 chunk
                     .iter()
                     .map(|(session, batch)| (session, batch.sends.as_slice())),
+                invalidate,
             )?;
             if let Some(diagnostics) = diagnostics {
                 diagnostics
@@ -4083,7 +4106,9 @@ fn flush_receiver_groups_parallel<'a>(
         if let Some(diagnostics) = diagnostics {
             diagnostics.record_batch(batch.receiver, &batch.diagnostic_items, false);
         }
-        transport.try_send_session_many_unreliable_packets(session, &batch.sends)?;
+        transport
+            .try_send_session_many_unreliable_packets(session, &batch.sends)
+            .inspect_err(|_| invalidate(session))?;
         if let Some(diagnostics) = diagnostics {
             diagnostics.record_batch(batch.receiver, &batch.diagnostic_items, true);
         }
@@ -5078,6 +5103,13 @@ mod tests {
         assert!(row.dense.len() <= 2);
         assert_eq!(row.get(&100).unwrap().baseline_keyframe_generation, 41);
         assert_eq!(row.get(&u16::MAX).unwrap().incarnation, 9);
+        row.invalidate_delta_baselines();
+        for id in [100, u16::MAX] {
+            let sender = row.get(&id).unwrap();
+            assert_eq!(sender.baseline_keyframe_generation, 0);
+            assert_eq!(sender.baseline_quality, u8::MAX);
+            assert_eq!(sender.last_seen_generation, 42);
+        }
         row.remove(&100);
         assert!(row.get(&100).is_none());
     }

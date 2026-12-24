@@ -43,6 +43,16 @@ impl TransportHandle {
         &self,
         groups: impl IntoIterator<Item = (&'a PeerSession, &'a [T])>,
     ) -> Result<usize> {
+        self.try_send_unreliable_groups_with_failures(groups, |_| {})
+    }
+
+    /// Report hard failures per destination so the caller can recover state
+    /// for that session without replaying successful datagrams.
+    pub fn try_send_unreliable_groups_with_failures<'a, T: UnreliablePacket + 'a>(
+        &self,
+        groups: impl IntoIterator<Item = (&'a PeerSession, &'a [T])>,
+        mut on_failure: impl FnMut(&PeerSession),
+    ) -> Result<usize> {
         let (bytes, addrs) = SENDMMSG_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             scratch.bytes.clear();
@@ -84,7 +94,7 @@ impl TransportHandle {
                     .read()
                     .contains(&session.state.addr);
             let result = if ordinary {
-                batch.flush(self);
+                batch.flush(self, &mut on_failure);
                 self.try_send_session_many_unreliable_packets(session, packets)
                     .map(|_| ())
             } else {
@@ -93,16 +103,17 @@ impl TransportHandle {
                     batch.bytes.extend_from_slice(packet);
                     batch.entries.push((session, start..batch.bytes.len()));
                     if batch.entries.len() == LIMIT {
-                        batch.flush(self);
+                        batch.flush(self, &mut on_failure);
                     }
                     Ok(())
                 })
             };
             if let Err(err) = result {
+                on_failure(session);
                 batch.first_error.get_or_insert(err);
             }
         }
-        batch.flush(self);
+        batch.flush(self, &mut on_failure);
         batch.addrs.clear();
         if batch.bytes.capacity() <= 256 * 1024 {
             SENDMMSG_SCRATCH.with(|cell| {
@@ -116,7 +127,7 @@ impl TransportHandle {
 }
 
 impl Batch<'_> {
-    fn flush(&mut self, handle: &TransportHandle) {
+    fn flush(&mut self, handle: &TransportHandle, on_failure: &mut impl FnMut(&PeerSession)) {
         if self.entries.is_empty() {
             return;
         }
@@ -172,6 +183,7 @@ impl Batch<'_> {
                 handle.try_send_non_reliable_raw_to(&self.bytes[range.clone()], session.state.addr)
             {
                 // A hard error for one destination must not discard the rest of the chunk.
+                on_failure(session);
                 self.first_error.get_or_insert(err);
             }
         }
