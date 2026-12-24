@@ -3604,7 +3604,16 @@ fn blocking_read_thread(
 ) {
     let mut buf = vec![0u8; 64 * 1024];
     while !handle.shutdown.load(Ordering::Relaxed) {
-        match raw_socket.recv_from(&mut buf) {
+        let received = raw_socket.recv_from(&mut buf);
+        // A busy socket may never time out. Check for runtime teardown before
+        // dispatching a packet that arrived while the thread was blocked.
+        if !matches!(
+            drop_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ) {
+            break;
+        }
+        match received {
             Ok((len, remote_addr)) => {
                 if handle.statistics_enabled() {
                     handle
@@ -3639,15 +3648,7 @@ fn blocking_read_thread(
                     std::io::ErrorKind::WouldBlock
                         | std::io::ErrorKind::TimedOut
                         | std::io::ErrorKind::Interrupted
-                ) =>
-            {
-                if matches!(
-                    drop_rx.try_recv(),
-                    Ok(()) | Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-                ) {
-                    break;
-                }
-            }
+                ) => {}
             Err(err) => {
                 rt_handle.block_on(cold_recv_error(&tx, err));
             }
@@ -9564,6 +9565,32 @@ mod tests {
             assert!(!handle.by_addr.contains_key(&addr));
             assert!(handle.retired_peer_ids.lock().contains(&old_peer));
         }
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn blocking_receiver_observes_runtime_drop_even_with_ready_datagrams() {
+        let (handle, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
+        let socket = std::net::UdpSocket::bind(loopback_addr(0)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let addr = socket.local_addr().unwrap();
+        socket
+            .send_to(&[PacketProperty::Unreliable as u8], addr)
+            .unwrap();
+        let (tx, _rx) = mpsc::channel(1);
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel();
+        drop(drop_tx);
+        blocking_read_thread(
+            handle.clone(),
+            tx,
+            Arc::new(socket),
+            tokio::runtime::Handle::current(),
+            drop_rx,
+        );
+        assert_eq!(handle.stats_snapshot().raw_packets_received, 0);
         handle.shutdown();
     }
 
