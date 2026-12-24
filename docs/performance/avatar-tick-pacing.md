@@ -1,8 +1,9 @@
 # Avatar tick pacing at 600 and 601 peers
 
-See the [latest matched results](#matched-benchmark-results-601-and-600-peers)
-for the comparison with C# and the previous Rust scheduler. Earlier sections
-describe how the worker and batching defaults evolved.
+The server builds avatar packets in parallel, then sends the completed batches.
+It measures each phase separately to size the next pass. See the
+[C# comparison](#matched-benchmark-results-601-and-600-peers) and the
+[sustained voice summary](sustained-voice-600.md) for results and limits.
 
 The Rust loop used to start another pass as soon as 4 ms had elapsed. At
 601 active avatars, a full pass can check 360,600 directed pairs. The default
@@ -25,8 +26,9 @@ updates also reduces the number of small per-receiver flushes.
 - With extended metrics enabled, `tick_period_ms` in the avatar timing line
   reports the requested period. `smooth_tick_us` measures work. The receiver
   cycle and observer gaps can be longer when work exceeds budget.
-- Receiver groups run in parallel. The tick thread counts the final messages,
-  logical sends and batches as each group of results becomes ready to flush.
+- Receiver groups run in parallel. Within a completed group the loop collects
+  its batches serially. It totals the final messages, logical sends and batches
+  once per tick, removing shared counter writes from the receiver workers.
 - Each sender has up to eight pending poses. They drain in sequence order on
   one worker, with a single current pose available to receivers after the
   drain. Additional poses in a burst increment `pending_buffered`. An overflow
@@ -47,10 +49,8 @@ millisecond and by the available send budget, rounding up. The budget is
 The avatar base interval still controls the intended per-pair cadence.
 
 Each measurement uses the actual receiver count, including a shorter last
-slice. The controller uses elapsed wall time for throughput and duty. It
-uses the combined time spent building and flushing for per-worker capacity.
-Concurrent building and sending count once toward the elapsed deadline.
-The controller discounts older samples
+slice. The controller weights build and flush time by their respective job
+counts so that a serial flush counts as one worker. It discounts older samples
 by 10% per pass and ignores passes shorter than 0.25 ms for throughput.
 The controller gives back one worker per step as demand falls. It can
 double the worker count per step while smoothed process CPU is at most 70%
@@ -64,7 +64,7 @@ rate. See [voice under movement load](voice-walk-600.md) for the 600-client test
 An empty room resets the estimate. A run of 24 short passes ends a pending
 trial and lets the scheduler return to its starting width.
 
-Rust shares Rayon's existing pool. A single build job normally runs on the tick thread. Larger
+Rust shares Rayon's existing pool. One job runs on the tick thread. Larger
 passes split whole compression groups across jobs, keeping each receiver's
 packets in order. Voice workers, UDP receive threads and avatar input
 processing keep their own scheduling. Rust has one send socket and no C#
@@ -74,28 +74,6 @@ remainder rounded down and clamped to 1–4 workers, and can try up to eight
 workers within that remainder. A four-CPU process starts at one and may
 try two. The Rayon pool size always bounds the job count. A positive
 `BASIS_AVATAR_FLUSH_LANES` can further limit concurrent socket sends.
-
-### Overlapping avatar builds and sends
-
-The experimental `BASIS_AVATAR_OVERLAP_SENDS=1` option is off by default.
-On Linux with automatic worker sizing and one flush lane, a slow pass can
-send completed groups while Rayon builds the remaining receivers. This
-applies to spread-out rooms of 128–4,096 active avatars with compression
-enabled, spatial culling and profiling off, and at least 256 receivers in
-the current slice. It requires a multithreaded pool and a tick thread outside
-that pool. The trigger is an effective tick interval above 16 ms. The
-ordinary path resumes as soon as the interval falls back within that limit.
-
-Each builder hands off up to 48 receivers at a time. The queue holds one
-chunk per build job. The tick thread owns the socket flush and waits for
-the whole pass before taking the next sender snapshot. A receiver belongs
-to one group per pass. Receivers can finish in different orders without
-reordering updates to any individual receiver.
-
-The diagnostic global CSV field `overlapped_passes` counts uses of this path.
-For these passes, `build_micros` covers elapsed time outside the flush and
-`flush_micros` includes time spent sending while other groups are still being
-built. See the [sustained voice measurements](sustained-voice-600.md).
 
 `/health` exposes `sendWorkers`, `sendWorkerCap`, `sendBudgetPercent`,
 `sendDuty` and `pairsPerWorkerMs` in `extended.avatarTiming` and in
@@ -407,6 +385,8 @@ Three sources dominated the excess CPU:
 
 ### Failed or abandoned trials
 
+- **Overlapping avatar builds and sends on Linux** used more CPU and
+  delivered fewer poses in both [90-second voice trials](sustained-voice-600.md).
 - **Second Tokio `current_thread` runtime on `BSR-UdpRecv`:** Kept
   `handle.socket` registered on the main Tokio reactor, causing every UDP
   datagram to wake both epoll reactors (8.4% combined CPU). Replaced with the

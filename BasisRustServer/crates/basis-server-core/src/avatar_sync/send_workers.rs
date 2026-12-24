@@ -192,28 +192,31 @@ impl SendWorkers {
 
     #[cfg(test)]
     pub fn record(&mut self, pairs: u64, jobs: usize, period_ms: u64, elapsed: Duration) {
-        self.record_pass(pairs, period_ms, elapsed, elapsed * jobs as u32);
+        self.record_phases(pairs, jobs, jobs, period_ms, elapsed, Duration::ZERO);
     }
 
-    // Wall time determines whether the pass met its budget. Worker time sums
-    // concurrent work, including socket sends, to size the next assignment.
-    pub fn record_pass(
+    pub fn record_phases(
         &mut self,
         pairs: u64,
+        build_jobs: usize,
+        flush_jobs: usize,
         period_ms: u64,
-        elapsed: Duration,
-        worker_time: Duration,
+        build_elapsed: Duration,
+        flush_elapsed: Duration,
     ) {
-        let busy_ms = elapsed.as_secs_f64() * 1000.0;
+        let build_ms = build_elapsed.as_secs_f64() * 1000.0;
+        let flush_ms = flush_elapsed.as_secs_f64() * 1000.0;
+        let busy_ms = build_ms + flush_ms;
         let duty = busy_ms / self.budget_ms(period_ms);
         smooth(&mut self.stats.duty, duty, 0.1);
-        if pairs == 0 || worker_time.is_zero() || busy_ms < 0.25 {
+        if pairs == 0 || build_jobs == 0 || busy_ms < 0.25 {
             self.untimed_passes = self.untimed_passes.saturating_add(1);
             return;
         }
         self.untimed_passes = 0;
         let rate = pairs as f64 / busy_ms;
-        let worker_ms = worker_time.as_secs_f64() * 1000.0;
+        let flush_width = flush_jobs.max(1) as f64;
+        let worker_ms = build_ms * build_jobs as f64 + flush_ms * flush_width;
         let per_worker_rate = pairs as f64 / worker_ms.max(busy_ms);
         smooth(&mut self.aggregate_rate, rate, 0.1);
         smooth(&mut self.stats.pairs_per_worker_ms, per_worker_rate, 0.1);
@@ -429,13 +432,16 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_work_counts_once_for_duty_and_per_worker_for_capacity() {
+    fn duty_counts_elapsed_time_and_capacity_weights_each_phase() {
         let mut controller = SendWorkers::with_capacity(4, 4, 0, 50);
-        controller.record_pass(
+        // Two builders for 4 ms, then one sender for 2 ms.
+        controller.record_phases(
             12_000,
+            2,
+            1,
             12,
-            Duration::from_millis(6),
-            Duration::from_millis(10),
+            Duration::from_millis(4),
+            Duration::from_millis(2),
         );
         assert_eq!(controller.stats.duty, 1.0);
         assert_eq!(controller.aggregate_rate, 2_000.0);
@@ -447,21 +453,25 @@ mod tests {
         let now = Instant::now();
         let mut controller = SendWorkers::with_capacity(4, 4, 0, 60);
         // Seed at 2 workers after a heavy tick.
-        controller.record_pass(
+        controller.record_phases(
             10_000,
+            1,
+            1,
             12,
-            Duration::from_millis(9),
-            Duration::from_millis(9),
+            Duration::from_millis(5),
+            Duration::from_millis(4),
         );
         controller.tune(now, 100, 1, 12);
         assert_eq!(controller.stats.workers, 2);
         // Complete trial with a faster build and serial flush (1 lane).
         for _ in 0..TRIAL_PASSES {
-            controller.record_pass(
+            controller.record_phases(
                 10_000,
+                2,
+                1,
                 12,
-                Duration::from_millis(5),
-                Duration::from_millis(6),
+                Duration::from_millis(1),
+                Duration::from_millis(4),
             );
         }
         // Single-worker cost is 2*1ms + 4ms = 6ms <= 7.2ms budget, so it scales back to 1.
