@@ -1,6 +1,8 @@
 //! Linux batching for a chunk of avatar receivers. Framing is shared with the
 //! ordinary compact path. No datagrams are held past the end of the chunk.
-use super::{DeliveryMethod, PeerSession, Result, TransportHandle, UnreliablePacket};
+use super::{
+    DeliveryMethod, PeerSession, Result, TransportError, TransportHandle, UnreliablePacket,
+};
 use rustix::net::{
     addr::SocketAddrArg, sendmmsg, MMsgHdr, SendAncillaryBuffer, SendFlags, SocketAddrAny,
 };
@@ -31,6 +33,7 @@ struct Batch<'a> {
     addrs: Vec<SocketAddrAny>,
     entries: Vec<(&'a PeerSession, Range<usize>)>,
     batched: usize,
+    first_error: Option<TransportError>,
 }
 
 impl TransportHandle {
@@ -54,52 +57,52 @@ impl TransportHandle {
             addrs,
             entries: Vec::with_capacity(LIMIT),
             batched: 0,
+            first_error: None,
         };
-        let result = (|| -> Result<usize> {
-            let use_compact = self.synchronous_sender.is_some() && self.compact_merge_send();
-            for (session, packets) in groups {
-                if packets.is_empty() || !self.is_current_session(session) {
-                    continue;
-                }
-                // Preserve the existing GSO path only for genuinely large per-peer
-                // bursts spanning multiple MTU datagrams, not small merged frames.
-                let large_gso = packets.len() >= 16 && {
-                    let mtu = session.state.confirmed_mtu.load(Ordering::Relaxed);
-                    packets.iter().map(|p| p.payload().len()).sum::<usize>()
-                        >= mtu.saturating_mul(4)
-                };
-                let ordinary = !use_compact
-                    || large_gso
-                    || (self.fixed_mtu
-                        && packets.iter().any(|p| {
-                            self.validate_fixed_mtu(DeliveryMethod::Unreliable, p.payload().len())
-                                .is_err()
-                        }));
-                #[cfg(test)]
-                let ordinary = ordinary
-                    || self
-                        .test_blocked_send_addrs
-                        .read()
-                        .contains(&session.state.addr);
-                if ordinary {
-                    batch.flush(self)?;
-                    self.try_send_session_many_unreliable_packets(session, packets)?;
-                    continue;
-                }
+        let use_compact = self.synchronous_sender.is_some() && self.compact_merge_send();
+        for (session, packets) in groups {
+            if packets.is_empty() || !self.is_current_session(session) {
+                continue;
+            }
+            // Preserve the existing GSO path only for genuinely large per-peer
+            // bursts spanning multiple MTU datagrams, not small merged frames.
+            let large_gso = packets.len() >= 16 && {
+                let mtu = session.state.confirmed_mtu.load(Ordering::Relaxed);
+                packets.iter().map(|p| p.payload().len()).sum::<usize>() >= mtu.saturating_mul(4)
+            };
+            let ordinary = !use_compact
+                || large_gso
+                || (self.fixed_mtu
+                    && packets.iter().any(|p| {
+                        self.validate_fixed_mtu(DeliveryMethod::Unreliable, p.payload().len())
+                            .is_err()
+                    }));
+            #[cfg(test)]
+            let ordinary = ordinary
+                || self
+                    .test_blocked_send_addrs
+                    .read()
+                    .contains(&session.state.addr);
+            let result = if ordinary {
+                batch.flush(self);
+                self.try_send_session_many_unreliable_packets(session, packets)
+                    .map(|_| ())
+            } else {
                 Self::emit_compact(&session.state, packets, |packet| {
                     let start = batch.bytes.len();
                     batch.bytes.extend_from_slice(packet);
                     batch.entries.push((session, start..batch.bytes.len()));
                     if batch.entries.len() == LIMIT {
-                        batch.flush(self)?;
+                        batch.flush(self);
                     }
                     Ok(())
-                })?;
+                })
+            };
+            if let Err(err) = result {
+                batch.first_error.get_or_insert(err);
             }
-            batch.flush(self)?;
-            Ok(batch.batched)
-        })();
-        batch.bytes.clear();
+        }
+        batch.flush(self);
         batch.addrs.clear();
         if batch.bytes.capacity() <= 256 * 1024 {
             SENDMMSG_SCRATCH.with(|cell| {
@@ -108,14 +111,14 @@ impl TransportHandle {
                 scratch.addrs = batch.addrs;
             });
         }
-        result
+        batch.first_error.map_or(Ok(batch.batched), Err)
     }
 }
 
 impl Batch<'_> {
-    fn flush(&mut self, handle: &TransportHandle) -> Result<()> {
+    fn flush(&mut self, handle: &TransportHandle) {
         if self.entries.is_empty() {
-            return Ok(());
+            return;
         }
         self.entries
             .retain(|(session, _)| !session.state.read_gate.is_closed());
@@ -165,10 +168,14 @@ impl Batch<'_> {
         // Linux can return a short successful prefix. Never replay it. The
         // ordinary nonblocking path accounts for WouldBlock on the remainder.
         for (session, range) in &self.entries[sent..] {
-            handle.try_send_non_reliable_raw_to(&self.bytes[range.clone()], session.state.addr)?;
+            if let Err(err) =
+                handle.try_send_non_reliable_raw_to(&self.bytes[range.clone()], session.state.addr)
+            {
+                // A hard error for one destination must not discard the rest of the chunk.
+                self.first_error.get_or_insert(err);
+            }
         }
         self.entries.clear();
         self.bytes.clear();
-        Ok(())
     }
 }

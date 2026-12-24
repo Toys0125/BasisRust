@@ -517,6 +517,7 @@ async fn run_internal(
                     managed_clients.clone(),
                     marker,
                     output,
+                    std::env::var_os("BASIS_AVATAR_DIAGNOSTIC_OBSERVER_FILE").map(PathBuf::from),
                     config.observe_avatar_window,
                     shutdown.clone(),
                 )))

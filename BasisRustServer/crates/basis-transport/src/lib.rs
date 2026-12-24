@@ -3819,10 +3819,10 @@ async fn process_packet_in_place(
     let Some(bytes) = opened else { return Ok(()) };
     match (property, active_peer.as_ref()) {
         (PacketProperty::Merged, Some(peer)) => {
-            process_merged_packet(handle, tx, remote_addr, &bytes, peer).await
+            process_merged_packet(handle, tx, remote_addr, bytes, peer).await
         }
         (PacketProperty::CompactMerged, Some(peer)) => {
-            process_compact_merged_packet(handle, tx, remote_addr, connection_number, &bytes, peer)
+            process_compact_merged_packet(handle, tx, remote_addr, connection_number, bytes, peer)
                 .await
         }
         _ => {
@@ -3830,7 +3830,7 @@ async fn process_packet_in_place(
                 handle,
                 tx,
                 remote_addr,
-                &bytes,
+                bytes,
                 property,
                 connection_number,
                 active_peer.as_ref(),
@@ -12848,7 +12848,7 @@ mod tests {
 
     #[tokio::test]
     #[cfg(target_os = "linux")]
-    async fn sendmmsg_fallback_never_replays_a_successful_prefix() {
+    async fn sendmmsg_fallback_skips_failed_datagram_without_replaying_the_prefix() {
         let (handle, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
         handle.shutdown();
         let sender = handle.dedicated_unreliable_sender().unwrap();
@@ -12858,11 +12858,20 @@ mod tests {
         handle.peers.insert(0, peer);
         let session = handle.peer_session(0).unwrap();
         let valid = [(channels::VOICE, Bytes::from_static(b"one"))];
+        let later = UdpSocket::bind(loopback_addr(0)).await.unwrap();
+        let mut other = test_peer_state(1);
+        Arc::get_mut(&mut other).unwrap().addr = later.local_addr().unwrap();
+        handle.peers.insert(1, other);
+        let other_session = handle.peer_session(1).unwrap();
+        let suffix = [(channels::VOICE, Bytes::from_static(b"three"))];
         // The second datagram cannot fit in any UDP packet. Linux accepts
         // the prefix, then the ordinary path reports the oversized suffix.
         let invalid = [(channels::VOICE, Bytes::from(vec![0u8; 65536]))];
-        let result =
-            sender.try_send_unreliable_groups([(&session, &valid[..]), (&session, &invalid[..])]);
+        let result = sender.try_send_unreliable_groups([
+            (&session, &valid[..]),
+            (&session, &invalid[..]),
+            (&other_session, &suffix[..]),
+        ]);
         assert!(result.is_err());
         let mut bytes = [0; 32];
         let n = time::timeout(Duration::from_secs(1), socket.recv(&mut bytes))
@@ -12870,9 +12879,15 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&bytes[2..n], b"one");
-        assert_eq!(sender.stats_snapshot().raw_packets_sent, 1);
-        assert_eq!(sender.stats_snapshot().raw_bytes_sent, n as u64);
+        let m = time::timeout(Duration::from_secs(1), later.recv(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&bytes[2..m], b"three");
+        assert_eq!(sender.stats_snapshot().raw_packets_sent, 2);
+        assert_eq!(sender.stats_snapshot().raw_bytes_sent, (n + m) as u64);
         assert!(socket.try_recv(&mut bytes).is_err());
+        assert!(later.try_recv(&mut bytes).is_err());
     }
 
     #[tokio::test]
@@ -14029,7 +14044,7 @@ mod tests {
         Arc::get_mut(&mut peer).unwrap().addr = socket.local_addr().unwrap();
         handle.peers.insert(0, peer);
         let session = handle.peer_session(0).unwrap();
-        let frames: Vec<(u8, Vec<u8>, Option<(usize, u8)>)> = (0..20)
+        let frames: Vec<_> = (0..20)
             .map(|i| (channels::VOICE, vec![i; 80], None))
             .collect();
         let mut expected = Vec::new();
@@ -14072,7 +14087,7 @@ mod tests {
         }
         // 24 small messages per receiver pack into 1 compact datagram each, so all
         // 4 receivers should travel via sendmmsg rather than kicking out to GSO.
-        let packets: Vec<(u8, Vec<u8>, Option<(usize, u8)>)> = (0..24)
+        let packets: Vec<_> = (0..24)
             .map(|i| (channels::DELTA_AVATAR, vec![i as u8; 24], None))
             .collect();
         let groups: Vec<_> = targets

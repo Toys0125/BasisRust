@@ -2217,6 +2217,16 @@ impl AvatarSyncSystem {
         use dashmap::mapref::entry::Entry;
         match self.pending.entry(peer_id) {
             Entry::Vacant(slot) => {
+                // A stale first arrival must not become the sequence reference for
+                // this burst. Wrapping sequence comparisons are not transitive.
+                if self.states.get(&peer_id).is_some_and(|state| {
+                    state.has_received_first
+                        && !newer_sequence(update.payload[0], state.last_inbound_sequence)
+                }) {
+                    drop(slot);
+                    self.payload_pool.put(update.payload);
+                    return Ok(());
+                }
                 slot.insert(PendingPoses {
                     latest: update,
                     earlier: Vec::new(),
@@ -4060,7 +4070,10 @@ fn flush_receiver_groups_parallel<'a>(
         if flush_lanes == 1 {
             return send_chunk(&receiver_groups);
         }
-        return receiver_groups.par_chunks(width).try_for_each(send_chunk);
+        return receiver_groups
+            .par_chunks(width)
+            .map(send_chunk)
+            .reduce(|| Ok(()), Result::and);
     }
     let flush_batch = |(session, batch): &(
         basis_transport::PeerSession,
@@ -4084,8 +4097,17 @@ fn try_for_each_receiver_flush<T: Sync>(
     flush_lanes: usize,
     flush_batch: impl Fn(&T) -> Result<()> + Sync + Send,
 ) -> Result<()> {
+    // Tracking has already advanced for every receiver. Attempt all sends even
+    // on error, then propagate the first failure in receiver order.
+    let flush_chunk = |chunk: &[T]| {
+        chunk
+            .iter()
+            .map(&flush_batch)
+            .reduce(Result::and)
+            .unwrap_or(Ok(()))
+    };
     if flush_lanes == 1 {
-        return receivers.iter().try_for_each(flush_batch);
+        return flush_chunk(receivers);
     }
     if flush_lanes > 0 {
         // Partition into at most N jobs, rather than changing the global build
@@ -4094,13 +4116,14 @@ fn try_for_each_receiver_flush<T: Sync>(
         let chunk_len = receivers.len().div_ceil(flush_lanes).max(1);
         return receivers
             .par_chunks(chunk_len)
-            .try_for_each(|chunk| chunk.iter().try_for_each(&flush_batch));
+            .map(flush_chunk)
+            .reduce(|| Ok(()), Result::and);
     }
     receivers
         .par_iter()
         .with_min_len(RECEIVER_FLUSH_MIN_BATCH)
-        .try_for_each(flush_batch)?;
-    Ok(())
+        .map(flush_batch)
+        .reduce(|| Ok(()), Result::and)
 }
 
 // Full and delta bundles have different wire layouts. In a dense room, transposing
@@ -5159,7 +5182,9 @@ mod tests {
     #[test]
     fn receiver_flush_propagates_transport_failure() {
         for lanes in [0, 1, 2, 4, 6, 8] {
+            let visits = AtomicU64::new(0);
             let error = try_for_each_receiver_flush(&[1, 2, 3], lanes, |receiver| {
+                visits.fetch_add(1, Ordering::Relaxed);
                 if *receiver == 2 {
                     anyhow::bail!("send failed");
                 }
@@ -5167,6 +5192,7 @@ mod tests {
             })
             .unwrap_err();
             assert_eq!(error.to_string(), "send failed");
+            assert_eq!(visits.load(Ordering::Relaxed), 3);
         }
     }
 
@@ -6155,6 +6181,30 @@ mod tests {
         let batch = actual.unwrap();
         assert_eq!(batch.1.len(), 1);
         assert_eq!(batch.1[0].1[0], 3); // The old mask's true bit must not admit peer 2.
+    }
+
+    #[test]
+    fn stale_first_pose_cannot_block_a_valid_sequence_after_wrap() {
+        let config = receiver_build_test_config();
+        let system = AvatarSyncSystem::new(config.clone());
+        system.register_player(1);
+        let send = |sequence| {
+            let mut payload = vec![0; 1 + BitQuality::High.payload_len()];
+            payload[0] = sequence;
+            system
+                .upsert_from_channel_payload(1, channels::PLAYER_AVATAR_HIGH, &payload)
+                .unwrap();
+        };
+        send(0);
+        system.process_pending_updates(&config);
+        send(240);
+        send(120);
+        assert_eq!(system.process_pending_updates(&config), 1);
+        assert_eq!(system.states.get(&1).unwrap().last_inbound_sequence, 120);
+        send(240);
+        send(0);
+        assert_eq!(system.process_pending_updates(&config), 2);
+        assert_eq!(system.states.get(&1).unwrap().last_inbound_sequence, 0);
     }
 
     #[test]

@@ -14,6 +14,27 @@ spec.loader.exec_module(runner)
 
 
 class AvatarCaptureTests(unittest.TestCase):
+    def test_optional_final_health_timeout_preserves_completed_samples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory)
+            samples = self.capture(path)
+            health_path = path / 'health.jsonl'
+            health_path.write_text('{"players": 2}\n')
+
+            def timeout(port, capture):
+                with (path / 'samples.csv').open(newline='') as file:
+                    self.assertEqual(list(csv.DictReader(file)), [
+                        {key: str(value) for key, value in samples[0].items()}])
+                raise TimeoutError('health endpoint timed out')
+
+            with patch.object(runner, 'health', side_effect=timeout):
+                error = runner.finish_samples(path, samples, 10666, health_path)
+            self.assertIn('TimeoutError', error)
+            self.assertEqual(health_path.read_text(), '{"players": 2}\n')
+            result = runner.summarize_capture(path, 2, 10, samples, 0, 0)
+            self.assertTrue(result['valid'])
+            self.assertEqual(result['processes']['server']['cpu_core_equivalents'], .5)
+
     def test_voice_and_silent_control_use_same_receive_settings(self):
         output = pathlib.Path("capture")
         env = {}
@@ -103,6 +124,30 @@ class AvatarCaptureTests(unittest.TestCase):
         for start, end in [('1', '1'), ('2', '3'), ('3', '3')]:
             second = dict(first, remote_peer_id_start=start, remote_peer_id_end=end)
             self.assertIsNone(runner.observed_senders([first, second], {'2'}, 2))
+
+    def test_walk_checks_all_distances_and_still_detects_loss_and_staleness(self):
+        for delivered, stale, failures in [(100, 0, []), (90, 0, ['per_peer_ratio']),
+                                           (100, 1, ['zero_all_peer_stale_500ms'])]:
+            with self.subTest(delivered=delivered, stale=stale), tempfile.TemporaryDirectory() as directory:
+                path = pathlib.Path(directory)
+                samples = self.capture(path)
+                with (path / 'observer.csv').open('a', newline='') as file:
+                    csv.writer(file).writerows([
+                        ['motion_observed_peers', 2], ['all_peer_missing_expected_peers', 0],
+                        ['all_peer_stale_500ms', stale], ['applied_full_items', 100 + delivered],
+                        ['missing_expected_peers', 1], ['stale_peers_500ms', 1],
+                        ['observed_channel', 'packets'], ['52', '20'],
+                        ['all_peer_id', 'updates'], ['1', 100], ['3', delivered],
+                        ['peer_id', 'updates'], ['1', 20]])
+                with (path / 'observer.sender.csv').open('w', newline='') as file:
+                    csv.writer(file).writerows([
+                        ['remote_peer_id_start', 'remote_peer_id_end', 'socket_sent_full',
+                         'socket_sent_delta', 'send_errors', 'connected_at_end'],
+                        *[[peer, peer, 100, 0, 0, 'true'] for peer in (1, 2, 3)]])
+                result = runner.summarize_capture(path, 3, 10, samples, 0, 0, 90, min_peer_ratio=.98)
+                self.assertEqual(result['failed_checks'], failures)
+                self.assertEqual(result['minimum_peer_ratio'], delivered / 100)
+                self.assertEqual(result['observed_sender_items'], 200)
 
     def test_mixed_rates_and_weak_peer_without_channel_header(self):
         with tempfile.TemporaryDirectory() as directory:

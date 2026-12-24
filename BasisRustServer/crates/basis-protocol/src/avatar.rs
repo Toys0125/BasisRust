@@ -768,13 +768,13 @@ fn write_bundle_group<'a>(
     let begin = raw.len();
     raw.resize(begin + total_payload, 0);
     let out = &mut raw[begin..begin + total_payload];
-    let mut pos = 0usize;
+    let payloads = &payloads[..count];
+    let mut pos = min_len * count;
 
     // Write the rectangular prefix column-by-column sequentially into `out`.
-    for column in 0..min_len {
-        for row in 0..count {
-            out[pos] = payloads[row][column];
-            pos += 1;
+    for (column, dest) in out[..pos].chunks_exact_mut(count).enumerate() {
+        for (byte, payload) in dest.iter_mut().zip(payloads) {
+            *byte = payload[column];
         }
     }
     let mut has_tail_patch = false;
@@ -792,8 +792,8 @@ fn write_bundle_group<'a>(
         // Track only rows with bytes remaining beyond `min_len`, compacting as short rows end.
         let mut active = [0u8; 255];
         let mut active_len = 0usize;
-        for row in 0..count {
-            if payloads[row].len() > min_len {
+        for (row, payload) in payloads.iter().enumerate() {
+            if payload.len() > min_len {
                 active[active_len] = row as u8;
                 active_len += 1;
             }

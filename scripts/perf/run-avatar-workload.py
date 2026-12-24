@@ -4,6 +4,7 @@
 import argparse
 import csv
 import hashlib
+import http.client
 import json
 import os
 import pathlib
@@ -46,6 +47,21 @@ def health(port, capture=None):
         with capture.open("a") as stream:
             print(json.dumps(dict(status, unix_seconds=time.time())), file=stream)
     return status
+
+
+def finish_samples(output, samples, health_port, health_path):
+    with (output / 'samples.csv').open('w', newline='') as file:
+        writer = csv.DictWriter(file, fieldnames=list(samples[0]))
+        writer.writeheader()
+        writer.writerows(samples)
+    # Readiness was checked throughout the window. This extra boundary
+    # sample is only for the voice diagnostics.
+    if health_path is not None:
+        try:
+            health(health_port, health_path)
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            return f"{type(error).__name__}: {error}"
+    return None
 
 
 def voice_options(percent, folder, output, client_env):
@@ -122,7 +138,8 @@ def summarize_capture(output, clients, window_seconds, samples, client_exit, ser
                       movement_ms=20, min_applied_ratio=None, min_peer_ratio=None,
                       max_pending_replacements=None, mixed=False):
     observer = {}
-    updates = {}
+    near_updates = {}
+    all_updates = {}
     section = 'metrics'
     completed_segment = False
     with (output / 'observer.csv').open(newline='') as file:
@@ -132,14 +149,17 @@ def summarize_capture(output, clients, window_seconds, samples, client_exit, ser
             if row[0] == 'completed_observer_segment':
                 completed_segment = True
                 break
-            if row[:2] == ['peer_id', 'updates']:
+            if row[:2] == ['all_peer_id', 'updates']:
+                section = 'all_peers'
+            elif row[:2] == ['peer_id', 'updates']:
                 section = 'peers'
             elif row[0] == 'observed_channel':
                 section = 'channels'
-            elif section == 'peers':
-                if row[0] in updates:
+            elif section in ('peers', 'all_peers'):
+                table = all_updates if section == 'all_peers' else near_updates
+                if row[0] in table:
                     raise ValueError('duplicate observer peer')
-                updates[row[0]] = int(row[1])
+                table[row[0]] = int(row[1])
             elif section == 'metrics' and row[0] != 'metric' and len(row) == 2:
                 observer[row[0]] = row[1]
     with (output / 'observer.sender.csv').open(newline='') as file:
@@ -150,16 +170,23 @@ def summarize_capture(output, clients, window_seconds, samples, client_exit, ser
         return int(s['socket_sent_full']) + int(s['socket_sent_delta']) >= minimum
     stable = (not completed_segment and observer.get('near_segment') == '0'
               and int(observer.get('near_segment_ms', -1)) == window_seconds * 1000)
+    # Walking senders can spend part or all of the window beyond the near
+    # radius. Match the all-distance sender totals to all applied poses.
+    moving = 'motion_observed_peers' in observer
+    updates = all_updates if moving else near_updates
+    coverage = 'motion_observed_peers' if moving else 'near_peers'
+    missing = 'all_peer_missing_expected_peers' if moving else 'missing_expected_peers'
+    stale = 'all_peer_stale_500ms' if moving else 'stale_peers_500ms'
     checks = {'client_shutdown': client_exit == 0, 'server_shutdown': server_exit == 0,
               'observer_started': observer.get('window_started') == 'true',
               'full_window': int(observer.get('window_ms', 0)) == window_seconds * 1000,
-              'observer_coverage': int(observer.get('near_peers', 0)) == clients - 1,
+              'observer_coverage': int(observer.get(coverage, 0)) == clients - 1,
               'sender_records': len(senders) == clients,
               'stable_observer': stable,
               'sender_cadence': bool(senders) and all(map(sustained, senders)),
               'sender_errors': all(int(s['send_errors']) == 0 for s in senders),
               'senders_connected': all(s['connected_at_end'] == 'true' for s in senders)}
-    for key in ('missing_expected_peers', 'stale_peers_500ms', 'decode_errors', 'unapplied_deltas',
+    for key in (missing, stale, 'decode_errors', 'unapplied_deltas',
                 'malformed_items', 'non_newer_sequences', 'discontinuities', 'sequence_ambiguities',
                 'sequence_resyncs', 'sequence_order_unknown_gaps'):
         checks['zero_' + key] = int(observer.get(key, -1)) == 0
@@ -169,6 +196,8 @@ def summarize_capture(output, clients, window_seconds, samples, client_exit, ser
     # A handover splits the peer table into segments with different observers.
     # Only compare counts for a single, fully identified observation window.
     counts = observed_senders(senders, set(updates), clients) if stable else None
+    if moving:
+        checks['all_peer_updates'] = counts is not None and sum(updates.values()) == applied
     sent = sum(counts[p] for p in updates) if counts else None
     applied_ratio = applied / sent if sent else None
     ratios = {}
@@ -427,10 +456,7 @@ def main():
             sample[label + '_cpu_seconds'] = counters['cpu_seconds'] - process_baseline[label]['cpu_seconds']
             sample[label + '_rss_bytes'] = counters['rss_bytes']
         process_samples.append(sample)
-        if health_path is not None:
-            health(args.health_port, health_path)
-        with (output / 'samples.csv').open('w', newline='') as file:
-            writer = csv.DictWriter(file, fieldnames=list(sample)); writer.writeheader(); writer.writerows(process_samples)
+        final_health_error = finish_samples(output, process_samples, args.health_port, health_path)
         # Let the client's applied-gap observer finish its full interval before shutdown.
         time.sleep(2)
         client.send_signal(signal.SIGINT)
@@ -473,6 +499,8 @@ def main():
                                     args.min_peer_ratio, args.max_pending_replacements, mixed)
         if args.voice_speaker_percent:
             add_voice_metrics(summary, output, args.clients, args.window_seconds)
+        if final_health_error is not None:
+            summary['final_health_error'] = final_health_error
         (output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
         print(json.dumps(summary, indent=2))
         return 0 if summary['valid'] else 1

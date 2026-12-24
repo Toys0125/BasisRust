@@ -68,43 +68,32 @@ pub(crate) async fn client_avatar_diagnostic_snapshot(
     snapshots
 }
 
+async fn elected_observer_id(clients: &Mutex<Vec<Arc<BasisClient>>>) -> Option<u16> {
+    let observer = {
+        let clients = clients.lock().await;
+        clients
+            .iter()
+            .find(|c| {
+                c.avatar_observer.as_ref().is_some_and(|session| {
+                    session
+                        .lock()
+                        .is_some_and(|s| s.owner == Some((c.index, c.connect_time)))
+                })
+            })
+            .cloned()
+    }?;
+    observer.remote_peer_id().await
+}
+
 pub(crate) async fn client_avatar_diagnostic_window(
     clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
     marker_path: PathBuf,
     output_path: PathBuf,
+    observer_file: Option<PathBuf>,
     window_duration: Duration,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
-    // Resolve the actual elected observer rather than assuming connection order.
-    let observer_file = std::env::var_os("BASIS_AVATAR_DIAGNOSTIC_OBSERVER_FILE");
-    let mut published = None;
-    loop {
-        if let Some(path) = &observer_file {
-            let observer = {
-                let clients = clients.lock().await;
-                clients
-                    .iter()
-                    .find(|c| {
-                        c.avatar_observer.as_ref().is_some_and(|session| {
-                            session
-                                .lock()
-                                .is_some_and(|s| s.owner == Some((c.index, c.connect_time)))
-                        })
-                    })
-                    .cloned()
-            };
-            if let Some(observer) = observer {
-                if let Some(peer) = observer.remote_peer_id().await {
-                    if published != Some(peer) {
-                        std::fs::write(path, peer.to_string())?;
-                        published = Some(peer);
-                    }
-                }
-            }
-        }
-        if marker_path.exists() {
-            break;
-        }
+    while !marker_path.exists() {
         if shutdown.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -138,13 +127,18 @@ pub(crate) async fn client_avatar_diagnostic_window(
             socket_ports_path.display()
         )
     })?;
-    tokio::select! {
-        _ = time::sleep(window_duration) => {},
-        _ = async {
-            while !shutdown.load(Ordering::Relaxed) {
-                time::sleep(Duration::from_millis(100)).await;
+    // The first observer packet can arrive after the marker. Publish the first
+    // elected ID during the capture without delaying the sender window.
+    let deadline = started + window_duration;
+    let mut pending_id = observer_file;
+    while !shutdown.load(Ordering::Relaxed) && time::Instant::now() < deadline {
+        if let Some(path) = &pending_id {
+            if let Some(peer) = elected_observer_id(&clients).await {
+                std::fs::write(path, peer.to_string())?;
+                pending_id = None;
             }
-        } => {},
+        }
+        time::sleep_until(deadline.min(time::Instant::now() + Duration::from_millis(50))).await;
     }
     let elapsed_ms = started.elapsed().as_millis();
     let end = client_avatar_diagnostic_snapshot(&clients).await;
@@ -238,5 +232,54 @@ impl ClientAvatarDiagnostics {
                 )
             })
             .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::observer::AvatarObserver;
+    use crate::observer_session::ObserverSession;
+
+    #[tokio::test]
+    async fn observer_elected_after_marker_is_published_during_capture() {
+        let window = Duration::from_secs(5);
+        let session = Arc::new(ObserverSession::new(AvatarObserver::new(
+            40.0, 1, None, window,
+        )));
+        let mut client = crate::tests::test_client(1, "127.0.0.1:4296".parse().unwrap()).await;
+        Arc::get_mut(&mut client).unwrap().avatar_observer = Some(session.clone());
+        *client.remote_peer_id.lock().await = Some(42);
+        let key = (client.index, client.connect_time);
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let marker = dir.join("start");
+        std::fs::write(&marker, "").unwrap();
+        let output = dir.join("sender.csv");
+        let id = dir.join("observer.id");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(client_avatar_diagnostic_window(
+            Arc::new(Mutex::new(vec![client])),
+            marker,
+            output.clone(),
+            Some(id.clone()),
+            window,
+            shutdown.clone(),
+        ));
+        time::timeout(Duration::from_secs(2), async {
+            while !output.with_extension("socket-ports.csv").exists() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(!id.exists());
+            assert!(session.claim(&mut session.lock().unwrap(), key, std::time::Instant::now()));
+            while std::fs::read_to_string(&id).as_deref().ok() != Some("42") {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        shutdown.store(true, Ordering::Relaxed);
+        task.await.unwrap().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
