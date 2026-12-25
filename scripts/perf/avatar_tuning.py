@@ -1,5 +1,4 @@
 """Strict capture parsing and conservative, repeat-level settings comparisons."""
-import csv
 import json
 import math
 import os
@@ -10,6 +9,7 @@ import xml.etree.ElementTree as ET
 from avatar_benchmark import MIXED_DEFAULTS, avatar_motion_options
 from harness.io import csv_rows, sha256
 from harness.server import OBSERVER_FILE
+from harness.observer import observer_metrics, sender_interval, sender_sends
 
 
 def xml_values(path):
@@ -20,22 +20,6 @@ def xml_values(path):
     if root.tag != 'Configuration' or len({n.tag for n in root}) != len(root):
         raise ValueError('Expected Configuration XML with unique field names')
     return {node.tag: (node.text or '').strip() for node in root}
-
-
-def observer_metrics(path):
-    values = {}
-    with path.open(newline='', encoding='utf-8-sig') as stream:
-        for row in csv.reader(stream):
-            if row and row[0] == 'observed_channel':
-                break
-            if len(row) != 2:
-                raise ValueError('Malformed observer metric section')
-            if row[0] == 'metric':
-                continue
-            if row[0] in values:
-                raise ValueError('Duplicate observer metric: ' + row[0])
-            values[row[0]] = row[1]
-    return values
 
 
 def delta(first, last, key):
@@ -295,11 +279,11 @@ def summarize(path, experiment, entry):
         metrics[role + '_rss_mean_mib'] = statistics.mean(rss)
         metrics[role + '_rss_peak_mib'] = max(rss)
     metrics['combined_cpu_cores'] = metrics['server_cpu_cores'] + metrics['client_cpu_cores']
-    metrics['sender_socket_items_per_second'] = sum(int(r['socket_sent_full']) + int(r['socket_sent_delta']) for r in senders) / window
+    metrics['sender_socket_items_per_second'] = sum(sender_sends(r) for r in senders) / window
     metrics['sender_generated_items_per_second'] = sum(int(r['generated_full']) + int(r['generated_delta']) for r in senders) / window
     metrics.update(server_udp_metrics(samples, meta['window_start_monotonic'], meta['window_end_monotonic'],
                                       window, experiment['workload'].get('network_capacity_mbps', 1000)))
-    minimum = min(int(r['socket_sent_full']) + int(r['socket_sent_delta']) for r in senders)
+    minimum = min(sender_sends(r) for r in senders)
     coverage = (int(obs['motion_observed_peers']) == clients - 1 if moving_mode else
                 int(obs['near_peers']) == int(obs['expected_near_peers']) == clients - 1)
     checks = {
@@ -316,7 +300,7 @@ def summarize(path, experiment, entry):
         'sender_connections': all(s['connected_at_end'] == 'true' and s['remote_peer_id_start'] == s['remote_peer_id_end'] and s['remote_peer_id_start'] != '' for s in senders),
         # 50 offered items/s from the fixed 20ms policy. Fail visibly on an
         # overloaded generator; do not reward configurations that drop input.
-        'sender_progress': minimum >= window * 50 * .9,
+        'sender_progress': minimum >= window * 50 * .9 and all(sender_interval(row) == 20 for row in senders),
         'sender_errors': all(int(s['send_errors']) == 0 for s in senders),
         'positive_metrics': all(math.isfinite(v) and v > 0 for k, v in metrics.items() if 'rss' not in k),
         'matching_config_copy': sha256(path / 'server-base/config/config.xml') == experiment['frozen']['server_config']['sha256'],

@@ -7,6 +7,7 @@ import socket
 import subprocess
 import time
 
+from harness.client import avatar_client_command, avatar_motion_options
 from harness.io import ROOT, write_json
 from harness.process import ProcessTree, cpu_list, native_sampler, require_running
 from harness.server import (avatar_diagnostics, avatar_population, health, population_matches,
@@ -49,15 +50,6 @@ def mixed_cli(args):
     return flags
 
 
-def avatar_motion_options(mode):
-    if mode == 'fixed':
-        return ['--movement-interval-ms', '20', '--movement-jitter-percent', '0', '--no-spread',
-                '--unity-avatar-policy', '--unity-frame-rate', '60', '--unity-pose-amplitude-degrees', '20']
-    if mode == 'random-walk':
-        return ['--movement-interval-ms', '20', '--movement-jitter-percent', '10']
-    raise ValueError(f'Unknown avatar motion policy: {mode}')
-
-
 def workload_metadata(args):
     return {**({'avatar_motion': args.avatar_motion} if hasattr(args, 'avatar_motion') else {}),
             **{k: getattr(args, k) for k in WORKLOAD_FIELDS},
@@ -88,13 +80,8 @@ def run_workload(args, output, server_env, client_env):
     marker = output / 'observe-start.marker'
     server_cmd, config, server_metadata = prepare_server(
         kind, args.server, base, args.server_config, args.port, args.health_port)
-    client_cmd = [str(args.client), '--config', str(args.client_config), '--ip', '127.0.0.1',
-                  '--port', str(args.port), '--clients', str(args.clients), '--no-reconnect',
-                  '--connect-timeout-ms', '60000', '--connect-batch-size', '25', '--connect-batch-delay-ms', '250',
-                  *avatar_motion_options(getattr(args, 'avatar_motion', 'fixed')),
-                  '--observe-avatar-csv', str(output / 'observer.csv'), '--avatar-observe-radius', '40',
-                  '--avatar-observe-expected-peers', str(args.clients - 1),
-                  '--observe-avatar-start-file', str(marker), '--observe-avatar-window-secs', str(args.window_seconds)]
+    client_cmd = avatar_client_command(args.client, args.client_config, args, output,
+                                       avatar_motion_options(getattr(args, 'avatar_motion', 'fixed')))
     client_cmd.extend(mixed_client_options(args, output, marker))
     server_env, client_env = avatar_diagnostics(server_env, client_env, output, args.window_seconds,
                                                 enabled=kind == 'rust')

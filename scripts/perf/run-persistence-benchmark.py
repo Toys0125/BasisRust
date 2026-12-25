@@ -18,19 +18,11 @@ import time
 import xml.etree.ElementTree as ET
 
 from harness.io import ROOT, sha256, write_json
+from harness.observer import observer_metrics
 from harness.process import ProcessTree, native_sampler
 from harness.server import health, select_port
 
 ERROR_FIELDS = ('not_found','denied','full','rate_limited','invalid','unavailable','busy','timed_out','not_connected','not_allowed','corrupt','malformed','send_errors','timeouts','canceled','stale','warmup_failures','pending','latency_overflow')
-
-
-def avatar_metrics(path):
-    result = {}
-    with path.open() as file:
-        for row in csv.reader(file):
-            if len(row)!=2 or row[0]=='observed_channel': break
-            if row[0]!='metric': result[row[0]]=row[1]
-    return result
 
 
 def active_states(status):
@@ -179,7 +171,7 @@ def run_trial(args, output, backend, clients, enabled, repeat):
             client.stdin.write(b'quit 100 0\n'); client.stdin.flush(); client.wait(timeout=30)
             owner.stop(server)
         storage=next(csv.DictReader((output/'persistence.csv').open()))
-        result=summarize(samples,storage,avatar_metrics(output/'avatar.csv'),clients,enabled,args.window_seconds,[server.poll(),client.poll()])
+        result=summarize(samples,storage,observer_metrics(output/'avatar.csv'),clients,enabled,args.window_seconds,[server.poll(),client.poll()])
         result.update(metadata)
         write_json(output/'summary.json',result)
         return result

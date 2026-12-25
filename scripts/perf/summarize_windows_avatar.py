@@ -7,7 +7,6 @@ recorded sample endpoints, rather than assuming the counters span 60 seconds.
 """
 
 import argparse
-import csv
 import json
 import pathlib
 import re
@@ -16,22 +15,15 @@ import sys
 from datetime import datetime
 
 
-def rows(path):
-    with path.open(newline='', encoding='utf-8-sig') as stream:
-        return list(csv.DictReader(stream))
+from harness.io import csv_rows as rows, read_jsonl
+from harness.observer import observer_metrics, sender_interval, sender_sends
 
 
 def summarize(path):
     meta = json.loads((path / 'workload.json').read_text())
-    obs = {}
-    with (path / 'observer.csv').open(newline='', encoding='utf-8-sig') as stream:
-        for row in csv.reader(stream):
-            if len(row) != 2 or row[0] == 'observed_channel':
-                break
-            if row[0] != 'metric':
-                obs[row[0]] = row[1]
+    obs = observer_metrics(path / 'observer.csv')
     process = rows(path / 'process-metrics.csv')
-    health = [json.loads(line) for line in (path / 'health.jsonl').read_text().splitlines()]
+    health = read_jsonl(path / 'health.jsonl')
     first, last = process[0], process[-1]
     elapsed = float(last['unix_seconds']) - float(first['unix_seconds'])
     metrics = {'process_counter_seconds': elapsed}
@@ -87,7 +79,7 @@ def summarize(path):
         'readiness_samples': len(process) >= 29,
         'sender_records': len(senders) == meta['clients'],
         'all_senders_connected': all(p['connected_at_end'] == 'true' for p in senders),
-        'all_senders_progressed': all(int(p['socket_sent_full']) + int(p['socket_sent_delta']) >= 2900 for p in senders),
+        'all_senders_progressed': all(sender_interval(p) == 20 and sender_sends(p) >= 2900 for p in senders),
         'zero_sender_errors': all(int(p['send_errors']) == 0 for p in senders),
         'zero_avatar_tick_errors': 'avatar sync tick failed:' not in server_log,
         'client_exited_cleanly': meta['client_exit_code'] == 0,
@@ -120,7 +112,7 @@ def summarize(path):
             field = key + '_micros'
             metrics[key + '_ms_per_tick'] = (int(b[field]) - int(a[field])) / ticks / 1000
     return {'name': path.name, 'metrics': metrics, 'observer': obs, 'valid': all(checks.values()), 'checks': checks,
-            'readiness_samples': len(process), 'minimum_sender_sends': min(int(p['socket_sent_full']) + int(p['socket_sent_delta']) for p in senders), 'metadata': meta}
+            'readiness_samples': len(process), 'minimum_sender_sends': min(sender_sends(p) for p in senders), 'metadata': meta}
 
 
 if __name__ == '__main__':
