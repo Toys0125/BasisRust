@@ -12,10 +12,8 @@ use std::{
 };
 
 use basis_protocol::channels;
-use basis_server_core::ServerConfig;
-use basis_server_core::ServerState;
-use basis_transport::{PacketProperty, TransportHandle};
-use chacha20poly1305::{aead::AeadInPlace, ChaCha20Poly1305, Nonce, Tag};
+use basis_server_core::{ServerConfig, ServerState};
+use basis_transport::{PacketProperty, TestPacketCipher, TransportHandle};
 use tempfile::TempDir;
 use tokio::{
     io::AsyncWriteExt,
@@ -346,7 +344,7 @@ impl Drop for Live {
 struct Upstream {
     socket: Arc<UdpSocket>,
     gap_ack: Arc<AtomicBool>,
-    cipher: Option<ChaCha20Poly1305>,
+    cipher: Option<TestPacketCipher>,
 }
 
 async fn proxy(
@@ -401,7 +399,7 @@ async fn proxy(
                         frame[6] ^= 1;
                         assert_eq!(plaintext[0] & 31, 1, "identity response unexpectedly packed");
                         plaintext[6] ^= 1;
-                        wire = seal_datagram(cipher.unwrap(), &plaintext, counter(&buffer[..len]));
+                        wire = cipher.unwrap().reseal_fixture(&plaintext, counter(&buffer[..len]));
                     }
                 }
                 // Release sequence zero only after the client has ACKed the real gap.
@@ -429,60 +427,32 @@ async fn proxy(
 /// Non-user control traffic can remain cleartext while the login key is installed.
 fn decode_client_datagram(
     packet: &[u8],
-    cipher: Option<&ChaCha20Poly1305>,
+    cipher: Option<&TestPacketCipher>,
 ) -> (Vec<u8>, Vec<Vec<u8>>) {
-    let mut plaintext = packet.to_vec();
-    let mut opened = false;
-    if let Some(cipher) = cipher {
-        if packet.len() > 24 {
-            let tag_start = packet.len() - 24;
-            let counter_bytes: [u8; 8] = packet[packet.len() - 8..].try_into().unwrap();
-            let count = i64::from_le_bytes(counter_bytes);
-            if count > 0 {
-                let mut nonce = [0u8; 12];
-                nonce[..8].copy_from_slice(&counter_bytes);
-                let tag = Tag::from_slice(&packet[tag_start..tag_start + 16]);
-                if cipher
-                    .decrypt_in_place_detached(
-                        Nonce::from_slice(&nonce),
-                        &packet[..1],
-                        &mut plaintext[1..tag_start],
-                        tag,
-                    )
-                    .is_ok()
-                {
-                    plaintext.truncate(tag_start);
-                    opened = true;
-                }
-            }
-        }
-        let property = packet[0] & 31;
-        if matches!(property, 0 | 1 | 12 | 18) {
-            assert!(
-                opened,
-                "v56 client user datagram failed authenticated decryption: property={property}, len={}", packet.len()
-            );
-        }
+    let opened = cipher.and_then(|cipher| cipher.open(packet));
+    if cipher.is_some()
+        && matches!(
+            PacketProperty::from_byte(packet[0]),
+            Some(
+                PacketProperty::Unreliable
+                    | PacketProperty::Channeled
+                    | PacketProperty::Merged
+                    | PacketProperty::CompactMerged
+            )
+        )
+    {
+        assert!(
+            opened.is_some(),
+            "client user datagram did not authenticate"
+        );
     }
+    let plaintext = opened.unwrap_or_else(|| packet.to_vec());
     let children = frames(&plaintext);
     (plaintext, children)
 }
 
 fn counter(packet: &[u8]) -> i64 {
     i64::from_le_bytes(packet[packet.len() - 8..].try_into().unwrap())
-}
-
-fn seal_datagram(cipher: &ChaCha20Poly1305, plaintext: &[u8], count: i64) -> Vec<u8> {
-    let mut packet = plaintext.to_vec();
-    let mut nonce = [0u8; 12];
-    nonce[..8].copy_from_slice(&count.to_le_bytes());
-    let header = [packet[0]];
-    let tag = cipher
-        .encrypt_in_place_detached(Nonce::from_slice(&nonce), &header, &mut packet[1..])
-        .expect("reseal mutated client datagram");
-    packet.extend_from_slice(&tag);
-    packet.extend_from_slice(&count.to_le_bytes());
-    packet
 }
 
 async fn receive_server(

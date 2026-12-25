@@ -1,10 +1,6 @@
 //! Loopback checks exercise the dispatcher and actual outbound client packets.
 use super::*;
-use basis_transport::PacketProperty;
-use chacha20poly1305::{
-    aead::{AeadInPlace, KeyInit},
-    ChaCha20Poly1305, Nonce,
-};
+use basis_transport::{OutboundSeal, PacketProperty};
 use ed25519_dalek::{Signer, SigningKey};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::net::UdpSocket;
@@ -22,8 +18,7 @@ struct Client {
     secret: StaticSecret,
     public: [u8; 32],
     payload_hash: [u8; 32],
-    seal_key: Option<[u8; 32]>,
-    seal_counter: i64,
+    outbound: Option<OutboundSeal>,
 }
 
 impl Client {
@@ -92,8 +87,7 @@ impl Client {
             secret,
             public,
             payload_hash,
-            seal_key: None,
-            seal_counter: 0,
+            outbound: None,
             pending: Vec::new(),
             received: HashSet::new(),
             sequences: HashMap::new(),
@@ -127,7 +121,7 @@ impl Client {
         Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes())
             .expand(b"basis-server-link-v1-c2s", &mut key)
             .unwrap();
-        self.seal_key = Some(key);
+        self.outbound = Some(OutboundSeal::new(&key));
         basis_protocol::login::did_login_transcript(
             &self.uuid,
             &server_uuid,
@@ -180,23 +174,14 @@ impl Client {
     }
 
     async fn send_datagram(&mut self, packet: &[u8]) {
-        let mut datagram = packet.to_vec();
-        if let Some(key) = self.seal_key {
-            self.seal_counter += 1;
-            let mut nonce = [0u8; 12];
-            nonce[..8].copy_from_slice(&self.seal_counter.to_le_bytes());
-            let cipher = ChaCha20Poly1305::new((&key).into());
-            let tag = cipher
-                .encrypt_in_place_detached(
-                    Nonce::from_slice(&nonce),
-                    &[packet[0]],
-                    &mut datagram[1..],
-                )
-                .unwrap();
-            datagram.extend_from_slice(&tag);
-            datagram.extend_from_slice(&self.seal_counter.to_le_bytes());
-        }
-        self.socket.send(&datagram).await.unwrap();
+        let sealed = self
+            .outbound
+            .as_mut()
+            .map(|seal| seal.seal_datagram(packet).unwrap());
+        self.socket
+            .send(sealed.as_deref().unwrap_or(packet))
+            .await
+            .unwrap();
     }
 
     async fn send(&mut self, channel: u8, payload: &[u8], reliable: bool) {

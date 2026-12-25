@@ -11,7 +11,11 @@ use reliable_send::{
     enqueue_reliable_batch, enqueue_reliable_payload, is_reliable_delivery,
     record_pending_reliable_at_generation, reliable_window_capacity,
 };
+mod seal;
 mod sealed_inbound;
+#[cfg(feature = "test-support")]
+pub use seal::TestPacketCipher;
+pub use seal::{OutboundSeal, SealError};
 
 #[cfg(test)]
 mod bench_branches;
@@ -2444,15 +2448,14 @@ impl TransportHandle {
     /// encrypted datagrams without changing the live session's replay window.
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
-    pub fn test_inbound_cipher(
-        &self,
-        remote_addr: SocketAddr,
-    ) -> Option<chacha20poly1305::ChaCha20Poly1305> {
+    pub fn test_inbound_cipher(&self, remote_addr: SocketAddr) -> Option<TestPacketCipher> {
         let peer_id = *self.by_addr.get(&remote_addr)?;
         let peer = self.peers.get(&peer_id)?;
         let seal = peer.inbound_seal.lock();
         match &*seal {
-            sealed_inbound::InboundSeal::Active { cipher, .. } => Some(cipher.clone()),
+            sealed_inbound::InboundSeal::Active { cipher, .. } => {
+                Some(TestPacketCipher(cipher.clone()))
+            }
             _ => None,
         }
     }

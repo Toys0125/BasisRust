@@ -1,13 +1,9 @@
 //! Protocol-56 client-to-server LiteNetLib packet layer. Only inbound traffic is
 //! sealed; the server's challenge and subsequent outbound packets stay cleartext.
-use chacha20poly1305::{
-    aead::{AeadInPlace, KeyInit},
-    ChaCha20Poly1305, Nonce, Tag,
-};
+use chacha20poly1305::{aead::KeyInit, ChaCha20Poly1305};
 #[cfg(test)]
 use std::borrow::Cow;
 
-const OVERHEAD: usize = 24; // Poly1305 tag (16) + little-endian counter (8)
 const WINDOW_SIZE: usize = 1024;
 
 #[derive(Default)]
@@ -104,28 +100,14 @@ impl InboundSeal {
                 window,
                 proven,
             } => {
-                if packet.len() > OVERHEAD {
-                    let tag_start = packet.len() - OVERHEAD;
-                    let counter = i64::from_le_bytes(packet[packet.len() - 8..].try_into().ok()?);
-                    if counter > 0 && window.could_accept(counter as u64) {
-                        let mut nonce = [0u8; 12];
-                        nonce[..8].copy_from_slice(&counter.to_le_bytes());
-                        let tag = *Tag::from_slice(&packet[tag_start..tag_start + 16]);
-                        let header = [packet[0]];
-                        if cipher
-                            .decrypt_in_place_detached(
-                                Nonce::from_slice(&nonce),
-                                &header,
-                                &mut packet[1..tag_start],
-                                &tag,
-                            )
-                            .is_ok()
-                        {
-                            window.accept(counter as u64);
-                            *proven = true;
-                            return Some(&packet[..tag_start]);
-                        }
-                    }
+                if let Some((len, counter)) =
+                    crate::seal::open_authenticated(cipher, packet, |count| {
+                        window.could_accept(count)
+                    })
+                {
+                    window.accept(counter);
+                    *proven = true;
+                    return Some(&packet[..len]);
                 }
                 (!user_data && (!*proven || property == 13)).then_some(packet)
             }
@@ -138,17 +120,9 @@ mod tests {
     use super::*;
 
     fn seal(key: &[u8; 32], packet: &[u8], counter: i64) -> Vec<u8> {
-        let cipher = ChaCha20Poly1305::new(key.into());
-        let mut data = packet.to_vec();
-        let mut nonce = [0u8; 12];
-        nonce[..8].copy_from_slice(&counter.to_le_bytes());
-        let header = [data[0]];
-        let tag = cipher
-            .encrypt_in_place_detached(Nonce::from_slice(&nonce), &header, &mut data[1..])
-            .unwrap();
-        data.extend_from_slice(&tag);
-        data.extend_from_slice(&counter.to_le_bytes());
-        data
+        crate::OutboundSeal::test_with_counter(key, counter - 1)
+            .seal_datagram(packet)
+            .unwrap()
     }
 
     #[test]
