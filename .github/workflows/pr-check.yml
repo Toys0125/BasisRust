@@ -20,8 +20,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust-workspace
+        with:
+          cache: 'false'
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked --version 0.22.2
       # The 0.38 quick-xml APIs here parse operator-controlled config/resource XML;
@@ -53,17 +54,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust-workspace
         with:
-          toolchain: '1.95.0'
           components: clippy
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: |
-            BasisRustClient -> target
-            BasisRustServer -> target
       - name: Check client workspace with default allocator
         run: cargo check --locked --manifest-path BasisRustClient/Cargo.toml --workspace --all-targets
       - name: Check client workspace without mimalloc
@@ -72,34 +65,6 @@ jobs:
         run: cargo test --locked --manifest-path BasisRustClient/Cargo.toml --workspace
       - name: Lint client workspace
         run: cargo clippy --locked --manifest-path BasisRustClient/Cargo.toml --workspace --all-targets -- -D warnings
-
-  client-linux:
-    name: Client check, test, clippy (Linux)
-    runs-on: ubuntu-24.04
-    env:
-      CARGO_BUILD_JOBS: 2
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: '1.95.0'
-          components: clippy
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: |
-            BasisRustClient -> target
-            BasisRustServer -> target
-      - name: Check Linux client core and tests
-        run: cargo check --locked --manifest-path BasisRustClient/Cargo.toml -p basis-client-core --all-targets
-      - name: Test Linux client core
-        run: cargo test --locked --manifest-path BasisRustClient/Cargo.toml -p basis-client-core
-      - name: Lint Linux client core
-        run: cargo clippy --locked --manifest-path BasisRustClient/Cargo.toml -p basis-client-core --all-targets -- -D warnings
 
   storage-windows:
     name: Storage persistence (Windows)
@@ -111,16 +76,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: '1.95.0'
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: |
-            BasisRustClient -> target
-            BasisRustServer -> target
+      - uses: ./.github/actions/setup-rust-workspace
       - name: Test atomic database replacement and failure recovery
         run: cargo test --locked --manifest-path BasisRustServer/Cargo.toml -p basis-server-storage
 
@@ -148,17 +104,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust-workspace
         with:
-          toolchain: '1.95.0'
           components: clippy
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: |
-            BasisRustClient -> target
-            BasisRustServer -> target
       - name: Check SQL-enabled workspace
         run: cargo check --locked --manifest-path BasisRustServer/Cargo.toml --workspace --all-targets --features basis-server-console/sql-storage
       - name: Test SQL-enabled workspace and SQLite fallback
@@ -182,10 +130,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust-workspace
         with:
           components: rustfmt
+          cache: 'false'
 
       - name: Check server formatting
         run: cargo fmt --manifest-path BasisRustServer/Cargo.toml --all -- --check
@@ -202,15 +150,13 @@ jobs:
         include:
           - name: Server check, test, clippy
             manifest: BasisRustServer/Cargo.toml
-            workspace: "true"
             features: ""
           - name: Server GPU feature check, test, clippy
             manifest: BasisRustServer/Cargo.toml
-            workspace: "true"
             features: "--features basis-server-console/gpu"
           - name: Client check, test, clippy
             manifest: BasisRustClient/Cargo.toml
-            workspace: "true"
+            features: ""
 
     steps:
       - name: Check out source
@@ -218,38 +164,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust-workspace
         with:
-          toolchain: '1.95.0'
           components: clippy
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: |
-            BasisRustClient -> target
-            BasisRustServer -> target
-
-      - name: Cargo check
-        if: matrix.workspace == 'false'
-        run: cargo check --locked --manifest-path ${{ matrix.manifest }} --all-targets
 
       - name: Cargo check workspace
-        if: matrix.workspace == 'true'
         run: cargo check --locked --manifest-path ${{ matrix.manifest }} --workspace --all-targets ${{ matrix.features }}
 
-      - name: Cargo test
-        if: matrix.workspace == 'false'
-        run: cargo test --locked --manifest-path ${{ matrix.manifest }}
-
       - name: Cargo test workspace
-        if: matrix.workspace == 'true'
         run: cargo test --locked --manifest-path ${{ matrix.manifest }} --workspace ${{ matrix.features }}
 
-      - name: Cargo clippy
-        if: matrix.workspace == 'false'
-        run: cargo clippy --locked --manifest-path ${{ matrix.manifest }} --all-targets -- -D warnings
-
       - name: Cargo clippy workspace
-        if: matrix.workspace == 'true'
         run: cargo clippy --locked --manifest-path ${{ matrix.manifest }} --workspace --all-targets ${{ matrix.features }} -- -D warnings
