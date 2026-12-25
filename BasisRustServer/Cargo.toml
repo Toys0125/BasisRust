@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/basis-atomic-file",
     "crates/basis-protocol",
     "crates/basis-transport",
     "crates/basis-server-core",
@@ -13,6 +14,7 @@ members = [
     "tools/basis-source-sync",
 ]
 default-members = [
+    "crates/basis-atomic-file",
     "crates/basis-protocol",
     "crates/basis-transport",
     "crates/basis-server-core",
@@ -31,6 +33,8 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1"
+basis-atomic-file = { path = "crates/basis-atomic-file" }
+bs58 = "0.5"
 axum = "0.8"
 bytes = "1"
 bytemuck = "1"
@@ -47,21 +51,25 @@ flate2 = "1"
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode", "checked-decode", "frame"] }
 base64 = "0.22"
 zstd-safe = { version = "7.4.0", features = ["experimental"] }
+mimalloc = "0.1.52"
 parking_lot = "0.12"
 pollster = "0.4"
 quick-xml = { version = "0.38", features = ["serialize"] }
 rand = "0.8"
 rayon = "1"
 rustc-hash = "1.1"
+rustix = "1.1.6"
 rustyline = "15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 socket2 = "0.5"
+tempfile = "3.27"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-general-category = "1"
 uuid = { version = "1", features = ["v4", "fast-rng", "serde"] }
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "dx12", "metal"] }
 windows-sys = { version = "0.59", features = ["Win32_System_Threading"] }

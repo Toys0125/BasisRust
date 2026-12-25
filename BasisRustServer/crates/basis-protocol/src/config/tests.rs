@@ -1,3 +1,4 @@
+use std::io::Write;
 #[test]
 fn fixed_mtu_supports_maximum_storage_get_reply() {
     let mut config = super::ServerConfig {
@@ -580,12 +581,15 @@ fn failed_config_write_preserves_previous_valid_file() {
     let previous = b"<Configuration><UseAuth>false</UseAuth></Configuration>\n";
     std::fs::write(&path, previous).unwrap();
 
-    let error = atomic_write_with(&path, |_file| {
-        Err(std::io::Error::other("injected config write failure"))
-    })
+    let error = basis_atomic_file::write_with(
+        &path,
+        Symlinks::Follow,
+        |_file| Err(std::io::Error::other("injected config write failure")),
+        basis_atomic_file::sync_directory,
+    )
     .unwrap_err();
 
-    assert!(error.to_string().contains("writing temporary config"));
+    assert!(error.to_string().contains("writing temporary file"));
     assert_eq!(std::fs::read(&path).unwrap(), previous);
     assert!(ServerConfig::load_or_create(&path)
         .unwrap()
@@ -599,8 +603,9 @@ fn directory_sync_failure_reports_uncertain_durability_after_commit() {
     let path = dir.path().join("config.xml");
     std::fs::write(&path, b"previous").unwrap();
 
-    let error = atomic_write_with_directory_sync(
+    let error = basis_atomic_file::write_with(
         &path,
+        Symlinks::Follow,
         |file| file.write_all(b"replacement"),
         |_| Err(std::io::Error::other("injected directory sync failure")),
     )

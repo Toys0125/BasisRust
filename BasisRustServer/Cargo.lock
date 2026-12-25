@@ -193,11 +193,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "basis-atomic-file"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tempfile",
+ "windows-sys 0.59.0",
+ "xattr",
+]
+
+[[package]]
 name = "basis-protocol"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",
+ "basis-atomic-file",
  "bs58",
  "bytes",
  "ed25519-dalek",
@@ -212,7 +223,6 @@ dependencies = [
  "thiserror",
  "unicode-general-category",
  "uuid",
- "windows-sys 0.59.0",
  "zstd-safe",
 ]
 
@@ -221,6 +231,7 @@ name = "basis-server-admin"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "basis-atomic-file",
  "basis-protocol",
  "parking_lot",
  "quick-xml",
@@ -309,10 +320,10 @@ name = "basis-server-permissions"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "basis-atomic-file",
  "basis-protocol",
  "parking_lot",
  "quick-xml",
- "serde",
 ]
 
 [[package]]
@@ -333,6 +344,7 @@ name = "basis-server-storage"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "basis-atomic-file",
  "basis-protocol",
  "parking_lot",
  "serde",
@@ -342,7 +354,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "windows-sys 0.59.0",
  "xattr",
 ]
 

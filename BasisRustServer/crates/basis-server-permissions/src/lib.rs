@@ -7,7 +7,6 @@ use quick_xml::{
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -762,9 +761,6 @@ fn start_element(
 }
 
 fn save_permissions(path: &Path, store: &PermissionStore) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
     let mut out = String::from("<?xml version=\"1.0\"?>\n<Permissions>\n  <Groups>\n");
     let mut groups: Vec<_> = store.groups.values().collect();
     groups.sort_by(|a, b| a.name.cmp(&b.name));
@@ -792,29 +788,8 @@ fn save_permissions(path: &Path, store: &PermissionStore) -> Result<()> {
         out.push_str("    </Group>\n");
     }
     out.push_str("  </SeededDefaults>\n</Permissions>\n");
-    // Keep the previous complete file if writing fails or the process stops before replacement.
-    let temporary = path.with_extension("xml.tmp");
-    let mut file = fs::File::create(&temporary)
-        .with_context(|| format!("writing permissions {}", temporary.display()))?;
-    file.write_all(out.as_bytes())
-        .with_context(|| format!("writing permissions {}", temporary.display()))?;
-    file.sync_all()
-        .with_context(|| format!("syncing permissions {}", temporary.display()))?;
-    drop(file);
-    fs::rename(&temporary, path)
-        .with_context(|| format!("replacing permissions {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::File::open(parent)
-            .with_context(|| format!("opening permissions directory {}", parent.display()))?
-            .sync_all()
-            .with_context(|| format!("syncing permissions directory {}", parent.display()))?;
-    }
-    Ok(())
+    basis_atomic_file::write(path, basis_atomic_file::Symlinks::Replace, out.as_bytes())
+        .with_context(|| format!("saving permissions {}", path.display()))
 }
 fn write_set(out: &mut String, tag: &str, attribute: &str, set: &HashSet<String>) {
     let mut values: Vec<_> = set.iter().collect();

@@ -1,10 +1,8 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{env, fmt, fs, io::Write, path::Path};
+use std::{env, fmt, fs, path::Path};
 
-#[cfg(windows)]
-#[path = "windows_security.rs"]
-mod windows_security;
+use basis_atomic_file::Symlinks;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[repr(u8)]
@@ -382,17 +380,13 @@ impl ServerConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("creating config directory {}", parent.display()))?;
-        }
         let mut xml = String::new();
         let mut serializer = quick_xml::se::Serializer::new(&mut xml);
         serializer.indent(' ', 2);
         self.serialize(serializer)?;
         xml.push('\n');
 
-        atomic_write(path, xml.as_bytes())
+        basis_atomic_file::write(path, Symlinks::Follow, xml.as_bytes())
     }
 
     pub fn process_environment_overrides(&mut self) -> Result<()> {
@@ -446,101 +440,6 @@ impl ServerConfig {
         *self = proposed;
         Ok(())
     }
-}
-
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    atomic_write_with(path, |file| file.write_all(bytes))
-}
-
-fn atomic_write_with(
-    path: &Path,
-    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
-) -> Result<()> {
-    atomic_write_with_directory_sync(path, write, sync_parent_directory)
-}
-
-fn atomic_write_with_directory_sync(
-    path: &Path,
-    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
-    sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> Result<()> {
-    let resolved_path = resolve_config_path(path)
-        .with_context(|| format!("resolving config {}", path.display()))?;
-    let path = resolved_path.as_path();
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".basis-config-")
-        .suffix(".tmp")
-        .tempfile_in(parent)
-        .with_context(|| format!("creating temporary config in {}", parent.display()))?;
-    #[cfg(windows)]
-    if path.exists() {
-        // Match the destination's access policy before any serialized secrets
-        // are written to the temporary file. Leave the original untouched if
-        // the ACL cannot be copied.
-        windows_security::Security::read(path)
-            .and_then(|security| security.apply(temporary.path()))
-            .with_context(|| format!("preserving config access rules for {}", path.display()))?;
-    }
-    write(temporary.as_file_mut())
-        .with_context(|| format!("writing temporary config for {}", path.display()))?;
-
-    if let Ok(metadata) = fs::metadata(path) {
-        temporary
-            .as_file()
-            .set_permissions(metadata.permissions())
-            .with_context(|| format!("preserving config permissions for {}", path.display()))?;
-    }
-    temporary
-        .as_file_mut()
-        .sync_all()
-        .with_context(|| format!("syncing temporary config for {}", path.display()))?;
-
-    // tempfile's persist performs an overwrite-capable same-directory replace
-    // on Windows and Unix. A failed write/replace leaves the old config intact.
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("replacing config {}", path.display()))?;
-    sync_directory(parent).with_context(|| {
-        format!(
-            "config {} was replaced, but syncing directory {} failed; crash durability is uncertain",
-            path.display(),
-            parent.display()
-        )
-    })?;
-    Ok(())
-}
-
-fn sync_parent_directory(parent: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    fs::File::open(parent)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = parent;
-    Ok(())
-}
-
-fn resolve_config_path(path: &Path) -> std::io::Result<std::path::PathBuf> {
-    let mut resolved = path.to_path_buf();
-    for _ in 0..40 {
-        match fs::symlink_metadata(&resolved) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                let target = fs::read_link(&resolved)?;
-                resolved = if target.is_absolute() {
-                    target
-                } else {
-                    resolved.parent().unwrap_or(Path::new(".")).join(target)
-                };
-            }
-            Ok(_) => return Ok(resolved),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(resolved),
-            Err(error) => return Err(error),
-        }
-    }
-    Err(std::io::Error::other("too many config symlinks"))
 }
 
 #[cfg(test)]

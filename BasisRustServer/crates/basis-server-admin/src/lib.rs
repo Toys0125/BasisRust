@@ -478,42 +478,27 @@ fn write_xml<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     atomic_write(path, xml.as_bytes())
 }
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    atomic_write_with_directory_sync(path, bytes, sync_parent_directory)
+    atomic_write_with_directory_sync(path, bytes, basis_atomic_file::sync_directory)
 }
 fn atomic_write_with_directory_sync(
     path: &Path,
     bytes: &[u8],
     sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<()> {
-    let temporary = path.with_extension("tmp");
-    let mut file = fs::File::create(&temporary)
-        .with_context(|| format!("creating {}", temporary.display()))?;
-    file.write_all(bytes)
-        .with_context(|| format!("writing {}", temporary.display()))?;
-    file.sync_all()
-        .with_context(|| format!("syncing {}", temporary.display()))?;
-    drop(file);
-    fs::rename(&temporary, path).with_context(|| format!("replacing {}", path.display()))?;
-    // Rename commits the change. Returning an error afterward would prevent callers
-    // from updating live restrictions even though their saved file has changed.
-    if let Err(error) = sync_directory(path) {
-        tracing::warn!(path = %path.display(), %error,
-            "Moderation file replaced, but directory sync failed; crash durability is uncertain");
-    }
-    Ok(())
-}
-fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::File::open(parent)?.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+    basis_atomic_file::write_with(
+        path,
+        basis_atomic_file::Symlinks::Replace,
+        |file| file.write_all(bytes),
+        |parent| {
+            // A committed moderation change must be published to the live lists
+            // even when its durability across a crash could not be confirmed.
+            if let Err(error) = sync_directory(parent) {
+                tracing::warn!(path = %path.display(), %error,
+                    "Moderation file replaced, but directory sync failed; crash durability is uncertain");
+            }
+            Ok(())
+        },
+    )
 }
 fn read_line_list_with_fallback(path: &Path, legacy: &str) -> Result<Vec<String>> {
     let fallback = path.with_file_name(legacy);
@@ -739,8 +724,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("BasisBanList.txt");
         fs::write(&path, "old-user\n").unwrap();
-        let result = atomic_write_with_directory_sync(&path, b"new-user\n", |path| {
-            assert_eq!(fs::read_to_string(path).unwrap(), "new-user\n");
+        let result = atomic_write_with_directory_sync(&path, b"new-user\n", |parent| {
+            assert_eq!(parent, dir);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "new-user\n");
             Err(std::io::Error::other("injected directory-sync failure"))
         });
         assert!(

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+basis-atomic-file.workspace = true
 basis-protocol = { path = "../basis-protocol" }
 parking_lot.workspace = true
 quick-xml.workspace = true
