@@ -1,3 +1,4 @@
+mod admin;
 mod admin_runtime;
 mod avatar_sync;
 mod benchmark_validation;
@@ -6310,23 +6311,6 @@ async fn broadcast_u8_admin_state(state: &ServerState, mode: AdminRequestMode, v
             None,
         )
         .await;
-}
-
-fn peer_by_uuid(state: &ServerState, uuid: &str) -> Option<PeerId> {
-    state
-        .authenticated_peers
-        .iter()
-        .find_map(|peer| (peer.metadata.player_uuid == uuid).then_some(*peer.key()))
-}
-
-fn peer_session_by_uuid(state: &ServerState, uuid: &str) -> Option<(PeerId, PeerSession)> {
-    state.authenticated_peers.iter().find_map(|peer| {
-        if peer.metadata.player_uuid == uuid {
-            peer.session.clone().map(|session| (*peer.key(), session))
-        } else {
-            None
-        }
-    })
 }
 
 async fn disconnect_headless_peers(state: &ServerState) {

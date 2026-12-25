@@ -1,5 +1,8 @@
 //! Moderation session state and the admin operations shared with BasisVR.
 use super::*;
+use crate::admin::{
+    moderation_target_protected, peer_by_uuid, peer_session_by_uuid, same_permission_identity,
+};
 use basis_server_admin::LocomotionPolicy;
 use basis_server_resources::DefaultLibrary;
 use unicode_general_category::{get_general_category, GeneralCategory};
@@ -69,54 +72,6 @@ fn peer_uuid(state: &ServerState, peer: PeerId) -> Option<String> {
         .map(|p| p.metadata.player_uuid.clone())
 }
 
-fn moderation_peer_session_by_uuid(
-    state: &ServerState,
-    uuid: &str,
-) -> Option<(PeerId, PeerSession)> {
-    if let Some(peer) = peer_session_by_uuid(state, uuid) {
-        return Some(peer);
-    }
-    let uuid = basis_server_admin::normalize_identity(uuid);
-    state
-        .authenticated_peers
-        .iter()
-        .find(|entry| basis_server_admin::normalize_identity(&entry.metadata.player_uuid) == uuid)
-        .and_then(|entry| entry.session.clone().map(|session| (*entry.key(), session)))
-}
-
-fn moderation_peer_id_by_uuid(state: &ServerState, uuid: &str) -> Option<PeerId> {
-    peer_by_uuid(state, uuid).or_else(|| {
-        let uuid = basis_server_admin::normalize_identity(uuid);
-        state
-            .authenticated_peers
-            .iter()
-            .find(|entry| {
-                basis_server_admin::normalize_identity(&entry.metadata.player_uuid) == uuid
-            })
-            .map(|entry| *entry.key())
-    })
-}
-
-fn moderation_target_protected(state: &ServerState, identity: &str) -> bool {
-    let protection = basis_server_permissions::nodes::PROTECTION;
-    // Online checks use the resolved session's stored permission identity.
-    if moderation_peer_id_by_uuid(state, identity)
-        .is_some_and(|peer| has_protection_permission(state, peer))
-        || state.permissions.has(identity, protection)
-    {
-        return true;
-    }
-    let Ok(uuid) = uuid::Uuid::parse_str(identity) else {
-        return false;
-    };
-    // Offline permission records can still contain legacy UUID spellings.
-    // Protection from any equivalent record must survive an alias lookup.
-    state.permissions.snapshot().users.keys().any(|stored| {
-        uuid::Uuid::parse_str(stored).is_ok_and(|candidate| candidate == uuid)
-            && state.permissions.has(stored, protection)
-    })
-}
-
 pub(super) fn is_text_muted(state: &ServerState, peer: PeerId) -> bool {
     peer_uuid(state, peer).is_some_and(|uuid| state.moderation.mute_state(&uuid).1)
 }
@@ -154,12 +109,10 @@ async fn sync_permission_changes(state: &ServerState) -> Result<()> {
         .authenticated_peers
         .iter()
         .filter_map(|p| {
-            (all || changes.iter().flatten().any(|uuid| {
-                basis_protocol::permissions::ordinal_ignore_case_equal(
-                    uuid,
-                    &p.metadata.player_uuid,
-                )
-            }))
+            (all || changes
+                .iter()
+                .flatten()
+                .any(|uuid| same_permission_identity(uuid, &p.metadata.player_uuid)))
             .then_some(*p.key())
         })
         .collect::<HashSet<_>>();
@@ -301,9 +254,7 @@ pub(super) async fn handle_request(
                 Err("UUID invalid")
             } else if reason.is_empty() {
                 Err("Reason invalid")
-            } else if let Some((target, target_session)) =
-                moderation_peer_session_by_uuid(state, &uuid)
-            {
+            } else if let Some((target, target_session)) = peer_session_by_uuid(state, &uuid) {
                 match target_session.try_read_lease() {
                     None => Err("Player not found"),
                     Some(target_lease) if !state.transport.is_current_session(&target_session) => {
@@ -519,7 +470,7 @@ pub(super) async fn broadcast_locomotion_policy(state: &ServerState) {
 }
 
 async fn send_mute_to_target(state: &ServerState, uuid: &str) -> Result<()> {
-    if let Some(target) = moderation_peer_id_by_uuid(state, uuid) {
+    if let Some(target) = peer_by_uuid(state, uuid) {
         let (voice, text) = state.moderation.mute_state(uuid);
         let mut writer = NetWriter::new();
         AdminRequest {
@@ -599,16 +550,6 @@ async fn handle_query(state: &ServerState, peer: PeerId, reader: &mut NetReader<
     writer.put_bool(held);
     writer.put_bool(found);
     send_admin_payload_to_peer(state, peer, writer.into_vec()).await
-}
-
-fn same_permission_identity(left: &str, right: &str) -> bool {
-    if left.is_empty() || right.is_empty() {
-        return false;
-    }
-    match (uuid::Uuid::parse_str(left), uuid::Uuid::parse_str(right)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => basis_protocol::permissions::ordinal_ignore_case_equal(left, right),
-    }
 }
 
 fn sanitize_display_name(name: &str) -> String {
@@ -954,6 +895,25 @@ mod tests {
             let node = contract["required_permissions"][expected_name.as_str().unwrap()].as_str();
             assert_eq!(admin_mode_required_permission(mode), node, "{mode:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn peer_lookup_prefers_exact_spelling_and_keeps_opaque_keys_distinct() {
+        let (state, shutdown, _) = test_server(false).await;
+        let canonical = "550e8400-e29b-41d4-a716-446655440000";
+        let compact = "550E8400E29B41D4A716446655440000";
+        add_peer(&state, 1, canonical);
+        assert_eq!(peer_by_uuid(&state, compact), Some(1));
+        add_peer(&state, 2, compact);
+        assert_eq!(peer_by_uuid(&state, canonical), Some(1));
+        assert_eq!(peer_by_uuid(&state, compact), Some(2));
+        add_peer(&state, 3, "LegacyName");
+        assert_eq!(peer_by_uuid(&state, "legacyname"), None);
+        assert!(same_permission_identity("LegacyName", "legacyname"));
+        assert!(!same_permission_identity("", ""));
+        assert!(peer_session_by_uuid(&state, canonical).is_none());
+        state.shutdown().await.unwrap();
+        let _ = shutdown.send(());
     }
 
     #[tokio::test]
