@@ -1057,7 +1057,6 @@ struct ReceiverBuildScratch<'a> {
     live_senders: Vec<bool>,
     sent_senders: Vec<(PeerId, u64)>,
     bundle: Vec<BundleAvatarSend<'a>>,
-    windows: Vec<(usize, usize)>,
     cohort_common: Vec<BundleAvatarSend<'a>>,
     cohort_packets: Vec<OutboundAvatarSend<'a>>,
     cohort_active_indices: Vec<usize>,
@@ -1227,7 +1226,6 @@ impl BundleCacheCell {
     }
 }
 
-const SENDER_WINDOW: usize = 64;
 const RECEIVER_COHORT_SIZE: usize = 16;
 
 fn peers_are_colocated(peers: &[(PeerId, Arc<PlayerAvatarState>)], high_distance_sq: f32) -> bool {
@@ -1247,53 +1245,8 @@ fn peers_are_colocated(peers: &[(PeerId, Arc<PlayerAvatarState>)], high_distance
     span.iter().map(|v| v * v).sum::<f32>() <= high_distance_sq
 }
 
-struct EncodedWindow {
-    inputs: Vec<(PeerId, Bytes, u8, usize, u8)>,
-    packets: Vec<CachedWindowPacket>,
-    mtu_budget: usize,
-    ratio: f32,
-}
-
-#[derive(Clone)]
-struct CachedWindowPacket {
-    sender_id: Option<PeerId>,
-    channel: u8,
-    payload: Bytes,
-    patch: Option<(usize, u8)>,
-}
-
-impl EncodedWindow {
-    fn matches(&self, items: &[BundleAvatarSend<'_>], mtu_budget: usize) -> bool {
-        self.mtu_budget == mtu_budget
-            && self.inputs.len() == items.len()
-            && items.iter().zip(&self.inputs).all(
-                |(item, (sender_id, bytes, channel, offset, value))| {
-                    bytes.as_ptr() == item.payload.as_ptr()
-                        && bytes.len() == item.payload.len()
-                        && *sender_id == item.sender_id
-                        && *channel == item.original_channel
-                        && *offset == item.interval_offset
-                        && *value == item.interval_byte
-                },
-            )
-    }
-
-    fn admission_charge(items: &[BundleAvatarSend<'_>]) -> usize {
-        // Inputs remain owned by the entry; encoded bundles can approach raw size,
-        // while fallback packets share the input allocations. Include per-packet
-        // and map overhead so concurrent window entries stay inside the tick cap.
-        items.iter().fold(512usize, |charge, item| {
-            charge
-                .saturating_add(item.payload.len().saturating_mul(2))
-                .saturating_add(std::mem::size_of::<(PeerId, Bytes, u8, usize, u8)>())
-                .saturating_add(std::mem::size_of::<CachedWindowPacket>())
-        })
-    }
-}
-
 struct AvatarBundleCache {
-    windows: Vec<OnceLock<Option<EncodedWindow>>>,
-    cohort: bool,
+    large_room: bool,
     codec: TickBundleCodec,
     prefer_full: [[OnceLock<bool>; 2]; 4],
     entries: DashMap<BundleCacheKey, Arc<BundleCacheCell>>,
@@ -1306,8 +1259,7 @@ struct AvatarBundleCache {
 impl Default for AvatarBundleCache {
     fn default() -> Self {
         Self {
-            windows: Vec::new(),
-            cohort: false,
+            large_room: false,
             codec: TickBundleCodec::default(),
             prefer_full: Default::default(),
             entries: DashMap::new(),
@@ -1344,107 +1296,14 @@ impl AvatarBundleCache {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn emit_window<'a>(
-        &self,
-        direct: &mut Vec<OutboundAvatarSend<'a>>,
-        items: &[BundleAvatarSend<'a>],
-        slot: &OnceLock<Option<EncodedWindow>>,
-        ratio: &mut f32,
-        profiler: &BsrProfiler,
-        config: &AvatarSyncConfig,
-        wire_budget: usize,
-    ) {
-        let cached = slot.get_or_init(|| {
-            let charge = EncodedWindow::admission_charge(items);
-            if !self.reserve(charge) {
-                return None;
-            }
-
-            let mut sends = Vec::new();
-            let mut final_ratio = *ratio;
-            emit_greedy_avatar_bundles(
-                &mut sends,
-                items,
-                &mut final_ratio,
-                profiler,
-                config,
-                self,
-                wire_budget,
-            );
-            Some(EncodedWindow {
-                inputs: items
-                    .iter()
-                    .map(|item| {
-                        (
-                            item.sender_id,
-                            item.payload.clone(),
-                            item.original_channel,
-                            item.interval_offset,
-                            item.interval_byte,
-                        )
-                    })
-                    .collect(),
-                packets: sends
-                    .into_iter()
-                    .map(|send| match send {
-                        OutboundAvatarSend::Borrowed {
-                            sender_id,
-                            channel,
-                            payload,
-                            patch,
-                        } => CachedWindowPacket {
-                            sender_id,
-                            channel,
-                            payload: payload.clone(),
-                            patch,
-                        },
-                        OutboundAvatarSend::Owned {
-                            sender_id,
-                            channel,
-                            payload,
-                            patch,
-                        } => CachedWindowPacket {
-                            sender_id,
-                            channel,
-                            payload,
-                            patch,
-                        },
-                    })
-                    .collect(),
-                mtu_budget: wire_budget,
-                ratio: final_ratio,
-            })
-        });
-
-        if let Some(cached) = cached
-            .as_ref()
-            .filter(|cached| cached.matches(items, wire_budget))
-        {
-            direct.extend(
-                cached
-                    .packets
-                    .iter()
-                    .map(|packet| OutboundAvatarSend::Owned {
-                        sender_id: packet.sender_id,
-                        channel: packet.channel,
-                        payload: packet.payload.clone(),
-                        patch: packet.patch,
-                    }),
-            );
-            *ratio = cached.ratio;
-        } else {
-            emit_greedy_avatar_bundles(direct, items, ratio, profiler, config, self, wire_budget);
-        }
-    }
-
     fn cell_for(
         &self,
         items: &[BundleAvatarSend<'_>],
         compression: AvatarBundleCompression,
     ) -> Option<Arc<BundleCacheCell>> {
-        // One cohort encode already serves every recipient of the shared list.
-        if self.cohort {
+        // Colocated cohorts already share each encode. Spread-out large rooms
+        // have too few identical chunks to justify a per-bundle lookup.
+        if self.large_room {
             return None;
         }
         let lookup = BundleCacheLookup::new(items, compression);
@@ -2624,9 +2483,8 @@ impl AvatarSyncSystem {
         // A tick owns one immutable sender snapshot, so identical bundle chunks can
         // share their encoded bytes across all receiver builds in this tick.
         let bundle_cache = AvatarBundleCache {
-            codec: runtime_config.codec_for_tick(use_cohorts || large_room),
-            cohort: use_cohorts || large_room,
-            windows: Vec::new(),
+            codec: runtime_config.codec_for_tick(large_room),
+            large_room,
             ..AvatarBundleCache::default()
         };
         // Avoid cloning states for receiver_states: par_iter over slice directly.
@@ -3177,7 +3035,6 @@ impl AvatarSyncSystem {
         } else {
             Vec::with_capacity(initial_send_capacity)
         };
-        scratch.windows.clear();
         let mut cohort_entries = templates.map(|_| vec![PacketToken::default(); peer_count]);
         let bundle = &mut scratch.bundle;
         bundle.clear();
@@ -3488,16 +3345,6 @@ impl AvatarSyncSystem {
             }
 
             if config.enable_bundle_compression {
-                if !bundle_cache.windows.is_empty() {
-                    let window = peer_index / SENDER_WINDOW;
-                    if scratch
-                        .windows
-                        .last()
-                        .is_none_or(|&(last, _)| last != window)
-                    {
-                        scratch.windows.push((window, bundle.len()));
-                    }
-                }
                 bundle.push(BundleAvatarSend {
                     sender_id,
                     original_channel: channel,
@@ -3535,47 +3382,15 @@ impl AvatarSyncSystem {
             });
         }
         if config.enable_bundle_compression {
-            if scratch.windows.is_empty() {
-                emit_greedy_avatar_bundles(
-                    &mut direct,
-                    bundle,
-                    &mut bundle_ratio,
-                    &self.profiler,
-                    config,
-                    bundle_cache,
-                    bundle_wire_budget,
-                );
-            } else {
-                for (i, &(window, start)) in scratch.windows.iter().enumerate() {
-                    let end = scratch
-                        .windows
-                        .get(i + 1)
-                        .map_or(bundle.len(), |&(_, start)| start);
-                    let items = &bundle[start..end];
-                    if items.len() == SENDER_WINDOW {
-                        let slot = &bundle_cache.windows[window];
-                        bundle_cache.emit_window(
-                            &mut direct,
-                            items,
-                            slot,
-                            &mut bundle_ratio,
-                            &self.profiler,
-                            config,
-                            bundle_wire_budget,
-                        );
-                    } else {
-                        emit_greedy_avatar_bundles(
-                            &mut direct,
-                            items,
-                            &mut bundle_ratio,
-                            &self.profiler,
-                            config,
-                            bundle_cache,
-                            bundle_wire_budget,
-                        );
-                    }
-                }
-            }
+            emit_greedy_avatar_bundles(
+                &mut direct,
+                bundle,
+                &mut bundle_ratio,
+                &self.profiler,
+                config,
+                bundle_cache,
+                bundle_wire_budget,
+            );
         }
         bundle.clear();
         let live = self.live_players.read();
@@ -3602,8 +3417,6 @@ impl AvatarSyncSystem {
         {
             self.bundle_ratios.insert(receiver_id, bundle_ratio);
         }
-        // Only direct sends escape; scratch holds no bundle items between builds.
-        bundle.clear();
         (!direct.is_empty()).then_some(OutboundAvatarBatch {
             receiver: receiver_id,
             sends: direct,
@@ -5467,11 +5280,12 @@ mod tests {
     }
 
     #[test]
-    fn encoded_window_matches_identity_and_replays_fallback_output() {
-        let payloads = (0..SENDER_WINDOW)
-            .map(|index| Bytes::from(vec![index as u8; 8]))
-            .collect::<Vec<_>>();
-        let items = payloads
+    fn bundle_cache_charges_one_range_once_and_bypasses_large_rooms() {
+        let config = receiver_build_test_config();
+        let profiler = BsrProfiler::new(false);
+        // A complete 64-sender group used to have a second cache layer.
+        let payloads: Vec<_> = (0..64).map(|i| Bytes::from(vec![i; 8])).collect();
+        let items: Vec<_> = payloads
             .iter()
             .enumerate()
             .map(|(index, payload)| BundleAvatarSend {
@@ -5481,84 +5295,57 @@ mod tests {
                 interval_offset: 2,
                 interval_byte: index as u8,
             })
-            .collect::<Vec<_>>();
-        let encoded = EncodedWindow {
-            inputs: items
-                .iter()
-                .map(|item| {
-                    (
-                        item.sender_id,
-                        item.payload.clone(),
-                        item.original_channel,
-                        item.interval_offset,
-                        item.interval_byte,
-                    )
-                })
-                .collect(),
-            packets: Vec::new(),
-            mtu_budget: 4,
-            ratio: AVATAR_BUNDLE_INITIAL_RATIO,
-        };
-        assert!(encoded.matches(&items, 4));
-        assert!(!encoded.matches(&items, 5));
-        let mut changed_interval = items.clone();
-        changed_interval[3].interval_byte ^= 1;
-        assert!(!encoded.matches(&changed_interval, 4));
-        let mut reordered = items.clone();
-        reordered.swap(3, 4);
-        assert!(!encoded.matches(&reordered, 4));
-        let other_backing = Bytes::copy_from_slice(items[0].payload);
-        let mut changed_identity = items.clone();
-        changed_identity[0].payload = &other_backing;
-        assert!(!encoded.matches(&changed_identity, 4));
-
-        let config = receiver_build_test_config();
-        let profiler = BsrProfiler::new(false);
-        let cache = AvatarBundleCache::default();
-        let slot = OnceLock::new();
-        let mut ratio = AVATAR_BUNDLE_INITIAL_RATIO;
-        let mut first = Vec::new();
-        cache.emit_window(&mut first, &items, &slot, &mut ratio, &profiler, &config, 4);
-        assert!(first
-            .iter()
-            .all(|send| send.channel() != channels::COMPRESSED_AVATAR_BUNDLE));
-        assert_eq!(first.len(), SENDER_WINDOW);
-
-        let first_packets = first
-            .iter()
-            .map(|send| {
-                (
-                    send.channel(),
-                    send.payload().to_vec(),
+            .collect();
+        let charge =
+            BundleCacheLookup::new(&items, AvatarBundleCompression::Lz4).admission_charge();
+        let mut expected = None;
+        for large_room in [false, true] {
+            let cache = AvatarBundleCache {
+                large_room,
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                let mut sends = Vec::new();
+                let mut ratio = AVATAR_BUNDLE_INITIAL_RATIO;
+                emit_greedy_avatar_bundles(
+                    &mut sends,
+                    &items,
+                    &mut ratio,
+                    &profiler,
+                    &config,
+                    &cache,
+                    AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
+                );
+                assert_eq!(sends.len(), 1);
+                assert_eq!(sends[0].channel(), channels::COMPRESSED_AVATAR_BUNDLE);
+                let bytes = sends[0].payload();
+                assert_eq!(expected.get_or_insert_with(|| bytes.to_vec()), bytes);
+                let count = usize::from(!large_room);
+                assert_eq!(cache.entries.len(), count);
+                assert_eq!(cache.reserved_entries.load(Ordering::Relaxed), count);
+                assert_eq!(cache.reserved_bytes.load(Ordering::Relaxed), count * charge);
+            }
+            let mut fallback = Vec::new();
+            let mut ratio = AVATAR_BUNDLE_INITIAL_RATIO;
+            emit_greedy_avatar_bundles(
+                &mut fallback,
+                &items,
+                &mut ratio,
+                &profiler,
+                &config,
+                &cache,
+                4,
+            );
+            assert_eq!(fallback.len(), items.len());
+            for (send, input) in fallback.iter().zip(&items) {
+                assert_eq!(send.channel(), input.original_channel);
+                assert_eq!(send.payload().as_ptr(), input.payload.as_ptr());
+                assert_eq!(
                     send.interval_patch(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let mut replay = Vec::new();
-        let mut replay_ratio = AVATAR_BUNDLE_INITIAL_RATIO;
-        cache.emit_window(
-            &mut replay,
-            &items,
-            &slot,
-            &mut replay_ratio,
-            &profiler,
-            &config,
-            4,
-        );
-        let replay_packets = replay
-            .iter()
-            .map(|send| {
-                (
-                    send.channel(),
-                    send.payload().to_vec(),
-                    send.interval_patch(),
-                )
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(replay_packets, first_packets);
-        assert_eq!(replay_ratio, ratio);
-        assert!(cache.reserved_bytes.load(Ordering::Relaxed) <= cache.byte_limit);
-        assert_eq!(cache.reserved_entries.load(Ordering::Relaxed), 1);
+                    Some((input.interval_offset, input.interval_byte))
+                );
+            }
+        }
     }
 
     #[test]
@@ -5817,7 +5604,7 @@ mod tests {
             }
             let reference_cache = AvatarBundleCache::default();
             let cohort_cache = AvatarBundleCache {
-                cohort: true,
+                large_room: true,
                 ..Default::default()
             };
             let templates: Vec<_> = (0..peers.len())
@@ -5971,7 +5758,7 @@ mod tests {
             .collect();
         let config = receiver_build_test_config();
         let cache = AvatarBundleCache {
-            cohort: true,
+            large_room: true,
             ..Default::default()
         };
         let profiler = BsrProfiler::new(false);

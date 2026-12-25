@@ -56,8 +56,8 @@ impl AvatarRuntimeConfig {
         self.settings = settings;
     }
 
-    pub(super) fn codec_for_tick(&self, use_cohorts: bool) -> TickBundleCodec {
-        if !use_cohorts || !self.settings.enable_bundle_zstd {
+    pub(super) fn codec_for_tick(&self, large_room: bool) -> TickBundleCodec {
+        if !large_room || !self.settings.enable_bundle_zstd {
             return TickBundleCodec::default();
         }
         let (prefer_zstd, ticket) = self.advisor.begin_tick();
@@ -309,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn bundle_codec_advice_respects_cohort_and_configuration() {
+    fn bundle_codec_advice_respects_room_size_and_configuration() {
         let mut config = receiver_build_test_config();
         config.enable_bundle_zstd = true;
         config.bundle_zstd_delta_bundles = false;
