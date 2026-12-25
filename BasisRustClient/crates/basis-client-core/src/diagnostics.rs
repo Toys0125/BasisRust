@@ -68,21 +68,53 @@ pub(crate) async fn client_avatar_diagnostic_snapshot(
     snapshots
 }
 
+async fn elected_observer_id(clients: &Mutex<Vec<Arc<BasisClient>>>) -> Option<u16> {
+    let observer = {
+        let clients = clients.lock().await;
+        clients
+            .iter()
+            .find(|c| {
+                c.avatar_observer.as_ref().is_some_and(|session| {
+                    session
+                        .lock()
+                        .is_some_and(|s| s.owner == Some((c.index, c.connect_time)))
+                })
+            })
+            .cloned()
+    }?;
+    observer.remote_peer_id().await
+}
+
 pub(crate) async fn client_avatar_diagnostic_window(
     clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
     marker_path: PathBuf,
     output_path: PathBuf,
+    observer_file: Option<PathBuf>,
     window_duration: Duration,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
+    // Publish the warmup election before the server sees the marker. Keep
+    // following ownership changes until the measurement starts.
+    let mut published = None;
     loop {
-        if marker_path.exists() {
-            break;
-        }
         if shutdown.load(Ordering::Relaxed) {
             return Ok(());
         }
-        time::sleep(Duration::from_millis(50)).await;
+        if let Some(path) = &observer_file {
+            let elected = elected_observer_id(&clients).await;
+            if elected != published {
+                if let Some(peer) = elected {
+                    std::fs::write(path, peer.to_string())?;
+                } else {
+                    std::fs::remove_file(path)?;
+                }
+                published = elected;
+            }
+        }
+        if marker_path.exists() {
+            break;
+        }
+        time::sleep(Duration::from_millis(10)).await;
     }
     let started = time::Instant::now();
     let start = client_avatar_diagnostic_snapshot(&clients).await;
@@ -112,13 +144,18 @@ pub(crate) async fn client_avatar_diagnostic_window(
             socket_ports_path.display()
         )
     })?;
-    tokio::select! {
-        _ = time::sleep(window_duration) => {},
-        _ = async {
-            while !shutdown.load(Ordering::Relaxed) {
-                time::sleep(Duration::from_millis(100)).await;
+    // The first observer packet can arrive after the marker. Publish the first
+    // elected ID during the capture without delaying the sender window.
+    let deadline = started + window_duration;
+    let mut pending_id = observer_file.filter(|_| published.is_none());
+    while !shutdown.load(Ordering::Relaxed) && time::Instant::now() < deadline {
+        if let Some(path) = &pending_id {
+            if let Some(peer) = elected_observer_id(&clients).await {
+                std::fs::write(path, peer.to_string())?;
+                pending_id = None;
             }
-        } => {},
+        }
+        time::sleep_until(deadline.min(time::Instant::now() + Duration::from_millis(50))).await;
     }
     let elapsed_ms = started.elapsed().as_millis();
     let end = client_avatar_diagnostic_snapshot(&clients).await;
@@ -212,5 +249,79 @@ impl ClientAvatarDiagnostics {
                 )
             })
             .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::observer::AvatarObserver;
+    use crate::observer_session::ObserverSession;
+
+    #[tokio::test]
+    async fn observer_elected_after_marker_is_published_during_capture() {
+        check_observer_publication(false).await;
+    }
+
+    #[tokio::test]
+    async fn warmup_observer_is_published_before_the_capture_marker() {
+        check_observer_publication(true).await;
+    }
+
+    async fn check_observer_publication(elected_during_warmup: bool) {
+        let window = Duration::from_secs(5);
+        let session = Arc::new(ObserverSession::new(AvatarObserver::new(
+            40.0, 1, None, window,
+        )));
+        let mut client = crate::tests::test_client(1, "127.0.0.1:4296".parse().unwrap()).await;
+        Arc::get_mut(&mut client).unwrap().avatar_observer = Some(session.clone());
+        *client.remote_peer_id.lock().await = Some(42);
+        let key = (client.index, client.connect_time);
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let marker = dir.join("start");
+        let elect =
+            || assert!(session.claim(&mut session.lock().unwrap(), key, std::time::Instant::now()));
+        if elected_during_warmup {
+            elect();
+        } else {
+            std::fs::write(&marker, "").unwrap();
+        }
+        let output = dir.join("sender.csv");
+        let id = dir.join("observer.id");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(client_avatar_diagnostic_window(
+            Arc::new(Mutex::new(vec![client])),
+            marker.clone(),
+            output.clone(),
+            Some(id.clone()),
+            window,
+            shutdown.clone(),
+        ));
+        time::timeout(Duration::from_secs(2), async {
+            let ports = output.with_extension("socket-ports.csv");
+            if !elected_during_warmup {
+                while !ports.exists() {
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(!id.exists());
+                elect();
+            }
+            while std::fs::read_to_string(&id).as_deref().ok() != Some("42") {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+            if elected_during_warmup {
+                assert!(!ports.exists());
+                std::fs::write(&marker, "").unwrap();
+                while !ports.exists() {
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        shutdown.store(true, Ordering::Relaxed);
+        task.await.unwrap().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

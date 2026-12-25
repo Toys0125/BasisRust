@@ -1,6 +1,8 @@
 mod bundle_codec;
+mod send_workers;
 
 use self::bundle_codec::{AvatarRuntimeConfig, TickBundleCodec};
+pub use self::send_workers::SendWorkerStats;
 use anyhow::Result;
 #[cfg(test)]
 use basis_protocol::avatar_delta::build_delta;
@@ -31,7 +33,6 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::runtime::Handle;
 use tracing::warn;
 
 use crate::gpu_distance::{
@@ -42,6 +43,7 @@ use crate::p2p::pack_pair;
 
 const DISTANCE_UPDATE_INTERVAL_MS: u64 = 500;
 const AVATAR_TICK_INTERVAL_MS: u64 = 4;
+const MAX_AVATAR_TICK_INTERVAL_MS: u64 = 12;
 const RECEIVER_BUILD_MIN_BATCH: usize = 4;
 const RECEIVER_FLUSH_MIN_BATCH: usize = 8;
 const MAX_RECEIVER_FLUSH_LANES: usize = 8;
@@ -94,6 +96,8 @@ type PeerIdMap<V> = HashMap<PeerId, V, BuildHasherDefault<PeerIdHasher>>;
 
 #[derive(Debug, Clone)]
 pub struct AvatarSyncConfig {
+    pub max_degree_of_parallelism: i32,
+    pub send_phase_budget_percent: i32,
     pub default_interval_ms: u64,
     pub base_multiplier: f32,
     pub increase_rate: f32,
@@ -503,6 +507,23 @@ struct PendingAvatarUpdate {
     payload: Vec<u8>,
 }
 
+// A delayed tick can see a short burst of valid frames from a fast sender.
+// Keep the common single-pose case allocation-free beyond its payload. Bound
+// both memory and decoding work, dropping the oldest only on overflow.
+const MAX_PENDING_POSES: usize = 8;
+
+#[derive(Debug)]
+struct PendingPoses {
+    latest: PendingAvatarUpdate,
+    earlier: Vec<PendingAvatarUpdate>,
+}
+
+impl PendingPoses {
+    fn into_updates(self) -> impl Iterator<Item = PendingAvatarUpdate> {
+        self.earlier.into_iter().chain(std::iter::once(self.latest))
+    }
+}
+
 #[derive(Debug)]
 struct ProcessedAvatarUpdate {
     incarnation: u64,
@@ -519,6 +540,8 @@ struct ReceiverTracking {
     incarnation: u64,
     last_seen_generation: u64,
     last_sent_ms: u64,
+    // Bounded lateness of the last visit, separate from the actual send timestamp.
+    late_ms: u8,
     cached_quality_index: u8,
     cached_interval_byte: u8,
     cached_interval_ms: u64,
@@ -531,10 +554,61 @@ struct ReceiverTracking {
 #[derive(Debug, Default)]
 struct SenderTracking {
     dense: Vec<Option<ReceiverTracking>>,
+    // Compact mirror of `dense[id].last_seen_generation` (0 if absent/reset) so
+    // non-distance-refresh ticks skip unchanged senders without loading 56-byte rows.
+    last_seen_dense: Vec<u64>,
     sparse: PeerIdMap<ReceiverTracking>,
 }
 
 impl SenderTracking {
+    #[inline]
+    fn fast_seen_up_to(&self, id: PeerId, generation: u64) -> bool {
+        self.last_seen_dense
+            .get(usize::from(id))
+            .is_some_and(|&seen| seen != 0 && generation <= seen)
+    }
+
+    #[inline]
+    fn set_last_seen(&mut self, id: PeerId, generation: u64) {
+        if let Some(slot) = self.last_seen_dense.get_mut(usize::from(id)) {
+            *slot = generation;
+        }
+    }
+
+    fn reset_sender_baseline(&mut self, id: PeerId, incarnation: u64) {
+        if let Some(tracking) = self.get_mut(&id) {
+            if tracking.incarnation != incarnation {
+                return;
+            }
+            tracking.baseline_keyframe_generation = 0;
+            tracking.baseline_quality = u8::MAX;
+            tracking.last_seen_generation = 0;
+            tracking.last_sent_ms = 0;
+            if let Some(slot) = self.last_seen_dense.get_mut(usize::from(id)) {
+                *slot = 0;
+            }
+        }
+    }
+
+    // A partial send may have lost a keyframe. Send full poses on the next
+    // update without replaying the successfully delivered prefix.
+    fn invalidate_delta_baselines(&mut self) {
+        for sender in self.values_mut() {
+            sender.baseline_keyframe_generation = 0;
+            sender.baseline_quality = u8::MAX;
+        }
+    }
+
+    fn reset_all_baselines(&mut self) {
+        self.last_seen_dense.fill(0);
+        for sender in self.values_mut() {
+            sender.last_seen_generation = 0;
+            sender.last_sent_ms = 0;
+            sender.baseline_keyframe_generation = 0;
+            sender.baseline_quality = u8::MAX;
+        }
+    }
+
     fn get(&self, id: &PeerId) -> Option<&ReceiverTracking> {
         match self.dense.get(usize::from(*id)) {
             Some(slot) => slot.as_ref(),
@@ -568,14 +642,21 @@ impl SenderTracking {
     #[cold]
     fn grow_dense(&mut self, len: usize) {
         self.dense.resize_with(len, || None);
+        self.last_seen_dense.resize(len, 0);
         for (id, tracking) in self.sparse.extract_if(|id, _| usize::from(*id) < len) {
-            self.dense[usize::from(id)] = Some(tracking);
+            let idx = usize::from(id);
+            self.last_seen_dense[idx] = tracking.last_seen_generation;
+            self.dense[idx] = Some(tracking);
         }
     }
 
     fn remove(&mut self, id: &PeerId) {
-        if let Some(slot) = self.dense.get_mut(usize::from(*id)) {
+        let idx = usize::from(*id);
+        if let Some(slot) = self.dense.get_mut(idx) {
             *slot = None;
+            if let Some(seen) = self.last_seen_dense.get_mut(idx) {
+                *seen = 0;
+            }
         } else {
             self.sparse.remove(id);
         }
@@ -597,6 +678,8 @@ impl SenderTracking {
             }
         }
         self.dense.shrink_to_fit();
+        self.last_seen_dense.truncate(keep);
+        self.last_seen_dense.shrink_to_fit();
         self.sparse.shrink_to_fit();
     }
 }
@@ -678,14 +761,17 @@ struct ReceiverCycle {
 
 struct ReceiverSlicePlan {
     receiver_cycle: usize,
+    tick_period_ms: u64,
     receivers: Vec<(PeerId, Arc<PlayerAvatarState>)>,
     effective_tick_interval_ms: u64,
+    bypass_empty: bool,
 }
 
 #[derive(Debug, Clone)]
 struct SliceState {
     slice_count: usize,
     cycle: Option<ReceiverCycle>,
+    tick_period_ms: u64,
     smoothed_tick_micros: u64,
     last_completed_cycle_micros: u64,
 }
@@ -924,6 +1010,11 @@ struct ReceiverBuildScratch<'a> {
     sent_senders: Vec<(PeerId, u64)>,
     bundle: Vec<BundleAvatarSend<'a>>,
     windows: Vec<(usize, usize)>,
+    cohort_common: Vec<BundleAvatarSend<'a>>,
+    cohort_packets: Vec<OutboundAvatarSend<'a>>,
+    cohort_active_indices: Vec<usize>,
+    cohort_seen_sender: Vec<u32>,
+    cohort_epoch: u32,
 }
 
 struct LiveSenderSnapshot<'a> {
@@ -1091,11 +1182,7 @@ impl BundleCacheCell {
 const SENDER_WINDOW: usize = 64;
 const RECEIVER_COHORT_SIZE: usize = 16;
 
-fn order_receiver_cohorts(
-    peers: &[(PeerId, Arc<PlayerAvatarState>)],
-    selected: &mut [(PeerId, Arc<PlayerAvatarState>)],
-    high_distance_sq: f32,
-) -> bool {
+fn peers_are_colocated(peers: &[(PeerId, Arc<PlayerAvatarState>)], high_distance_sq: f32) -> bool {
     let mut low = [f32::INFINITY; 3];
     let mut high = [f32::NEG_INFINITY; 3];
     for (_, state) in peers.iter() {
@@ -1109,29 +1196,7 @@ fn order_receiver_cohorts(
         }
     }
     let span: [f32; 3] = std::array::from_fn(|i| high[i] - low[i]);
-    if span.iter().map(|v| v * v).sum::<f32>() <= high_distance_sq {
-        return false;
-    }
-    let scale = 1023.0 / span.into_iter().fold(0.0f32, f32::max);
-    // Interleave the coordinate bits so that receivers in a cohort tend to
-    // request the same quality for a given sender. Use the whole tick's bounds
-    // to keep the ordering stable across receiver slices.
-    fn spread(value: u32) -> u32 {
-        let value = (value | value << 16) & 0x0300_00ff;
-        let value = (value | value << 8) & 0x0300_f00f;
-        let value = (value | value << 4) & 0x030c_30c3;
-        (value | value << 2) & 0x0924_9249
-    }
-    selected.sort_by_cached_key(|(id, state)| {
-        let coordinates: [u32; 3] = std::array::from_fn(|i| {
-            spread(((state.position[i] - low[i]) * scale).clamp(0.0, 1023.0) as u32)
-        });
-        (
-            coordinates[0] | coordinates[1] << 1 | coordinates[2] << 2,
-            *id,
-        )
-    });
-    true
+    span.iter().map(|v| v * v).sum::<f32>() <= high_distance_sq
 }
 
 struct EncodedWindow {
@@ -1366,8 +1431,12 @@ impl AvatarBundleCache {
 
 #[derive(Debug, Clone, Default)]
 pub struct AvatarSyncStats {
+    pub send: SendWorkerStats,
     pub gpu_distance: GpuDistanceStats,
     pub inbound_updates: u64,
+    /// Poses discarded on overflow before a tick drained them.
+    pub pending_replacements: u64,
+    pub pending_buffered: u64,
     pub outbound_messages: u64,
     pub outbound_logical_avatar_sends: u64,
     pub outbound_batches: u64,
@@ -1379,6 +1448,7 @@ pub struct AvatarSyncStats {
     pub flush_micros: u64,
     pub max_tick_micros: u64,
     pub avg_tick_micros: u64,
+    pub tick_period_ms: u64,
     pub smoothed_tick_micros: u64,
     pub receiver_cycle_micros: u64,
     pub tick_budget_micros: u64,
@@ -1387,7 +1457,10 @@ pub struct AvatarSyncStats {
 
 #[derive(Debug, Default)]
 struct AvatarSyncCounters {
+    sendmmsg_datagrams: AtomicU64,
     inbound_updates: AtomicU64,
+    pending_replacements: AtomicU64,
+    pending_buffered: AtomicU64,
     outbound_messages: AtomicU64,
     outbound_logical_avatar_sends: AtomicU64,
     outbound_batches: AtomicU64,
@@ -1419,7 +1492,8 @@ struct AvatarDiagnosticWindow {
 /// boundaries for a single receiver; it never logs individual packets.
 #[derive(Debug)]
 struct AvatarSyncDiagnostics {
-    observer_id: PeerId,
+    observer_id: OnceLock<PeerId>,
+    observer_file: Option<PathBuf>,
     start_marker: PathBuf,
     output_path: PathBuf,
     global_output_path: PathBuf,
@@ -1430,10 +1504,18 @@ struct AvatarSyncDiagnostics {
 
 impl AvatarSyncDiagnostics {
     fn from_env(counters: Arc<AvatarSyncCounters>) -> Option<Arc<Self>> {
-        let observer_id = env::var("BASIS_AVATAR_DIAGNOSTIC_OBSERVER_ID")
-            .ok()?
-            .parse::<PeerId>()
-            .ok()?;
+        let observer_file = env::var_os("BASIS_AVATAR_DIAGNOSTIC_OBSERVER_FILE").map(PathBuf::from);
+        let observer_id = OnceLock::new();
+        if observer_file.is_none() {
+            observer_id
+                .set(
+                    env::var("BASIS_AVATAR_DIAGNOSTIC_OBSERVER_ID")
+                        .ok()?
+                        .parse()
+                        .ok()?,
+                )
+                .ok()?;
+        }
         let start_marker = PathBuf::from(env::var_os("BASIS_AVATAR_DIAGNOSTIC_START_FILE")?);
         let output_path = PathBuf::from(env::var_os("BASIS_AVATAR_DIAGNOSTIC_CSV")?);
         let window_secs = env::var("BASIS_AVATAR_DIAGNOSTIC_WINDOW_SECS")
@@ -1443,6 +1525,7 @@ impl AvatarSyncDiagnostics {
             .max(1);
         Some(Arc::new(Self {
             observer_id,
+            observer_file,
             start_marker,
             global_output_path: output_path.with_extension("global.csv"),
             output_path,
@@ -1454,7 +1537,7 @@ impl AvatarSyncDiagnostics {
 
     fn write_global_sample(&self, elapsed_ms: u64) {
         let line = format!(
-            "{elapsed_ms},{},{},{},{},{},{},{}\n",
+            "{elapsed_ms},{},{},{},{},{},{},{},{},{},{}\n",
             self.counters.inbound_updates.load(Ordering::Relaxed),
             self.counters
                 .outbound_logical_avatar_sends
@@ -1464,6 +1547,9 @@ impl AvatarSyncDiagnostics {
             self.counters.build_micros.load(Ordering::Relaxed),
             self.counters.flush_micros.load(Ordering::Relaxed),
             self.counters.outbound_messages.load(Ordering::Relaxed),
+            self.counters.pending_replacements.load(Ordering::Relaxed),
+            self.counters.sendmmsg_datagrams.load(Ordering::Relaxed),
+            self.counters.pending_buffered.load(Ordering::Relaxed),
         );
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
@@ -1476,7 +1562,7 @@ impl AvatarSyncDiagnostics {
     }
 
     fn record_batch(&self, receiver_id: PeerId, items: &[(PeerId, u8, bool)], queue_ok: bool) {
-        if receiver_id != self.observer_id || items.is_empty() {
+        if self.observer_id.get() != Some(&receiver_id) || items.is_empty() {
             return;
         }
         let mut state = self.state.lock();
@@ -1529,7 +1615,7 @@ impl AvatarSyncDiagnostics {
             }
             if std::fs::write(
                 &self.global_output_path,
-                "elapsed_ms,inbound_updates,outbound_logical_avatar_sends,tick_count,tick_micros,build_micros,flush_micros,outbound_messages\n",
+                "elapsed_ms,inbound_updates,outbound_logical_avatar_sends,tick_count,tick_micros,build_micros,flush_micros,outbound_messages,pending_replacements,sendmmsg_datagrams,pending_buffered\n",
             )
             .is_err()
             {
@@ -1539,13 +1625,24 @@ impl AvatarSyncDiagnostics {
             window.last_sample_elapsed_ms = 0;
             window.started_at = Some(now);
             self.write_global_sample(0);
-            return;
         }
         let started_at = window.started_at.expect("checked above");
         let elapsed = now.saturating_duration_since(started_at);
         let nominal_window_ms = self.window_duration.as_millis().min(u64::MAX as u128) as u64;
         if elapsed > self.window_duration && window.last_sample_elapsed_ms >= nominal_window_ms {
             return;
+        }
+        // The marker fixes the global window even if election is late. Begin
+        // per-receiver counts as soon as the client publishes its identity.
+        if self.observer_id.get().is_none() && elapsed < self.window_duration {
+            if let Some(id) = self
+                .observer_file
+                .as_ref()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .and_then(|s| s.trim().parse().ok())
+            {
+                let _ = self.observer_id.set(id);
+            }
         }
         let elapsed_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
         if elapsed < self.window_duration
@@ -1556,9 +1653,10 @@ impl AvatarSyncDiagnostics {
         window.last_sample_elapsed_ms = elapsed_ms;
         self.write_global_sample(elapsed_ms);
         let counts = std::mem::take(&mut window.pair_counts);
-        let receiver_tracking = tracking
-            .get(&self.observer_id)
-            .map(|row| Arc::clone(row.value()));
+        let Some(observer_id) = self.observer_id.get() else {
+            return;
+        };
+        let receiver_tracking = tracking.get(observer_id).map(|row| Arc::clone(row.value()));
         let receiver_tracking = receiver_tracking.as_ref().map(|row| row.lock());
         let mut rows = String::with_capacity(states.len().saturating_mul(160));
         for entry in states.iter() {
@@ -1579,7 +1677,7 @@ impl AvatarSyncDiagnostics {
                 .unwrap_or((0, 0, u8::MAX));
             rows.push_str(&format!(
                 "{elapsed_ms},{},{},{},{},{},{},{},{last_seen},{last_sent},{baseline_quality},{},{},{},{},{},{},{},{}\n",
-                self.observer_id,
+                observer_id,
                 sender_id,
                 sender.generation,
                 sender.last_inbound_sequence,
@@ -1952,10 +2050,10 @@ pub struct AvatarSyncSystem {
     // Read guards cover admission/state commits and tracking row attachment.
     // Receiver locks serialize sender teardown without holding this gate.
     // Tokens reject work drained or snapshotted before a peer ID is reused.
-    live_players: Arc<parking_lot::RwLock<HashMap<PeerId, u64>>>,
+    live_players: Arc<parking_lot::RwLock<PeerIdMap<u64>>>,
     membership_generation: Arc<AtomicU64>,
     states: Arc<DashMap<PeerId, Arc<PlayerAvatarState>>>,
-    pending: Arc<DashMap<PeerId, PendingAvatarUpdate>>,
+    pending: Arc<DashMap<PeerId, PendingPoses>>,
     tracking: Arc<DashMap<PeerId, Arc<parking_lot::Mutex<ReceiverTrackingState>>>>,
     bundle_ratios: Arc<DashMap<PeerId, f32>>,
     generation: Arc<AtomicU64>,
@@ -1968,9 +2066,10 @@ pub struct AvatarSyncSystem {
     offloaded_pairs: Arc<DashMap<u64, ()>>,
     bypass_reduction_ids: Arc<DashMap<PeerId, ()>>,
     diagnostics: Option<Arc<AvatarSyncDiagnostics>>,
-    // Zero keeps the existing Rayon scheduling; positive values bound send
-    // concurrency independently of the pool used to build receiver packets.
+    // Optional additional socket concurrency limit, independent of the build.
     receiver_flush_lanes: usize,
+    #[cfg(target_os = "linux")]
+    sendmmsg: bool,
 }
 
 impl AvatarSyncSystem {
@@ -1983,7 +2082,7 @@ impl AvatarSyncSystem {
             memory_reclaim: Arc::new(parking_lot::RwLock::new(None)),
             distance_offload: Arc::new(parking_lot::Mutex::new(DistanceOffload::default())),
             config: Arc::new(parking_lot::RwLock::new(AvatarRuntimeConfig::new(config))),
-            live_players: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            live_players: Arc::new(parking_lot::RwLock::new(PeerIdMap::default())),
             membership_generation: Arc::new(AtomicU64::new(0)),
             states: Arc::new(DashMap::new()),
             pending: Arc::new(DashMap::new()),
@@ -1994,6 +2093,7 @@ impl AvatarSyncSystem {
             slice_state: Arc::new(parking_lot::Mutex::new(SliceState {
                 slice_count: 1,
                 cycle: None,
+                tick_period_ms: AVATAR_TICK_INTERVAL_MS,
                 smoothed_tick_micros: 0,
                 last_completed_cycle_micros: 0,
             })),
@@ -2004,8 +2104,16 @@ impl AvatarSyncSystem {
             offloaded_pairs: Arc::new(DashMap::new()),
             bypass_reduction_ids: Arc::new(DashMap::new()),
             diagnostics,
+            #[cfg(target_os = "linux")]
+            sendmmsg: env_bool("BASIS_AVATAR_SENDMMSG").unwrap_or(true),
             receiver_flush_lanes: env_usize("BASIS_AVATAR_FLUSH_LANES")
-                .unwrap_or(if cfg!(windows) { 6 } else { 0 })
+                .unwrap_or(if cfg!(windows) {
+                    6
+                } else if cfg!(target_os = "linux") {
+                    1
+                } else {
+                    0
+                })
                 .min(MAX_RECEIVER_FLUSH_LANES),
         }
     }
@@ -2111,15 +2219,59 @@ impl AvatarSyncSystem {
         };
         let mut pooled = self.payload_pool.take(retained_len);
         pooled.copy_from_slice(&payload[..retained_len]);
-        if let Some(old) = self.pending.insert(
-            peer_id,
-            PendingAvatarUpdate {
-                incarnation,
-                channel,
-                payload: pooled,
-            },
-        ) {
-            self.payload_pool.put(old.payload);
+        let update = PendingAvatarUpdate {
+            incarnation,
+            channel,
+            payload: pooled,
+        };
+        use dashmap::mapref::entry::Entry;
+        match self.pending.entry(peer_id) {
+            Entry::Vacant(slot) => {
+                // A stale first arrival must not become the sequence reference for
+                // this burst. Wrapping sequence comparisons are not transitive.
+                if self.states.get(&peer_id).is_some_and(|state| {
+                    state.has_received_first
+                        && !newer_sequence(update.payload[0], state.last_inbound_sequence)
+                }) {
+                    drop(slot);
+                    self.payload_pool.put(update.payload);
+                    return Ok(());
+                }
+                slot.insert(PendingPoses {
+                    latest: update,
+                    earlier: Vec::new(),
+                });
+            }
+            Entry::Occupied(mut slot) => {
+                // The live-player read guard prevents ID reuse until we leave.
+                let queue = slot.get_mut();
+                debug_assert_eq!(queue.latest.incarnation, incarnation);
+                if !newer_sequence(update.payload[0], queue.latest.payload[0]) {
+                    drop(slot);
+                    self.payload_pool.put(update.payload);
+                    return Ok(());
+                }
+                let dropped =
+                    (queue.earlier.len() == MAX_PENDING_POSES - 1).then(|| queue.earlier.remove(0));
+                queue
+                    .earlier
+                    .push(std::mem::replace(&mut queue.latest, update));
+                drop(slot);
+                if self.extended_metrics_enabled() {
+                    if dropped.is_some() {
+                        self.counters
+                            .pending_replacements
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.counters
+                            .pending_buffered
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if let Some(old) = dropped {
+                    self.payload_pool.put(old.payload);
+                }
+            }
         }
         Ok(())
     }
@@ -2150,15 +2302,10 @@ impl AvatarSyncSystem {
             incarnation
         };
         for receiver in self.tracking_rows() {
-            if let Some(tracking) = receiver.lock().senders.get_mut(&sender_id) {
-                if tracking.incarnation != incarnation {
-                    continue;
-                }
-                tracking.baseline_keyframe_generation = 0;
-                tracking.baseline_quality = u8::MAX;
-                tracking.last_seen_generation = 0;
-                tracking.last_sent_ms = 0;
-            }
+            receiver
+                .lock()
+                .senders
+                .reset_sender_baseline(sender_id, incarnation);
         }
     }
 
@@ -2180,15 +2327,10 @@ impl AvatarSyncSystem {
             };
             (incarnation, receiver)
         };
-        if let Some(tracking) = receiver.lock().senders.get_mut(&sender_id) {
-            if tracking.incarnation != incarnation {
-                return;
-            }
-            tracking.baseline_keyframe_generation = 0;
-            tracking.baseline_quality = u8::MAX;
-            tracking.last_seen_generation = 0;
-            tracking.last_sent_ms = 0;
-        };
+        receiver
+            .lock()
+            .senders
+            .reset_sender_baseline(sender_id, incarnation);
     }
 
     pub fn remove_player(&self, peer_id: PeerId) {
@@ -2200,7 +2342,9 @@ impl AvatarSyncSystem {
             }
             self.states.remove(&peer_id);
             if let Some((_, pending)) = self.pending.remove(&peer_id) {
-                self.payload_pool.put(pending.payload);
+                for update in pending.into_updates() {
+                    self.payload_pool.put(update.payload);
+                }
             }
             // Rows have independent ownership: removal never waits for encoding
             // while holding the admission lock. In-flight rows cannot reattach.
@@ -2265,9 +2409,13 @@ impl AvatarSyncSystem {
             .load(Ordering::Relaxed)
             .checked_div(tick_count)
             .unwrap_or(0);
+        let send = runtime.workers.lock().stats();
         AvatarSyncStats {
+            send,
             gpu_distance: self.distance_offload.lock().stats(),
             inbound_updates: self.counters.inbound_updates.load(Ordering::Relaxed),
+            pending_replacements: self.counters.pending_replacements.load(Ordering::Relaxed),
+            pending_buffered: self.counters.pending_buffered.load(Ordering::Relaxed),
             outbound_messages: self.counters.outbound_messages.load(Ordering::Relaxed),
             outbound_logical_avatar_sends: self
                 .counters
@@ -2275,7 +2423,7 @@ impl AvatarSyncSystem {
                 .load(Ordering::Relaxed),
             outbound_batches: self.counters.outbound_batches.load(Ordering::Relaxed),
             active_states: self.states.len(),
-            pending_updates: self.pending.len(),
+            pending_updates: self.pending.iter().map(|e| 1 + e.earlier.len()).sum(),
             slice_count: state
                 .cycle
                 .as_ref()
@@ -2285,6 +2433,7 @@ impl AvatarSyncSystem {
             flush_micros: self.counters.flush_micros.load(Ordering::Relaxed),
             max_tick_micros: self.counters.max_tick_micros.load(Ordering::Relaxed),
             avg_tick_micros,
+            tick_period_ms: state.tick_period_ms,
             smoothed_tick_micros: state.smoothed_tick_micros,
             receiver_cycle_micros: state.last_completed_cycle_micros,
             tick_budget_micros: (config.tick_budget_ms.max(1.0) * 1000.0) as u64,
@@ -2304,23 +2453,20 @@ impl AvatarSyncSystem {
     {
         let transport = transport.dedicated_unreliable_sender()?;
         let system = self.clone();
-        let runtime = Handle::current();
         thread::Builder::new()
             .name("BSR-TickLoop".to_string())
             .spawn(move || {
                 set_avatar_thread_priority();
-                let tick = Duration::from_millis(AVATAR_TICK_INTERVAL_MS);
                 let spin_reserve = Duration::from_micros(TICK_SPIN_RESERVE_MICROS);
                 while !shutdown.load(Ordering::Relaxed) {
                     if let Some(epoch) = system.memory_reclaim.read().as_ref() {
                         epoch.poll_current_thread();
                     }
                     let started = Instant::now();
-                    if let Err(err) =
-                        runtime.block_on(system.flush_tick(&transport, &peer_snapshot))
-                    {
+                    if let Err(err) = system.flush_tick(&transport, &peer_snapshot) {
                         warn!("avatar sync tick failed: {err:#}");
                     }
+                    let tick = Duration::from_millis(system.slice_state.lock().tick_period_ms);
                     let elapsed = started.elapsed();
                     if elapsed + spin_reserve < tick {
                         thread::sleep(tick - elapsed - spin_reserve);
@@ -2335,10 +2481,13 @@ impl AvatarSyncSystem {
             })
     }
 
-    async fn flush_tick<F>(&self, transport: &TransportHandle, peer_snapshot: &F) -> Result<()>
+    fn flush_tick<F>(&self, transport: &TransportHandle, peer_snapshot: &F) -> Result<()>
     where
         F: Fn() -> Vec<PeerId>,
     {
+        if let Some(diagnostics) = self.diagnostics.as_ref() {
+            diagnostics.maybe_emit(&self.states, &self.tracking);
+        }
         let runtime_config = self.config.read().clone();
         let config = &runtime_config.settings;
         let collect_extended_metrics = self.extended_metrics_enabled();
@@ -2355,17 +2504,23 @@ impl AvatarSyncSystem {
         // Match the direct-index sender tracking rows and keep peers using the
         // same wire ID width together in compressed groups.
         peer_states.sort_unstable_by_key(|(id, _)| *id);
-        let mut receiver_plan = self.advance_slice_state(&peer_states, config);
-        let use_windows = config.enable_bundle_compression
+        let receiver_plan = self.advance_slice_state(&peer_states, config);
+        let workers = runtime_config.workers.lock().begin(
+            tick_start,
+            peer_states.len(),
+            receiver_plan.receiver_cycle,
+            receiver_plan.tick_period_ms,
+        );
+        let large_room = config.enable_bundle_compression
             && !config.spatial_cull_enabled
             && !self.profiler.enabled()
             && (128..=4096).contains(&peer_states.len());
-        let use_cohorts = use_windows
-            && order_receiver_cohorts(
-                &peer_states,
-                &mut receiver_plan.receivers,
-                config.high_distance_sq,
-            );
+        // Colocated rooms share identical quality/interval tokens across receivers, so
+        // 16-receiver cohorts compress once per cohort. Spread-out rooms have per-pair
+        // distance intervals that fragment cohort trees and miss per-bundle caches, so
+        // direct full-MTU per-receiver bundling avoids tree/DashMap overhead and packs
+        // tighter datagrams.
+        let use_cohorts = large_room && peers_are_colocated(&peer_states, config.high_distance_sq);
         let distance_start = Instant::now();
         let distance_peers = if cfg!(feature = "gpu") && config.enable_compute_offload {
             peer_states
@@ -2421,21 +2576,15 @@ impl AvatarSyncSystem {
         // A tick owns one immutable sender snapshot, so identical bundle chunks can
         // share their encoded bytes across all receiver builds in this tick.
         let bundle_cache = AvatarBundleCache {
-            codec: runtime_config.codec_for_tick(use_cohorts),
-            cohort: use_cohorts,
-            windows: if use_windows && !use_cohorts {
-                (0..peer_states.len().div_ceil(SENDER_WINDOW))
-                    .map(|_| OnceLock::new())
-                    .collect()
-            } else {
-                Vec::new()
-            },
+            codec: runtime_config.codec_for_tick(use_cohorts || large_room),
+            cohort: use_cohorts || large_room,
+            windows: Vec::new(),
             ..AvatarBundleCache::default()
         };
         // Avoid cloning states for receiver_states: par_iter over slice directly.
         // build_sends_for_receiver only needs position from receiver state.
         let offloaded_empty = self.offloaded_pairs.is_empty();
-        let bypass_empty = self.bypass_reduction_ids.is_empty();
+        let bypass_empty = receiver_plan.bypass_empty;
         let templates = use_cohorts.then(|| {
             peer_states
                 .iter()
@@ -2445,16 +2594,80 @@ impl AvatarSyncSystem {
                 })
                 .collect::<Vec<_>>()
         });
-        let all_sender_indices = use_cohorts.then(|| (0..peer_states.len()).collect::<Vec<_>>());
+        let sender_generations: Vec<u64> = peer_states
+            .iter()
+            .map(|(_, state)| state.generation)
+            .collect();
         let fixed_unreliable_limit = transport.fixed_unreliable_payload_limit();
-        let receiver_groups = receiver_plan
-            .receivers
-            .par_chunks(if use_cohorts {
-                RECEIVER_COHORT_SIZE
-            } else {
-                RECEIVER_BUILD_MIN_BATCH
-            })
-            .map_init(ReceiverBuildScratch::default, |scratch, receivers| {
+        let group_size = if use_cohorts {
+            RECEIVER_COHORT_SIZE
+        } else {
+            RECEIVER_BUILD_MIN_BATCH
+        };
+        let jobs = workers.min(receiver_plan.receivers.len().div_ceil(group_size));
+        let receiver_groups = build_receiver_groups(
+            &receiver_plan.receivers,
+            group_size,
+            jobs,
+            |scratch: &mut ReceiverBuildScratch<'_>, receivers, out| {
+                if !use_cohorts {
+                    for (receiver_id, receiver_state) in receivers {
+                        let Some(session) = transport.peer_session(*receiver_id) else {
+                            continue;
+                        };
+                        let mtu = session.mtu();
+                        let Some(mut batch) = self.build_sends_for_receiver_with_incarnation(
+                            *receiver_id,
+                            receiver_state.incarnation,
+                            receiver_state.position,
+                            if mtu > AVATAR_BUNDLE_UNCONFIRMED_MTU_BYTES {
+                                mtu - AVATAR_BUNDLE_MTU_HEADROOM_BYTES
+                            } else {
+                                AVATAR_BUNDLE_WIRE_BUDGET_BYTES
+                                    .min(mtu.saturating_sub(AVATAR_BUNDLE_MTU_HEADROOM_BYTES))
+                            },
+                            &peer_states,
+                            Some(&sender_generations),
+                            spatial_grid.as_ref(),
+                            distance_bucket.as_ref().and_then(|bucket| {
+                                bucket.row(
+                                    &DistancePeer {
+                                        id: *receiver_id,
+                                        incarnation: receiver_state.incarnation,
+                                        position: [0.0; 4],
+                                    },
+                                    &gpu_sender_indices,
+                                )
+                            }),
+                            config,
+                            now_ms,
+                            receiver_plan.receiver_cycle,
+                            receiver_plan.effective_tick_interval_ms,
+                            offloaded_empty,
+                            bypass_empty,
+                            &bundle_cache,
+                            scratch,
+                            Some(&live_sender_snapshot),
+                            None,
+                        ) else {
+                            continue;
+                        };
+                        if let Some(max_payload) = fixed_unreliable_limit {
+                            filter_fixed_mtu_oversized_sends(self, &mut batch, max_payload);
+                        }
+                        out.push((session, batch));
+                    }
+                    return;
+                }
+                if scratch.cohort_seen_sender.len() < peer_states.len() {
+                    scratch.cohort_seen_sender.resize(peer_states.len(), 0);
+                }
+                scratch.cohort_epoch = scratch.cohort_epoch.wrapping_add(1);
+                if scratch.cohort_epoch == 0 {
+                    scratch.cohort_seen_sender.fill(0);
+                    scratch.cohort_epoch = 1;
+                }
+                scratch.cohort_active_indices.clear();
                 let (sessions, mut rows): (Vec<_>, Vec<_>) = receivers
                     .iter()
                     .filter_map(|(receiver_id, receiver_state)| {
@@ -2471,6 +2684,7 @@ impl AvatarSyncSystem {
                                     .min(mtu.saturating_sub(AVATAR_BUNDLE_MTU_HEADROOM_BYTES))
                             },
                             &peer_states,
+                            Some(&sender_generations),
                             spatial_grid.as_ref(),
                             distance_bucket.as_ref().and_then(|bucket| {
                                 bucket.row(
@@ -2496,71 +2710,84 @@ impl AvatarSyncSystem {
                         Some((session, batch))
                     })
                     .unzip();
-                if use_cohorts && !rows.is_empty() {
-                    let mut common_scratch = Vec::with_capacity(peer_states.len());
-                    let mut packet_scratch = Vec::new();
+                if !rows.is_empty() {
+                    scratch.cohort_active_indices.sort_unstable();
                     packetize_cohort(
                         &mut rows,
-                        all_sender_indices.as_deref().unwrap(),
+                        &scratch.cohort_active_indices,
                         &self.profiler,
                         config,
                         &bundle_cache,
                         templates.as_ref().unwrap(),
-                        &mut common_scratch,
-                        &mut packet_scratch,
+                        &mut scratch.cohort_common,
+                        &mut scratch.cohort_packets,
                     );
                 }
-                sessions
-                    .into_iter()
-                    .zip(rows)
-                    .filter_map(|(session, mut batch)| {
-                        if let Some(plan) = batch.plan.take() {
-                            if !self.finish_cohort_plan(batch.receiver, &plan, &peer_states) {
-                                return None;
-                            }
+                for (session, mut batch) in sessions.into_iter().zip(rows) {
+                    if let Some(plan) = batch.plan.take() {
+                        if !self.finish_cohort_plan(batch.receiver, &plan, &peer_states) {
+                            continue;
                         }
-                        if let Some(max_payload) = fixed_unreliable_limit {
-                            filter_fixed_mtu_oversized_sends(self, &mut batch, max_payload);
-                        }
-                        self.profiler.add_sends(batch.logical_sends as u64);
-                        if self.extended_metrics_enabled() {
-                            self.counters
-                                .outbound_logical_avatar_sends
-                                .fetch_add(batch.logical_sends as u64, Ordering::Relaxed);
-                        }
-                        Some((session, batch))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .flatten()
-            .collect::<Vec<_>>();
-        let build_micros = build_start.elapsed().as_micros() as u64;
-        if collect_extended_metrics {
-            self.counters
-                .build_micros
-                .fetch_add(build_micros, Ordering::Relaxed);
+                    }
+                    if let Some(max_payload) = fixed_unreliable_limit {
+                        filter_fixed_mtu_oversized_sends(self, &mut batch, max_payload);
+                    }
+                    out.push((session, batch));
+                }
+            },
+        );
+        let build_elapsed = build_start.elapsed();
+        let build_micros = build_elapsed.as_micros() as u64;
+        if collect_extended_metrics || self.profiler.enabled() {
+            // Count the final, MTU-filtered batches once, off the parallel build path.
+            let mut logical = 0u64;
+            let mut messages = 0u64;
             for (_, batch) in &receiver_groups {
+                logical += batch.logical_sends as u64;
+                messages += batch.sends.len() as u64;
+            }
+            self.profiler.add_sends(logical);
+            if collect_extended_metrics {
+                self.counters
+                    .build_micros
+                    .fetch_add(build_micros, Ordering::Relaxed);
+                self.counters
+                    .outbound_logical_avatar_sends
+                    .fetch_add(logical, Ordering::Relaxed);
                 self.counters
                     .outbound_messages
-                    .fetch_add(batch.sends.len() as u64, Ordering::Relaxed);
+                    .fetch_add(messages, Ordering::Relaxed);
                 self.counters
                     .outbound_batches
-                    .fetch_add(1, Ordering::Relaxed);
+                    .fetch_add(receiver_groups.len() as u64, Ordering::Relaxed);
             }
         }
         self.profiler
             .add_phase_micros(BsrPhase::Update, build_micros);
         let flush_start = Instant::now();
-        flush_receiver_groups_parallel(
+        let flush_jobs = if self.receiver_flush_lanes == 0 {
+            jobs
+        } else {
+            jobs.min(self.receiver_flush_lanes)
+        };
+        let flush_result = flush_receiver_groups_parallel(
             transport.clone(),
             receiver_groups,
-            self.diagnostics.as_deref(),
-            self.receiver_flush_lanes,
-        )?;
-        if let Some(diagnostics) = self.diagnostics.as_ref() {
-            diagnostics.maybe_emit(&self.states, &self.tracking);
-        }
-        let flush_micros = flush_start.elapsed().as_micros() as u64;
+            self,
+            flush_jobs,
+            #[cfg(target_os = "linux")]
+            self.sendmmsg,
+        );
+        let flush_elapsed = flush_start.elapsed();
+        runtime_config.workers.lock().record_phases(
+            peer_states.len() as u64 * receiver_plan.receivers.len() as u64,
+            jobs,
+            flush_jobs,
+            receiver_plan.tick_period_ms,
+            build_elapsed,
+            flush_elapsed,
+        );
+        let flush_micros = flush_elapsed.as_micros() as u64;
         if collect_extended_metrics {
             self.counters
                 .flush_micros
@@ -2581,7 +2808,7 @@ impl AvatarSyncSystem {
         self.profiler.add_tick(messages_processed as u64);
         self.adapt_slice_count(tick_micros, config, Instant::now());
         self.profiler.try_capture_window();
-        Ok(())
+        flush_result
     }
 
     fn process_pending_updates(&self, config: &AvatarSyncConfig) -> usize {
@@ -2601,20 +2828,44 @@ impl AvatarSyncSystem {
             .collect::<Vec<_>>();
         self.profiler
             .add_phase_micros(BsrPhase::Drain, drain_start.elapsed().as_micros() as u64);
-        let update_count = updates.len();
         if updates.is_empty() {
             return 0;
         }
 
         let process_start = Instant::now();
-        // Draining the pending map yields at most one update for each sender.
-        // Sequence validation and frame publication remain under that sender's guard.
-        updates
-            .into_par_iter()
-            .with_min_len(32)
-            .for_each(|(peer_id, update)| {
-                self.commit_processed_update(process_pending_update(peer_id, update), config);
-            });
+        // Small bursts finish in a few hundred microseconds; waking the full Rayon pool
+        // costs more in futex/scheduling overhead than processing inline on the tick thread.
+        let update_count = if updates.len() < 256 {
+            updates
+                .into_iter()
+                .map(|(peer_id, pending)| {
+                    let count = 1 + pending.earlier.len();
+                    for update in pending.into_updates() {
+                        self.commit_processed_update(
+                            process_pending_update(peer_id, update),
+                            config,
+                        );
+                    }
+                    count
+                })
+                .sum()
+        } else {
+            // Each sender belongs to one worker. Preserve order within a burst.
+            updates
+                .into_par_iter()
+                .with_min_len(64)
+                .map(|(peer_id, pending)| {
+                    let count = 1 + pending.earlier.len();
+                    for update in pending.into_updates() {
+                        self.commit_processed_update(
+                            process_pending_update(peer_id, update),
+                            config,
+                        );
+                    }
+                    count
+                })
+                .sum()
+        };
         self.profiler.add_phase_micros(
             BsrPhase::Process,
             process_start.elapsed().as_micros() as u64,
@@ -2632,14 +2883,11 @@ impl AvatarSyncSystem {
         let avatar_payload = &update.payload[1..1 + update.payload_len];
         let additional_data = &update.payload[1 + update.payload_len..];
         if let Some(mut current) = self.states.get_mut(&update.peer_id) {
-            if current.has_received_first {
-                let delta = update
-                    .inbound_sequence
-                    .wrapping_sub(current.last_inbound_sequence);
-                if delta == 0 || delta >= 128 {
-                    self.payload_pool.put(update.payload);
-                    return;
-                }
+            if current.has_received_first
+                && !newer_sequence(update.inbound_sequence, current.last_inbound_sequence)
+            {
+                self.payload_pool.put(update.payload);
+                return;
             }
             let current = Arc::make_mut(&mut current);
             current.last_inbound_sequence = update.inbound_sequence;
@@ -2750,12 +2998,7 @@ impl AvatarSyncSystem {
             })
         {
             drop(live);
-            for sender in plan.row.lock().senders.values_mut() {
-                sender.last_seen_generation = 0;
-                sender.last_sent_ms = 0;
-                sender.baseline_keyframe_generation = 0;
-                sender.baseline_quality = u8::MAX;
-            }
+            plan.row.lock().senders.reset_all_baselines();
             return false;
         }
         self.bundle_ratios.insert(receiver, plan.ratio);
@@ -2793,6 +3036,7 @@ impl AvatarSyncSystem {
             receiver_position,
             bundle_wire_budget,
             peer_states,
+            None,
             spatial_grid,
             distance_row,
             config,
@@ -2816,6 +3060,7 @@ impl AvatarSyncSystem {
         receiver_position: [f32; 3],
         bundle_wire_budget: usize,
         peer_states: &'a [(PeerId, Arc<PlayerAvatarState>)],
+        sender_generations: Option<&[u64]>,
         spatial_grid: Option<&SpatialGrid>,
         distance_row: Option<DistanceRow<'_>>,
         config: &AvatarSyncConfig,
@@ -2834,7 +3079,11 @@ impl AvatarSyncSystem {
             if live.get(&receiver_id) != Some(&receiver_incarnation) {
                 return None;
             }
-            Arc::clone(self.tracking.entry(receiver_id).or_default().value())
+            if let Some(existing) = self.tracking.get(&receiver_id) {
+                Arc::clone(existing.value())
+            } else {
+                Arc::clone(self.tracking.entry(receiver_id).or_default().value())
+            }
         };
         // Never hold the admission lock while waiting on a receiver or encoding.
         let mut receiver_tracking = row.lock();
@@ -2870,7 +3119,7 @@ impl AvatarSyncSystem {
         let diagnostic_active = self
             .diagnostics
             .as_ref()
-            .is_some_and(|diagnostics| diagnostics.observer_id == receiver_id);
+            .is_some_and(|diagnostics| diagnostics.observer_id.get() == Some(&receiver_id));
         let mut diagnostic_items = Vec::new();
         if diagnostic_active {
             diagnostic_items.reserve(initial_send_capacity);
@@ -2894,34 +3143,58 @@ impl AvatarSyncSystem {
         // cycle longer than the refresh interval therefore refreshes every visit.
         let gpu_epoch = distance_row.map(|row| row.epoch);
         let policy = reduction_policy(config);
+        let first_distance_update = receiver_tracking.last_distance_update_ms.is_none();
         let update_distances = receiver_tracking.last_reduction_policy != Some(policy)
             || gpu_epoch != receiver_tracking.last_gpu_epoch
             || receiver_tracking
                 .last_distance_update_ms
                 .is_none_or(|last| now_ms.saturating_sub(last) >= DISTANCE_UPDATE_INTERVAL_MS);
         if update_distances {
-            receiver_tracking.last_distance_update_ms = Some(now_ms);
+            // In large rooms, stagger initial distance-refresh deadlines across receivers
+            // so all peers do not recompute O(N^2) distances on the same 500 ms spike tick.
+            let stamped_ms = if first_distance_update && peer_count >= 64 {
+                now_ms.saturating_sub(
+                    (u64::from(receiver_id).wrapping_mul(17)) % DISTANCE_UPDATE_INTERVAL_MS,
+                )
+            } else {
+                now_ms
+            };
+            receiver_tracking.last_distance_update_ms = Some(stamped_ms);
             receiver_tracking.last_gpu_epoch = gpu_epoch;
             receiver_tracking.last_reduction_policy = Some(policy);
         }
         scratch.sent_senders.clear();
         let mut logical_sends = 0u64;
-        let mut bundle_ratio = if config.enable_bundle_compression {
-            self.bundle_ratios
-                .get(&receiver_id)
-                .map(|ratio| *ratio)
-                .unwrap_or(AVATAR_BUNDLE_INITIAL_RATIO)
+        let (had_bundle_ratio, initial_bundle_ratio) = if config.enable_bundle_compression {
+            match self.bundle_ratios.get(&receiver_id) {
+                Some(ratio) => (true, *ratio),
+                None => (false, AVATAR_BUNDLE_INITIAL_RATIO),
+            }
         } else {
-            AVATAR_BUNDLE_INITIAL_RATIO
+            (false, AVATAR_BUNDLE_INITIAL_RATIO)
         };
+        let mut bundle_ratio = initial_bundle_ratio;
         let minimum_interval_ms = config.default_interval_ms.max(1);
+        let track_cohort_active = templates.is_some()
+            && scratch.cohort_epoch != 0
+            && scratch.cohort_seen_sender.len() >= peer_count;
         for offset in 0..peer_count {
             let peer_index = match &spatial_candidates {
                 Some(indices) => indices[offset],
                 None => offset,
             };
-            let (sender_id, sender_state) = &peer_states[peer_index];
-            let sender_id = *sender_id;
+            let sender_id = peer_states[peer_index].0;
+            if !update_distances {
+                let sender_gen = sender_generations
+                    .map_or_else(|| peer_states[peer_index].1.generation, |g| g[peer_index]);
+                if receiver_tracking
+                    .senders
+                    .fast_seen_up_to(sender_id, sender_gen)
+                {
+                    continue;
+                }
+            }
+            let sender_state = &peer_states[peer_index].1;
             if sender_id == receiver_id || !live_senders[peer_index] {
                 continue;
             }
@@ -2958,6 +3231,7 @@ impl AvatarSyncSystem {
                             incarnation: sender_state.incarnation,
                             last_seen_generation: 0,
                             last_sent_ms: 0,
+                            late_ms: 0,
                             cached_quality_index: decision.quality,
                             cached_interval_byte: decision.interval_byte,
                             cached_interval_ms: decision.interval_ms,
@@ -2971,6 +3245,7 @@ impl AvatarSyncSystem {
                     incarnation: sender_state.incarnation,
                     last_seen_generation: 0,
                     last_sent_ms: 0,
+                    late_ms: 0,
                     cached_quality_index: decision.quality,
                     cached_interval_byte: decision.interval_byte,
                     cached_interval_ms: decision.interval_ms,
@@ -2980,6 +3255,9 @@ impl AvatarSyncSystem {
             }
             if update_distances {
                 let decision = pair_decision();
+                if tracking.cached_interval_ms != decision.interval_ms {
+                    tracking.late_ms = 0;
+                }
                 tracking.cached_quality_index = decision.quality;
                 tracking.cached_interval_byte = decision.interval_byte;
                 tracking.cached_interval_ms = decision.interval_ms;
@@ -2992,13 +3270,25 @@ impl AvatarSyncSystem {
             if sender_state.generation <= tracking.last_seen_generation {
                 continue;
             }
-            if !bypass_reduction
-                && tracking.last_seen_generation != 0
-                && now_ms.saturating_sub(tracking.last_sent_ms)
-                    < tracking.cached_interval_ms.max(minimum_interval_ms)
-            {
-                continue;
-            }
+            let late_ms = if bypass_reduction || tracking.last_seen_generation == 0 {
+                0
+            } else {
+                let interval = tracking.cached_interval_ms.max(minimum_interval_ms);
+                let elapsed = now_ms.saturating_sub(tracking.last_sent_ms);
+                let Some(late) = elapsed
+                    .saturating_add(u64::from(tracking.late_ms))
+                    .checked_sub(interval)
+                else {
+                    continue;
+                };
+                // Avoid adding a whole visit of rounding error to every send.
+                // Discard debt after an idle interval and never catch up in bursts.
+                if late >= interval {
+                    0
+                } else {
+                    late.min(interval / 2).min(u64::from(u8::MAX)) as u8
+                }
+            };
             let current_quality = bit_quality_from_index(quality_index);
             if let (Some(templates), Some(entries)) = (templates, &mut cohort_entries) {
                 let mode = if !config.enable_delta_compression || bypass_reduction {
@@ -3036,8 +3326,14 @@ impl AvatarSyncSystem {
                 if choice.valid_current {
                     tracking.last_seen_generation = sender_state.generation;
                     tracking.last_sent_ms = now_ms;
+                    tracking.late_ms = late_ms;
                 }
                 let Some(template) = choice.template else {
+                    if choice.valid_current {
+                        receiver_tracking
+                            .senders
+                            .set_last_seen(sender_id, sender_state.generation);
+                    }
                     continue;
                 };
                 if let Some(baseline) = choice.baseline_after {
@@ -3055,7 +3351,18 @@ impl AvatarSyncSystem {
                         config.default_interval_ms,
                     )
                 };
+                if choice.valid_current {
+                    receiver_tracking
+                        .senders
+                        .set_last_seen(sender_id, sender_state.generation);
+                }
                 entries[peer_index] = PacketToken::new(template, interval);
+                if track_cohort_active
+                    && scratch.cohort_seen_sender[peer_index] != scratch.cohort_epoch
+                {
+                    scratch.cohort_seen_sender[peer_index] = scratch.cohort_epoch;
+                    scratch.cohort_active_indices.push(peer_index);
+                }
                 logical_sends += 1;
                 if diagnostic_active {
                     diagnostic_items.push((sender_id, quality_index, choice.delta));
@@ -3069,12 +3376,17 @@ impl AvatarSyncSystem {
             };
             tracking.last_seen_generation = sender_state.generation;
             tracking.last_sent_ms = now_ms;
+            tracking.late_ms = late_ms;
+            let cached_interval_byte = tracking.cached_interval_byte;
+            let cached_interval_ms = tracking.cached_interval_ms;
+            let baseline_keyframe_generation = tracking.baseline_keyframe_generation;
+            let baseline_quality = tracking.baseline_quality;
             let interval_byte = if bypass_reduction {
                 0
             } else {
                 advertised_interval_byte(
-                    tracking.cached_interval_byte,
-                    tracking.cached_interval_ms,
+                    cached_interval_byte,
+                    cached_interval_ms,
                     receiver_cycle,
                     effective_tick_interval_ms,
                     config.default_interval_ms,
@@ -3084,8 +3396,8 @@ impl AvatarSyncSystem {
             let delta_packet = if config.enable_delta_compression
                 && !bypass_reduction
                 && !sender_state.current_is_keyframe
-                && tracking.baseline_keyframe_generation == sender_state.keyframe_generation
-                && tracking.baseline_quality == quality_index
+                && baseline_keyframe_generation == sender_state.keyframe_generation
+                && baseline_quality == quality_index
                 && !*bundle_cache.prefer_full[quality_index as usize]
                     [usize::from(!current_packet.additional_data.is_empty())]
                 .get_or_init(|| {
@@ -3131,6 +3443,9 @@ impl AvatarSyncSystem {
                             &self.payload_pool,
                             &self.profiler,
                         ) else {
+                            receiver_tracking
+                                .senders
+                                .set_last_seen(sender_id, sender_state.generation);
                             continue;
                         };
                         keyframe
@@ -3152,6 +3467,9 @@ impl AvatarSyncSystem {
                     (packet.channel_large, &packet.bytes_large, 2)
                 }
             };
+            receiver_tracking
+                .senders
+                .set_last_seen(sender_id, sender_state.generation);
             logical_sends += 1;
             scratch
                 .sent_senders
@@ -3267,15 +3585,12 @@ impl AvatarSyncSystem {
             // Encoding raced a sender departure/reuse. Do not emit its old
             // frame, and retry still-live frames on the next receiver visit.
             // Never wait on a receiver while holding the admission gate.
-            for sender in row.lock().senders.values_mut() {
-                sender.last_seen_generation = 0;
-                sender.last_sent_ms = 0;
-                sender.baseline_keyframe_generation = 0;
-                sender.baseline_quality = u8::MAX;
-            }
+            row.lock().senders.reset_all_baselines();
             return None;
         }
-        if config.enable_bundle_compression {
+        if config.enable_bundle_compression
+            && (!had_bundle_ratio || (bundle_ratio - initial_bundle_ratio).abs() > 0.005)
+        {
             self.bundle_ratios.insert(receiver_id, bundle_ratio);
         }
         // Only direct sends escape; scratch holds no bundle items between builds.
@@ -3294,8 +3609,10 @@ impl AvatarSyncSystem {
         peer_states: &[(PeerId, Arc<PlayerAvatarState>)],
         config: &AvatarSyncConfig,
     ) -> ReceiverSlicePlan {
+        let bypass_empty = self.bypass_reduction_ids.is_empty();
         let mut state = self.slice_state.lock();
 
+        let mut fresh_cycle = false;
         if peer_states.len() <= 1 {
             // There is no recipient work with zero or one authenticated active avatar.
             // Terminate the old roster instead of letting departed peers linger in it.
@@ -3314,37 +3631,59 @@ impl AvatarSyncSystem {
             let minimum = config.min_receiver_slices.max(1);
             let maximum = config.max_receiver_slices.max(minimum).min(MAX_SLICE_COUNT);
             state.slice_count = state.slice_count.clamp(minimum, maximum);
+            let started_at = Instant::now();
+            if let Some(previous) = &state.cycle {
+                // Start to start includes the final paced wait and scheduling jitter.
+                state.last_completed_cycle_micros =
+                    started_at.duration_since(previous.started_at).as_micros() as u64;
+            }
             state.cycle = Some(ReceiverCycle {
                 roster,
                 cursor: 0,
                 slice_count: state.slice_count,
-                started_at: Instant::now(),
+                started_at,
             });
+            fresh_cycle = true;
         }
 
         let mut selected = Vec::new();
         let receiver_cycle = if let Some(cycle) = state.cycle.as_mut() {
-            let mut current =
-                PeerIdMap::with_capacity_and_hasher(peer_states.len(), Default::default());
-            for (index, (peer_id, avatar)) in peer_states.iter().enumerate() {
-                current.insert(*peer_id, (index, avatar.incarnation));
-            }
-            let selected_indices = select_receiver_cycle_indices(cycle, &current);
-            selected.reserve(selected_indices.len());
-            for index in selected_indices {
-                selected.push((peer_states[index].0, Arc::clone(&peer_states[index].1)));
+            if fresh_cycle && cycle.slice_count == 1 {
+                cycle.cursor = cycle.roster.len();
+                selected = peer_states.to_vec();
+            } else {
+                let mut current =
+                    PeerIdMap::with_capacity_and_hasher(peer_states.len(), Default::default());
+                for (index, (peer_id, avatar)) in peer_states.iter().enumerate() {
+                    current.insert(*peer_id, (index, avatar.incarnation));
+                }
+                let selected_indices = select_receiver_cycle_indices(cycle, &current);
+                selected.reserve(selected_indices.len());
+                for index in selected_indices {
+                    selected.push((peer_states[index].0, Arc::clone(&peer_states[index].1)));
+                }
             }
             receiver_cycle_length(cycle.roster.len(), cycle.slice_count)
         } else {
             0
         };
 
-        let effective_tick_interval_ms =
-            AVATAR_TICK_INTERVAL_MS.max(state.smoothed_tick_micros.div_ceil(1_000));
+        state.tick_period_ms = next_tick_period_ms(
+            state.tick_period_ms,
+            state.smoothed_tick_micros,
+            receiver_cycle,
+            bypass_empty,
+            config,
+        );
+        let effective_tick_interval_ms = state
+            .tick_period_ms
+            .max(state.smoothed_tick_micros.div_ceil(1_000));
         ReceiverSlicePlan {
             receiver_cycle,
+            tick_period_ms: state.tick_period_ms,
             receivers: selected,
             effective_tick_interval_ms,
+            bypass_empty,
         }
     }
 
@@ -3380,8 +3719,18 @@ impl AvatarSyncSystem {
         let current_target = state.slice_count.clamp(min_slices, max_slices);
         let tick_budget_micros = (config.tick_budget_ms.max(1.0) * 1000.0) as u64;
         let cycle_budget_micros = (config.receiver_cycle_budget_ms.max(1.0) * 1000.0) as u64;
-        let cycle_elapsed_micros = finished_at.duration_since(cycle.started_at).as_micros() as u64;
-        state.last_completed_cycle_micros = cycle_elapsed_micros;
+        // The final wait is still ahead of us. Project it for this decision.
+        let period_us = state.tick_period_ms * 1_000;
+        let cycle_elapsed_micros = (finished_at.duration_since(cycle.started_at).as_micros()
+            as u64)
+            .saturating_add(period_us.saturating_sub(elapsed_micros));
+        // While pacing, let the longer period absorb work before adding slices.
+        // Otherwise a full pass over budget and two short halves fight each other.
+        let tick_budget_micros = if state.tick_period_ms > AVATAR_TICK_INTERVAL_MS {
+            tick_budget_micros.max(period_us)
+        } else {
+            tick_budget_micros
+        };
         // Keep a 10% overshoot margin before reacting and require 20% headroom
         // before relaxing. The measured wall time includes scheduler and send
         // costs that the old smoothed-tick projection missed.
@@ -3465,6 +3814,35 @@ fn next_slice_target(
     } else {
         current_target
     }
+}
+
+// A receiver pass scans every sender even when very few poses are due. Under
+// sustained pressure, batch more updates per pass before spending CPU on another
+// scan and UDP flush. Keep at least two opportunities per base send interval
+// where the 4 ms floor permits it, counting all slices in one receiver visit.
+fn next_tick_period_ms(
+    current_ms: u64,
+    smoothed_work_us: u64,
+    receiver_cycle: usize,
+    bypass_empty: bool,
+    config: &AvatarSyncConfig,
+) -> u64 {
+    if receiver_cycle == 0 || !bypass_empty {
+        return AVATAR_TICK_INTERVAL_MS;
+    }
+    let cycle_limit_ms =
+        (config.default_interval_ms / 2).min(config.receiver_cycle_budget_ms.max(1.0) as u64);
+    let limit_ms = (cycle_limit_ms / receiver_cycle as u64)
+        .clamp(AVATAR_TICK_INTERVAL_MS, MAX_AVATAR_TICK_INTERVAL_MS);
+    let budget_us = (config.tick_budget_ms.max(1.0) * 1_000.0) as u64;
+    let next = if smoothed_work_us > budget_us {
+        current_ms + 2
+    } else if smoothed_work_us < budget_us.saturating_mul(3) / 4 {
+        current_ms.saturating_sub(1)
+    } else {
+        current_ms
+    };
+    next.clamp(AVATAR_TICK_INTERVAL_MS, limit_ms)
 }
 
 fn receiver_cycle_bounds(
@@ -3637,12 +4015,98 @@ fn packetize_cohort<'a>(
     }
 }
 
+// Partition whole groups, never individual receivers within a compression
+// cohort. One job runs inline without waking the pool. Each job owns scratch.
+fn build_receiver_groups<T: Sync, S: Default, R: Send>(
+    receivers: &[T],
+    group_size: usize,
+    jobs: usize,
+    build: impl Fn(&mut S, &[T], &mut Vec<R>) + Sync,
+) -> Vec<R> {
+    let groups = receivers.len().div_ceil(group_size);
+    let run = |job: usize| {
+        let start = (job * groups / jobs) * group_size;
+        let end = (((job + 1) * groups / jobs) * group_size).min(receivers.len());
+        let mut scratch = S::default();
+        let mut results = Vec::with_capacity(end - start);
+        for group in receivers[start..end].chunks(group_size) {
+            build(&mut scratch, group, &mut results);
+        }
+        results
+    };
+    if jobs == 1 {
+        return run(0);
+    }
+    (0..jobs).into_par_iter().flat_map_iter(run).collect()
+}
+
 fn flush_receiver_groups_parallel<'a>(
     transport: TransportHandle,
     receiver_groups: Vec<(basis_transport::PeerSession, OutboundAvatarBatch<'a>)>,
-    diagnostics: Option<&AvatarSyncDiagnostics>,
+    system: &AvatarSyncSystem,
     flush_lanes: usize,
+    #[cfg(target_os = "linux")] sendmmsg: bool,
 ) -> Result<()> {
+    let diagnostics = system.diagnostics.as_deref();
+    let invalidate = |session: &basis_transport::PeerSession| {
+        let Some(row) = system
+            .tracking
+            .get(&session.peer_id())
+            .map(|row| Arc::clone(row.value()))
+        else {
+            return;
+        };
+        if transport.is_current_session(session) {
+            row.lock().senders.invalidate_delta_baselines();
+        }
+    };
+    #[cfg(target_os = "linux")]
+    if sendmmsg && receiver_groups.len() > 1 {
+        let width = if flush_lanes == 0 {
+            16
+        } else {
+            receiver_groups.len().div_ceil(flush_lanes)
+        };
+        let send_chunk = |chunk: &[(basis_transport::PeerSession, OutboundAvatarBatch<'a>)]| {
+            let mut observer = diagnostics.and_then(|d| {
+                let id = *d.observer_id.get()?;
+                chunk.iter().find(|(_, batch)| batch.receiver == id)
+            });
+            if let (Some(d), Some((_, batch))) = (diagnostics, observer) {
+                d.record_batch(batch.receiver, &batch.diagnostic_items, false);
+            }
+            let (batched, result) = transport.try_send_unreliable_groups_with_failures(
+                chunk
+                    .iter()
+                    .map(|(session, batch)| (session, batch.sends.as_slice())),
+                |failed| {
+                    if observer.is_some_and(|(session, _)| session.same_connection(failed)) {
+                        observer = None;
+                    }
+                    invalidate(failed);
+                },
+            );
+            if let Some(diagnostics) = diagnostics {
+                diagnostics
+                    .counters
+                    .sendmmsg_datagrams
+                    .fetch_add(batched as u64, Ordering::Relaxed);
+                if let Some((session, batch)) = observer {
+                    if transport.is_current_session(session) {
+                        diagnostics.record_batch(batch.receiver, &batch.diagnostic_items, true);
+                    }
+                }
+            }
+            result.map_err(anyhow::Error::from)
+        };
+        if flush_lanes == 1 {
+            return send_chunk(&receiver_groups);
+        }
+        return receiver_groups
+            .par_chunks(width)
+            .map(send_chunk)
+            .reduce(|| Ok(()), Result::and);
+    }
     let flush_batch = |(session, batch): &(
         basis_transport::PeerSession,
         OutboundAvatarBatch<'a>,
@@ -3651,7 +4115,9 @@ fn flush_receiver_groups_parallel<'a>(
         if let Some(diagnostics) = diagnostics {
             diagnostics.record_batch(batch.receiver, &batch.diagnostic_items, false);
         }
-        transport.try_send_session_many_unreliable_packets(session, &batch.sends)?;
+        transport
+            .try_send_session_many_unreliable_packets(session, &batch.sends)
+            .inspect_err(|_| invalidate(session))?;
         if let Some(diagnostics) = diagnostics {
             diagnostics.record_batch(batch.receiver, &batch.diagnostic_items, true);
         }
@@ -3665,6 +4131,18 @@ fn try_for_each_receiver_flush<T: Sync>(
     flush_lanes: usize,
     flush_batch: impl Fn(&T) -> Result<()> + Sync + Send,
 ) -> Result<()> {
+    // Tracking has already advanced for every receiver. Attempt all sends even
+    // on error, then propagate the first failure in receiver order.
+    let flush_chunk = |chunk: &[T]| {
+        chunk
+            .iter()
+            .map(&flush_batch)
+            .reduce(Result::and)
+            .unwrap_or(Ok(()))
+    };
+    if flush_lanes == 1 {
+        return flush_chunk(receivers);
+    }
     if flush_lanes > 0 {
         // Partition into at most N jobs, rather than changing the global build
         // pool or creating more threads. Each job emits its receivers serially.
@@ -3672,13 +4150,14 @@ fn try_for_each_receiver_flush<T: Sync>(
         let chunk_len = receivers.len().div_ceil(flush_lanes).max(1);
         return receivers
             .par_chunks(chunk_len)
-            .try_for_each(|chunk| chunk.iter().try_for_each(&flush_batch));
+            .map(flush_chunk)
+            .reduce(|| Ok(()), Result::and);
     }
     receivers
         .par_iter()
         .with_min_len(RECEIVER_FLUSH_MIN_BATCH)
-        .try_for_each(flush_batch)?;
-    Ok(())
+        .map(flush_batch)
+        .reduce(|| Ok(()), Result::and)
 }
 
 // Full and delta bundles have different wire layouts. In a dense room, transposing
@@ -3792,7 +4271,7 @@ fn emit_greedy_avatar_bundles<'a>(
 
     let mut cursor = 0usize;
     let count = bundle.len();
-    let mut slice_scratch = Vec::new();
+    let mut slice_scratch = Vec::with_capacity(count.min(96));
     while count - cursor >= config.bundle_min_messages.max(1) {
         let target_raw = ((wire_budget as f32 * 0.95) / valid_bundle_ratio(*bundle_ratio)) as usize;
         let mut end = pick_bundle_chunk_end(bundle, cursor, count, target_raw);
@@ -4053,6 +4532,10 @@ fn validate_additional_avatar_data(bytes: &[u8]) -> Result<()> {
         "trailing bytes after additional avatar data section"
     );
     Ok(())
+}
+
+fn newer_sequence(incoming: u8, previous: u8) -> bool {
+    matches!(incoming.wrapping_sub(previous), 1..=127)
 }
 
 fn process_pending_update(peer_id: PeerId, update: PendingAvatarUpdate) -> ProcessedAvatarUpdate {
@@ -4608,6 +5091,7 @@ mod tests {
             incarnation: 9,
             last_seen_generation: 42,
             last_sent_ms: 100,
+            late_ms: 0,
             cached_quality_index: 0,
             cached_interval_byte: 1,
             cached_interval_ms: 20,
@@ -4628,8 +5112,78 @@ mod tests {
         assert!(row.dense.len() <= 2);
         assert_eq!(row.get(&100).unwrap().baseline_keyframe_generation, 41);
         assert_eq!(row.get(&u16::MAX).unwrap().incarnation, 9);
+        row.invalidate_delta_baselines();
+        for id in [100, u16::MAX] {
+            let sender = row.get(&id).unwrap();
+            assert_eq!(sender.baseline_keyframe_generation, 0);
+            assert_eq!(sender.baseline_quality, u8::MAX);
+            assert_eq!(sender.last_seen_generation, 42);
+        }
         row.remove(&100);
         assert!(row.get(&100).is_none());
+    }
+
+    #[test]
+    fn worker_spread_preserves_cohort_boundaries_and_visits_each_receiver_once() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .unwrap();
+        for size in [RECEIVER_BUILD_MIN_BATCH, RECEIVER_COHORT_SIZE] {
+            for count in [1, 15, 16, 17, 129, 601] {
+                let receivers = (0..count).collect::<Vec<_>>();
+                for workers in [1, 2, 3, 5, 8] {
+                    let jobs = workers.min(receivers.len().div_ceil(size));
+                    let allocations = AtomicUsize::new(0);
+                    let active = AtomicUsize::new(0);
+                    let result = pool.install(|| {
+                        let caller = thread::current().id();
+                        build_receiver_groups(
+                            &receivers,
+                            size,
+                            jobs,
+                            |used: &mut bool, group, out: &mut Vec<usize>| {
+                                if !*used {
+                                    *used = true;
+                                    allocations.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if jobs == 1 {
+                                    assert_eq!(thread::current().id(), caller);
+                                }
+                                assert!(active.fetch_add(1, Ordering::SeqCst) < jobs);
+                                assert_eq!(group[0] % size, 0);
+                                assert_eq!(group.len(), size.min(count - group[0]));
+                                thread::yield_now();
+                                active.fetch_sub(1, Ordering::SeqCst);
+                                out.extend_from_slice(group);
+                            },
+                        )
+                    });
+                    assert_eq!(result, receivers);
+                    assert_eq!(allocations.load(Ordering::Relaxed), jobs);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn send_settings_refresh_isolated_from_old_ticks_and_unrelated_edits() {
+        let mut settings = receiver_build_test_config();
+        let system = AvatarSyncSystem::new(settings.clone());
+        let before = system.config.read().workers.clone();
+        settings.bundle_zstd_level += 1;
+        system.update_config(settings.clone());
+        assert!(Arc::ptr_eq(&before, &system.config.read().workers));
+        settings.max_degree_of_parallelism = 1;
+        system.update_config(settings.clone());
+        let pinned = system.config.read().workers.clone();
+        assert!(!Arc::ptr_eq(&before, &pinned));
+        settings.send_phase_budget_percent = 70;
+        system.update_config(settings);
+        pinned.lock().record(1_000, 1, 4, Duration::from_millis(1));
+        let send = system.stats().send;
+        assert_eq!((send.workers, send.cap, send.budget_percent), (1, 1, 70));
+        assert_eq!(send.pairs_per_worker_ms, 0.0);
     }
 
     #[test]
@@ -4669,7 +5223,9 @@ mod tests {
     #[test]
     fn receiver_flush_propagates_transport_failure() {
         for lanes in [0, 1, 2, 4, 6, 8] {
+            let visits = AtomicU64::new(0);
             let error = try_for_each_receiver_flush(&[1, 2, 3], lanes, |receiver| {
+                visits.fetch_add(1, Ordering::Relaxed);
                 if *receiver == 2 {
                     anyhow::bail!("send failed");
                 }
@@ -4677,6 +5233,7 @@ mod tests {
             })
             .unwrap_err();
             assert_eq!(error.to_string(), "send failed");
+            assert_eq!(visits.load(Ordering::Relaxed), 3);
         }
     }
 
@@ -5270,6 +5827,7 @@ mod tests {
                     &peers,
                     None,
                     None,
+                    None,
                     &config,
                     u64::from(step) * 1000,
                     2,
@@ -5290,6 +5848,7 @@ mod tests {
                     position,
                     1024,
                     &peers,
+                    None,
                     None,
                     None,
                     &config,
@@ -5551,6 +6110,8 @@ mod tests {
 
     pub(super) fn receiver_build_test_config() -> AvatarSyncConfig {
         AvatarSyncConfig {
+            max_degree_of_parallelism: 0,
+            send_phase_budget_percent: 0,
             default_interval_ms: 1,
             base_multiplier: 1.0,
             increase_rate: 0.005,
@@ -5664,6 +6225,102 @@ mod tests {
     }
 
     #[test]
+    fn stale_first_pose_cannot_block_a_valid_sequence_after_wrap() {
+        let config = receiver_build_test_config();
+        let system = AvatarSyncSystem::new(config.clone());
+        system.register_player(1);
+        let send = |sequence| {
+            let mut payload = vec![0; 1 + BitQuality::High.payload_len()];
+            payload[0] = sequence;
+            system
+                .upsert_from_channel_payload(1, channels::PLAYER_AVATAR_HIGH, &payload)
+                .unwrap();
+        };
+        send(0);
+        system.process_pending_updates(&config);
+        send(240);
+        send(120);
+        assert_eq!(system.process_pending_updates(&config), 1);
+        assert_eq!(system.states.get(&1).unwrap().last_inbound_sequence, 120);
+        send(240);
+        send(0);
+        assert_eq!(system.process_pending_updates(&config), 2);
+        assert_eq!(system.states.get(&1).unwrap().last_inbound_sequence, 0);
+    }
+
+    #[test]
+    fn pending_pose_keeps_newest_sequence_across_reordering_duplicates_and_wrap() {
+        let mut config = receiver_build_test_config();
+        config.collect_extended_metrics = false;
+        let system = AvatarSyncSystem::new(config.clone());
+        system.register_player(1);
+        let queue = |seq| {
+            let mut payload = vec![0; 1 + BitQuality::High.payload_len()];
+            payload[0] = seq;
+            system
+                .upsert_from_channel_payload(1, channels::PLAYER_AVATAR_HIGH, &payload)
+                .unwrap();
+        };
+        queue(254);
+        system.process_pending_updates(&config);
+        for seq in [255, 0, 0, 255, 128] {
+            queue(seq);
+        }
+        system.process_pending_updates(&config);
+        assert_eq!(system.states.get(&1).unwrap().last_inbound_sequence, 0);
+        for seq in 1..=MAX_PENDING_POSES as u8 + 1 {
+            queue(seq);
+        }
+        assert_eq!(system.process_pending_updates(&config), MAX_PENDING_POSES);
+        assert_eq!(system.stats().pending_buffered, 0);
+        assert_eq!(system.stats().pending_replacements, 0);
+        config.collect_extended_metrics = true;
+        system.update_config(config.clone());
+        for seq in [12, 11, 12] {
+            queue(seq);
+        }
+        system.process_pending_updates(&config);
+        assert_eq!(system.states.get(&1).unwrap().last_inbound_sequence, 12);
+        assert_eq!(system.stats().pending_replacements, 0);
+    }
+
+    #[test]
+    fn pending_bursts_are_processed_in_order_and_bounded_per_sender() {
+        let mut config = receiver_build_test_config();
+        config.collect_extended_metrics = true;
+        let system = AvatarSyncSystem::new(config.clone());
+        let send = |id, sequence| {
+            let mut payload = vec![0; 1 + BitQuality::High.payload_len()];
+            payload[0] = sequence;
+            system
+                .upsert_from_channel_payload(id, channels::PLAYER_AVATAR_HIGH, &payload)
+                .unwrap();
+        };
+        system.register_player(1);
+        system.register_player(2);
+        send(1, 1);
+        send(2, 1);
+        assert_eq!(system.stats().pending_replacements, 0);
+        send(1, 2);
+        assert_eq!(system.stats().pending_updates, 3);
+        assert_eq!(system.process_pending_updates(&config), 3);
+        assert_eq!(system.states.get(&1).unwrap().last_inbound_sequence, 2);
+        assert_eq!(system.states.get(&1).unwrap().outbound_sequence, 1);
+        assert_eq!(system.stats().pending_buffered, 1);
+        assert_eq!(system.stats().pending_replacements, 0);
+        for seq in 3..=3 + MAX_PENDING_POSES as u8 {
+            send(1, seq);
+        }
+        assert_eq!(system.stats().pending_updates, MAX_PENDING_POSES);
+        assert_eq!(system.stats().pending_replacements, 1);
+        assert_eq!(system.process_pending_updates(&config), MAX_PENDING_POSES);
+        assert_eq!(
+            system.states.get(&1).unwrap().last_inbound_sequence,
+            3 + MAX_PENDING_POSES as u8
+        );
+    }
+
+    #[test]
     fn drained_update_cannot_recreate_disconnected_or_reused_peer() {
         let config = receiver_build_test_config();
         let system = AvatarSyncSystem::new(config.clone());
@@ -5674,8 +6331,8 @@ mod tests {
             .upsert_from_channel_payload(peer, channels::PLAYER_AVATAR_HIGH, &payload)
             .unwrap();
         let (_, pending) = system.pending.remove(&peer).unwrap();
-        let old_incarnation = pending.incarnation;
-        let update = process_pending_update(peer, pending);
+        let old_incarnation = pending.latest.incarnation;
+        let update = process_pending_update(peer, pending.latest);
         system.remove_player(peer);
         system.register_player(peer);
         assert_ne!(system.live_players.read()[&peer], old_incarnation);
@@ -7362,6 +8019,162 @@ mod tests {
     }
 
     #[test]
+    fn paced_receiver_tracks_deadlines_across_full_and_split_cycles() {
+        for (min, max) in [(1, 32), (2, 2)] {
+            for input_ms in [20, 50, 90] {
+                let mut config = receiver_build_test_config();
+                config.default_interval_ms = 50;
+                config.tick_budget_ms = 3.0;
+                config.receiver_cycle_budget_ms = 35.0;
+                config.min_receiver_slices = min;
+                config.max_receiver_slices = max;
+                config.enable_delta_compression = true;
+                let system = AvatarSyncSystem::new(config.clone());
+                system.register_player(1);
+                system.register_player(2);
+                system.slice_state.lock().smoothed_tick_micros = 5_000;
+                system.slice_state.lock().tick_period_ms = 12;
+                let mut payload = vec![0; 1 + BitQuality::High.payload_len()];
+                system
+                    .upsert_from_channel_payload(1, channels::PLAYER_AVATAR_HIGH, &payload)
+                    .unwrap();
+                let mut due = 0;
+                let mut sent = Vec::new();
+                let mut offset = 0;
+                for t in (0..3600u64).step_by(12) {
+                    if t >= due {
+                        payload[0] = payload[0].wrapping_add(1);
+                        system
+                            .upsert_from_channel_payload(2, channels::PLAYER_AVATAR_HIGH, &payload)
+                            .unwrap();
+                        due += input_ms;
+                    }
+                    system.process_pending_updates(&config);
+                    let peers =
+                        [1, 2].map(|id| (id, Arc::clone(system.states.get(&id).unwrap().value())));
+                    let plan = system.advance_slice_state(&peers, &config);
+                    assert_eq!(plan.receiver_cycle, min);
+                    assert_eq!(plan.effective_tick_interval_ms, 12);
+                    if plan.receivers.iter().any(|(id, _)| *id == 1) {
+                        let batch = system.build_sends_for_receiver(
+                            1,
+                            [0.; 3],
+                            AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
+                            &peers,
+                            None,
+                            None,
+                            &config,
+                            t + 1000,
+                            plan.receiver_cycle,
+                            plan.effective_tick_interval_ms,
+                            true,
+                            true,
+                            &AvatarBundleCache::default(),
+                            &mut ReceiverBuildScratch::default(),
+                            None,
+                        );
+                        if batch.is_some() {
+                            sent.push(t);
+                        }
+                    }
+                    let start = system.slice_state.lock().cycle.as_ref().unwrap().started_at;
+                    system.adapt_slice_count(
+                        5_000,
+                        &config,
+                        start + Duration::from_millis(offset + 5),
+                    );
+                    offset = (offset + 12) % (min as u64 * 12);
+                }
+                assert_eq!(
+                    sent.len(),
+                    3600 / input_ms.max(50) as usize,
+                    "{min} slices at {input_ms} ms"
+                );
+                assert!(sent.windows(2).all(|pair| pair[1] - pair[0] >= 25));
+                assert_eq!(system.stats().pending_replacements, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn completed_cycle_stats_include_final_scheduled_wait() {
+        let mut config = receiver_build_test_config();
+        config.default_interval_ms = 50;
+        let system = AvatarSyncSystem::new(config.clone());
+        let peers = receiver_build_test_peers_from_ids([1, 2], &[]);
+        register_test_peers(&system, &peers);
+        system.advance_slice_state(&peers, &config);
+        system.slice_state.lock().cycle.as_mut().unwrap().started_at =
+            Instant::now() - Duration::from_millis(12);
+        system.advance_slice_state(&peers, &config);
+        assert!(system.stats().receiver_cycle_micros >= 12_000);
+    }
+
+    #[test]
+    fn avatar_tick_pacing_backs_off_under_load_and_recovers_with_headroom() {
+        let mut config = receiver_build_test_config();
+        config.default_interval_ms = 50;
+        config.tick_budget_ms = 3.0;
+        config.receiver_cycle_budget_ms = 35.0;
+        let mut period = AVATAR_TICK_INTERVAL_MS;
+        for expected in [6, 8, 10, 12, 12] {
+            period = next_tick_period_ms(period, 5_110, 1, true, &config);
+            assert_eq!(period, expected);
+        }
+        for work in [3_000, 2_500, 2_250] {
+            assert_eq!(next_tick_period_ms(period, work, 1, true, &config), period);
+        }
+        for expected in (4..12).rev() {
+            period = next_tick_period_ms(period, 2_000, 1, true, &config);
+            assert_eq!(period, expected);
+        }
+        assert_eq!(next_tick_period_ms(period, 0, 1, true, &config), 4);
+    }
+
+    #[test]
+    fn avatar_tick_pacing_obeys_live_send_and_cycle_limits() {
+        let mut config = receiver_build_test_config();
+        config.default_interval_ms = 50;
+        config.tick_budget_ms = 3.0;
+        config.receiver_cycle_budget_ms = 35.0;
+        assert_eq!(next_tick_period_ms(12, 5_110, 2, true, &config), 12);
+        assert_eq!(next_tick_period_ms(12, 5_110, 3, true, &config), 8);
+        assert_eq!(next_tick_period_ms(12, 5_110, 32, true, &config), 4);
+        config.receiver_cycle_budget_ms = 15.0;
+        assert_eq!(next_tick_period_ms(12, 5_110, 2, true, &config), 7);
+        config.default_interval_ms = 20;
+        assert_eq!(next_tick_period_ms(12, 5_110, 2, true, &config), 5);
+        config.default_interval_ms = 1;
+        assert_eq!(next_tick_period_ms(12, 5_110, 1, true, &config), 4);
+    }
+
+    #[test]
+    fn avatar_tick_pacing_resets_for_broadcast_and_idle_rosters() {
+        let mut config = receiver_build_test_config();
+        config.default_interval_ms = 50;
+        config.tick_budget_ms = 3.0;
+        let system = AvatarSyncSystem::new(config.clone());
+        let peers = receiver_build_test_peers_from_ids([1, 2], &[]);
+        register_test_peers(&system, &peers);
+        system.slice_state.lock().smoothed_tick_micros = 5_110;
+        for _ in 0..5 {
+            system.advance_slice_state(&peers, &config);
+        }
+        assert_eq!(system.stats().tick_period_ms, 12);
+        system.set_bypass_reduction(1, true);
+        let plan = system.advance_slice_state(&peers, &config);
+        assert!(!plan.bypass_empty);
+        assert_eq!(system.stats().tick_period_ms, 4);
+        assert_eq!(plan.effective_tick_interval_ms, 6);
+
+        system.set_bypass_reduction(1, false);
+        system.advance_slice_state(&peers, &config);
+        assert_eq!(system.stats().tick_period_ms, 6);
+        system.advance_slice_state(&peers[..1], &config);
+        assert_eq!(system.stats().tick_period_ms, 4);
+    }
+
+    #[test]
     fn concurrent_first_quality_demand_publishes_one_immutable_cache_entry() {
         let pool = BytePool::new();
         let profiler = BsrProfiler::new(false);
@@ -7589,6 +8402,8 @@ mod tests {
     #[test]
     fn interval_byte_matches_csharp_formula() {
         let config = AvatarSyncConfig {
+            max_degree_of_parallelism: 0,
+            send_phase_budget_percent: 0,
             default_interval_ms: 50,
             base_multiplier: 1.0,
             increase_rate: 0.005,
@@ -7624,6 +8439,8 @@ mod tests {
     #[test]
     fn adaptive_keyframe_interval_matches_current_csharp_rules() {
         let mut config = AvatarSyncConfig {
+            max_degree_of_parallelism: 0,
+            send_phase_budget_percent: 0,
             default_interval_ms: 50,
             base_multiplier: 1.0,
             increase_rate: 0.005,
@@ -7885,6 +8702,8 @@ mod tests {
     fn slicing_adapts_from_cycle_wall_time_with_hysteresis() {
         let finished_at = Instant::now();
         let config = AvatarSyncConfig {
+            max_degree_of_parallelism: 0,
+            send_phase_budget_percent: 0,
             default_interval_ms: 50,
             base_multiplier: 1.0,
             increase_rate: 0.005,
@@ -8003,6 +8822,175 @@ mod tests {
         );
     }
 
+    fn test_diagnostics() -> AvatarSyncDiagnostics {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        AvatarSyncDiagnostics {
+            observer_id: OnceLock::new(),
+            observer_file: Some(dir.join("observer.id")),
+            start_marker: dir.join("start"),
+            output_path: dir.join("pairs.csv"),
+            global_output_path: dir.join("pairs.global.csv"),
+            window_duration: Duration::from_secs(60),
+            counters: Arc::default(),
+            state: parking_lot::Mutex::default(),
+        }
+    }
+
+    #[test]
+    fn late_observer_does_not_shift_the_server_capture() {
+        let diagnostics = test_diagnostics();
+        let dir = diagnostics.start_marker.parent().unwrap();
+        std::fs::create_dir(dir).unwrap();
+        let states = DashMap::new();
+        let tracking = DashMap::new();
+        diagnostics.maybe_emit(&states, &tracking);
+        assert!(!diagnostics.global_output_path.exists());
+        std::fs::write(&diagnostics.start_marker, "").unwrap();
+        diagnostics.maybe_emit(&states, &tracking);
+        let start = diagnostics.state.lock().started_at.unwrap();
+        assert!(diagnostics.observer_id.get().is_none());
+        let samples = std::fs::read_to_string(&diagnostics.global_output_path).unwrap();
+        assert!(samples.lines().nth(1).unwrap().starts_with("0,"));
+        std::fs::write(diagnostics.observer_file.as_ref().unwrap(), "42").unwrap();
+        diagnostics.maybe_emit(&states, &tracking);
+        assert_eq!(diagnostics.observer_id.get(), Some(&42));
+        assert_eq!(diagnostics.state.lock().started_at, Some(start));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    async fn connect_avatar_receiver(
+        transport: &TransportHandle,
+        events: &mut tokio::sync::mpsc::Receiver<basis_transport::ServerEvent>,
+    ) -> (tokio::net::UdpSocket, basis_transport::PeerSession) {
+        use basis_protocol::io::NetWriter;
+        use basis_transport::{PacketProperty, ServerEvent};
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut request = NetWriter::new();
+        request.put_u8(PacketProperty::ConnectRequest as u8);
+        request.put_i32(basis_protocol::version::LITENETLIB_PROTOCOL_ID);
+        request.put_i64(1);
+        request.put_i32(0);
+        request.put_u8(16);
+        request.put_bytes(&[0; 16]);
+        request.put_bytes(b"test");
+        client
+            .send_to(request.as_slice(), transport.local_addr().unwrap())
+            .await
+            .unwrap();
+        let Some(ServerEvent::ConnectionRequest(request)) =
+            tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected connection request");
+        };
+        (client, transport.accept_session(&request).await.unwrap())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn partial_flush_counts_accepted_prefix_and_only_successful_observers() {
+        let (transport, mut events) = TransportHandle::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let (_a, first) = connect_avatar_receiver(&transport, &mut events).await;
+        let (_b, failed) = connect_avatar_receiver(&transport, &mut events).await;
+        let (_c, last) = connect_avatar_receiver(&transport, &mut events).await;
+        let sender = transport.dedicated_unreliable_sender().unwrap();
+        let batch = |session: &basis_transport::PeerSession, size| {
+            (
+                session.clone(),
+                OutboundAvatarBatch {
+                    receiver: session.peer_id(),
+                    sends: vec![OutboundAvatarSend::Owned {
+                        sender_id: Some(7),
+                        channel: channels::PLAYER_AVATAR_HIGH,
+                        payload: Bytes::from(vec![0; size]),
+                        patch: None,
+                    }],
+                    diagnostic_items: vec![(7, 3, false)],
+                    logical_sends: 1,
+                    plan: None,
+                },
+            )
+        };
+        for (observer, expected) in [(&first, 1), (&failed, 0), (&last, 1)] {
+            let mut system = AvatarSyncSystem::new(receiver_build_test_config());
+            let diagnostics = Arc::new(test_diagnostics());
+            diagnostics.observer_id.set(observer.peer_id()).unwrap();
+            system.diagnostics = Some(diagnostics.clone());
+            let groups = vec![batch(&first, 20), batch(&failed, 65_536), batch(&last, 20)];
+            assert!(
+                flush_receiver_groups_parallel(sender.clone(), groups, &system, 1, true).is_err()
+            );
+            assert_eq!(
+                diagnostics
+                    .counters
+                    .sendmmsg_datagrams
+                    .load(Ordering::Relaxed),
+                1
+            );
+            let counts = diagnostics.state.lock().pair_counts[&7];
+            assert_eq!(counts.built_full, 1);
+            assert_eq!(counts.queue_ok_full, expected);
+        }
+        transport.shutdown();
+    }
+
+    #[tokio::test]
+    async fn flush_counts_only_mtu_eligible_sends_with_and_without_extended_metrics() {
+        use basis_protocol::config::ServerConfig;
+
+        let (transport, mut events) = TransportHandle::bind_with_server_config(
+            "127.0.0.1:0".parse().unwrap(),
+            &ServerConfig {
+                mtu_override: 900,
+                ..ServerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (_client, session) = connect_avatar_receiver(&transport, &mut events).await;
+        let receiver = session.peer_id();
+        let pose = vec![0; 1 + BitQuality::High.payload_len()];
+        let mut oversized = pose.clone();
+        oversized.extend_from_slice(&[4, 0]);
+        for index in 0..4 {
+            oversized.extend_from_slice(&[250, index]);
+            oversized.extend_from_slice(&[0; 250]);
+        }
+        for extended in [false, true] {
+            let system = AvatarSyncSystem::new(AvatarSyncConfig {
+                collect_extended_metrics: extended,
+                enable_bsr_profiling: true,
+                enable_bundle_compression: false,
+                ..receiver_build_test_config()
+            });
+            // Only the receiver has a transport session. Its batch contains two
+            // logical sends before filtering and just one after filtering.
+            for id in [receiver, 7, 8] {
+                system.register_player(id);
+                let (channel, payload) = if id == 8 {
+                    (channels::PLAYER_AVATAR_HIGH_ADDITIONAL, &oversized)
+                } else {
+                    (channels::PLAYER_AVATAR_HIGH, &pose)
+                };
+                system
+                    .upsert_from_channel_payload(id, channel, payload)
+                    .unwrap();
+            }
+            system
+                .flush_tick(&transport, &|| vec![receiver, 7, 8])
+                .unwrap();
+            assert_eq!(system.profiler.send_count.load(Ordering::Relaxed), 1);
+            let stats = system.stats();
+            assert_eq!(stats.outbound_logical_avatar_sends, u64::from(extended));
+            assert_eq!(stats.outbound_messages, u64::from(extended));
+            assert_eq!(stats.outbound_batches, u64::from(extended));
+        }
+        transport.shutdown();
+    }
+
     #[test]
     fn fixed_mtu_batch_filter_keeps_valid_sends_and_retries_dropped_keyframe() {
         let system = AvatarSyncSystem::new(receiver_build_test_config());
@@ -8019,6 +9007,7 @@ mod tests {
                 incarnation: sender_incarnation,
                 last_seen_generation: 12,
                 last_sent_ms: 34,
+                late_ms: 0,
                 cached_quality_index: 3,
                 cached_interval_byte: 4,
                 cached_interval_ms: 56,
@@ -8302,5 +9291,85 @@ mod tests {
         }];
         let encoded = encode_avatar_bundle(&items).unwrap();
         assert_eq!(decode_avatar_bundle(&encoded).unwrap(), items);
+    }
+
+    #[test]
+    fn sender_tracking_fast_seen_stays_synced_across_resets_growth_and_reclaim() {
+        let mut senders = SenderTracking::default();
+        let init = |incarnation, gen| ReceiverTracking {
+            incarnation,
+            last_seen_generation: gen,
+            last_sent_ms: 100,
+            late_ms: 0,
+            cached_quality_index: 3,
+            cached_interval_byte: 0,
+            cached_interval_ms: 50,
+            baseline_keyframe_generation: gen,
+            baseline_quality: 3,
+        };
+        // Dense path
+        senders.get_or_insert_with(2, 8, || init(1, 10));
+        senders.set_last_seen(2, 10);
+        assert!(senders.fast_seen_up_to(2, 10));
+        assert!(!senders.fast_seen_up_to(2, 11));
+
+        // Reset single sender baseline (e.g. keyframe request / bypass toggle)
+        senders.reset_sender_baseline(2, 999); // mismatched incarnation ignored
+        assert!(senders.fast_seen_up_to(2, 10));
+        senders.reset_sender_baseline(2, 1);
+        assert!(!senders.fast_seen_up_to(2, 10));
+        assert_eq!(senders.get(&2).unwrap().last_seen_generation, 0);
+
+        // Sparse-to-dense migration preserves fast_seen mirror
+        senders.get_or_insert_with(100, 2, || init(2, 42));
+        assert!(!senders.fast_seen_up_to(100, 42)); // still sparse
+        senders.get_or_insert_with(101, 100, || init(3, 55));
+        assert!(senders.fast_seen_up_to(100, 42));
+        assert!(!senders.fast_seen_up_to(100, 43));
+
+        // Removal clears fast_seen mirror
+        senders.remove(&100);
+        assert!(!senders.fast_seen_up_to(100, 1));
+
+        // Global reset clears all mirrors
+        senders.set_last_seen(101, 55);
+        assert!(senders.fast_seen_up_to(101, 55));
+        senders.reset_all_baselines();
+        assert!(!senders.fast_seen_up_to(101, 1));
+
+        // Shrink preserves remaining live entries
+        senders.set_last_seen(2, 77);
+        senders.shrink_to_fit();
+        assert!(senders.fast_seen_up_to(2, 77));
+    }
+
+    #[test]
+    fn peers_are_colocated_distinguishes_dense_spread_and_non_finite() {
+        let config = receiver_build_test_config();
+        let make_peer = |id: PeerId, pos: [f32; 3]| {
+            let system = AvatarSyncSystem::new(config.clone());
+            system.register_player(id);
+            let mut payload = vec![0u8; 1 + BitQuality::High.payload_len()];
+            payload[0] = 1;
+            system
+                .upsert_from_channel_payload(id, channels::PLAYER_AVATAR_HIGH, &payload)
+                .unwrap();
+            system.process_pending_updates(&config);
+            let mut state = (*system.states.get(&id).unwrap().value().clone()).clone();
+            state.position = pos;
+            (id, Arc::new(state))
+        };
+        let colocated = vec![make_peer(0, [0.0, 0.0, 0.0]), make_peer(1, [1.0, 0.0, 0.0])];
+        assert!(peers_are_colocated(&colocated, 100.0));
+        let spread = vec![
+            make_peer(0, [0.0, 0.0, 0.0]),
+            make_peer(1, [20.0, 0.0, 0.0]),
+        ];
+        assert!(!peers_are_colocated(&spread, 100.0));
+        let non_finite = vec![
+            make_peer(0, [f32::NAN, 0.0, 0.0]),
+            make_peer(1, [0.0, 0.0, 0.0]),
+        ];
+        assert!(!peers_are_colocated(&non_finite, 100.0));
     }
 }

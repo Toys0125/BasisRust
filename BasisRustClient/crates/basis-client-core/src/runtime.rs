@@ -264,6 +264,7 @@ async fn run_internal(
         unity_frame_rate: args.unity_frame_rate,
         unity_pose_amplitude_radians: args.unity_pose_amplitude_degrees.to_radians(),
         movement_interval: Duration::from_millis(args.movement_interval_ms),
+        mixed_avatar_cadence: args.mixed_avatar_cadence,
         movement_jitter_percent: args.movement_jitter_percent,
         voice_jitter_percent: args.voice_jitter_percent,
         allow_position_drift: !args.no_spread,
@@ -516,6 +517,7 @@ async fn run_internal(
                     managed_clients.clone(),
                     marker,
                     output,
+                    std::env::var_os("BASIS_AVATAR_DIAGNOSTIC_OBSERVER_FILE").map(PathBuf::from),
                     config.observe_avatar_window,
                     shutdown.clone(),
                 )))

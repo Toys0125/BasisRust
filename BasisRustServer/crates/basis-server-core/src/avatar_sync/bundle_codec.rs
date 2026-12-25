@@ -1,4 +1,4 @@
-use super::{AvatarSyncConfig, AVATAR_BUNDLE_WIRE_BUDGET_BYTES};
+use super::{send_workers::SendWorkers, AvatarSyncConfig, AVATAR_BUNDLE_WIRE_BUDGET_BYTES};
 use anyhow::Result;
 use basis_protocol::avatar::{
     try_encode_avatar_bundle_slices_with_compression, AvatarBundleCompression, AvatarBundleSlice,
@@ -12,17 +12,26 @@ use std::{
     time::Instant,
 };
 
-// Snapshot configuration and its advisor together. An old tick completing a
-// sample after reconfiguration can update only its old advisor.
+// Snapshot configuration and its controllers together. An in-flight tick
+// cannot feed stale measurements into a newly configured controller.
 #[derive(Debug, Clone)]
 pub(super) struct AvatarRuntimeConfig {
     pub(super) settings: AvatarSyncConfig,
+    pub(super) workers: Arc<parking_lot::Mutex<SendWorkers>>,
     advisor: Arc<AdaptiveBundleCodec>,
 }
 
 impl AvatarRuntimeConfig {
+    fn workers(settings: &AvatarSyncConfig) -> Arc<parking_lot::Mutex<SendWorkers>> {
+        Arc::new(parking_lot::Mutex::new(SendWorkers::new(
+            settings.max_degree_of_parallelism,
+            settings.send_phase_budget_percent,
+        )))
+    }
+
     pub(super) fn new(settings: AvatarSyncConfig) -> Self {
         Self {
+            workers: Self::workers(&settings),
             settings,
             advisor: Arc::default(),
         }
@@ -30,6 +39,11 @@ impl AvatarRuntimeConfig {
 
     pub(super) fn replace(&mut self, settings: AvatarSyncConfig) {
         let old = &self.settings;
+        if old.max_degree_of_parallelism != settings.max_degree_of_parallelism
+            || old.send_phase_budget_percent != settings.send_phase_budget_percent
+        {
+            self.workers = Self::workers(&settings);
+        }
         if old.enable_bundle_zstd != settings.enable_bundle_zstd
             || old.bundle_zstd_level != settings.bundle_zstd_level
             || old.bundle_zstd_delta_bundles != settings.bundle_zstd_delta_bundles

@@ -12,6 +12,43 @@ recipient turns. Avatar pose/delta input uses a separate thread; avatar downlink
 retain their tick and flush workers. See the
 [voice processing and load-test report](../docs/performance/voice-isolation.md).
 
+The avatar loop normally targets 4 ms between passes. When sustained work
+exceeds the tick budget, it can batch updates for up to 12 ms between passes.
+The base send interval and receiver slice count limit that delay. A late
+visit carries at most half an interval forward to avoid accumulating delay.
+With `HealthIncludeExtendedMetrics=true`, verbose status shows the target
+`tick_period_ms`, extra poses buffered during bursts (`pending_buffered`) and
+poses discarded on overflow (`pending_replacements`). The corresponding
+`/health` fields are `avatarTiming.tickPeriodMs`, `avatarSync.pendingBuffered`
+and `avatarSync.pendingReplacements` in extended metrics.
+
+Linux servers batch avatar datagrams across receivers with `sendmmsg` by
+default. Set `BASIS_AVATAR_SENDMMSG=false` to disable it. The default Linux
+flush uses one lane to limit contention on the shared UDP socket. Set
+`BASIS_AVATAR_FLUSH_LANES=0` to let the flush use all selected build workers.
+See the [600- and 601-peer benchmarks](../docs/performance/avatar-tick-pacing.md#matched-benchmark-results-601-and-600-peers).
+
+The transport defaults to one UDP receive worker on all platforms.
+`BASIS_UDP_RECEIVE_WORKERS` accepts 1–64. Linux uses a dedicated receive
+thread with one worker and asynchronous receive tasks with two or more.
+Windows and macOS always use asynchronous receive tasks.
+
+### Avatar send workers
+
+Leave `BSRMaxDegreeOfParallelism` at `0` for automatic sizing. The server
+detects available CPUs and the Rayon pool size, then spreads each receiver
+slice across workers according to measured build and send times. A positive
+value pins the worker limit, capped by available CPUs and the Rayon pool.
+`BSRSendPhaseBudgetPercent` defaults to `0` for a 60% share of the paced
+tick. Positive values are clamped to 20–85%. Both settings support runtime
+configuration refresh.
+
+With extended metrics enabled, the verbose `Avatar workers` line shows the
+selected worker count and current ceiling, measured pairs per worker per
+millisecond, budget usage and process CPU. A `send_duty` of 1.0 means the
+pass used its entire budget. See the [worker policy and measurements](../docs/performance/avatar-tick-pacing.md#automatic-send-workers)
+for the corresponding health fields and how to compare a pinned setting.
+
 ## Run
 
 Requires Rust 1.95.0 or later. Both workspaces are checked on Rust 1.95.0 in PR

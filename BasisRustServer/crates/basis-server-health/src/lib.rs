@@ -159,6 +159,8 @@ pub struct AvatarSyncMetrics {
     pub outbound_batches: u64,
     pub active_states: usize,
     pub pending_updates: usize,
+    pub pending_replacements: u64,
+    pub pending_buffered: u64,
     pub receiver_slices: usize,
 }
 
@@ -183,7 +185,15 @@ pub struct GpuDistanceMetrics {
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AvatarTimingMetrics {
+    pub send_workers: usize,
+    pub send_worker_cap: usize,
+    pub send_budget_percent: i32,
+    pub send_duty: f64,
+    pub pairs_per_worker_ms: f64,
+    pub process_cpu_fraction: f64,
+    pub available_cores: usize,
     pub ticks: u64,
+    pub tick_period_ms: u64,
     pub avg_tick_us: u64,
     pub smooth_tick_us: u64,
     pub avg_build_us: u64,
@@ -606,6 +616,32 @@ mod tests {
         assert_eq!(present["images"]["egressDroppedBytes"], 300);
         assert_eq!(present["images"]["completeImages"], 3);
         assert_eq!(present["images"]["cacheBytes"], 500);
+    }
+
+    #[test]
+    fn health_exposes_avatar_pacing_and_pending_replacements() {
+        let mut metrics = ExtendedHealthMetrics::default();
+        metrics.avatar_sync.pending_replacements = 7;
+        metrics.avatar_sync.pending_buffered = 17;
+        metrics.avatar_timing.tick_period_ms = 12;
+        metrics.avatar_timing.send_workers = 2;
+        metrics.avatar_timing.send_worker_cap = 4;
+        metrics.avatar_timing.send_budget_percent = 60;
+        metrics.avatar_timing.send_duty = 0.8;
+        metrics.avatar_timing.pairs_per_worker_ms = 4321.0;
+        metrics.avatar_timing.available_cores = 6;
+        metrics.avatar_timing.process_cpu_fraction = 0.25;
+        let json = serde_json::to_value(metrics).unwrap();
+        assert_eq!(json["avatarSync"]["pendingReplacements"], 7);
+        assert_eq!(json["avatarSync"]["pendingBuffered"], 17);
+        assert_eq!(json["avatarTiming"]["tickPeriodMs"], 12);
+        assert_eq!(json["avatarTiming"]["sendWorkers"], 2);
+        assert_eq!(json["avatarTiming"]["sendWorkerCap"], 4);
+        assert_eq!(json["avatarTiming"]["sendBudgetPercent"], 60);
+        assert_eq!(json["avatarTiming"]["sendDuty"], 0.8);
+        assert_eq!(json["avatarTiming"]["pairsPerWorkerMs"], 4321.0);
+        assert_eq!(json["avatarTiming"]["availableCores"], 6);
+        assert_eq!(json["avatarTiming"]["processCpuFraction"], 0.25);
     }
 
     #[test]

@@ -995,10 +995,20 @@ async fn async_main(
                         outbound_batches: avatar.outbound_batches,
                         active_states: avatar.active_states,
                         pending_updates: avatar.pending_updates,
+                        pending_replacements: avatar.pending_replacements,
+                        pending_buffered: avatar.pending_buffered,
                         receiver_slices: avatar.slice_count,
                     },
                     avatar_timing: AvatarTimingMetrics {
+                        send_workers: avatar.send.workers,
+                        send_worker_cap: avatar.send.cap,
+                        send_budget_percent: avatar.send.budget_percent,
+                        send_duty: avatar.send.duty,
+                        pairs_per_worker_ms: avatar.send.pairs_per_worker_ms,
+                        process_cpu_fraction: avatar.send.cpu_fraction,
+                        available_cores: avatar.send.cores,
                         ticks: avatar.tick_count,
+                        tick_period_ms: avatar.tick_period_ms,
                         avg_tick_us: avatar.avg_tick_micros,
                         smooth_tick_us: avatar.smoothed_tick_micros,
                         avg_build_us: avatar
@@ -1020,9 +1030,8 @@ async fn async_main(
         bsr_metrics: Arc::new({
             let server = server.clone();
             move || {
-                let config = server.config.read().clone();
                 let avatar = server.avatar_sync.stats();
-                let interval_ms = config.bsrsmillisecond_default_interval.max(1) as u64;
+                let interval_ms = avatar.tick_period_ms.max(1);
                 BsrHealthMetrics {
                     load: BsrLoadMetrics {
                         tick_ms: avatar.smoothed_tick_micros as f64 / 1000.0,
@@ -1032,11 +1041,11 @@ async fn async_main(
                         shed_tier: 0,
                         shed_tier_name: "not_available".to_string(),
                         slice_count: avatar.slice_count,
-                        send_workers: 0,
-                        send_worker_cap: config.bsrmax_degree_of_parallelism.max(0) as usize,
-                        send_budget_percent: config.bsrsend_phase_budget_percent,
-                        send_duty: 0.0,
-                        pairs_per_worker_ms: 0.0,
+                        send_workers: avatar.send.workers,
+                        send_worker_cap: avatar.send.cap,
+                        send_budget_percent: avatar.send.budget_percent,
+                        send_duty: avatar.send.duty,
+                        pairs_per_worker_ms: avatar.send.pairs_per_worker_ms,
                     },
                     window: server
                         .avatar_sync

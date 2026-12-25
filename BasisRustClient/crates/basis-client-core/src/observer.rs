@@ -31,6 +31,7 @@ const DISTANCE_BANDS: [&str; 5] = ["0_5", "5_10", "10_20", "20_40", "over_40"];
 
 #[derive(Debug)]
 struct PeerMotion {
+    updates: u64,
     first: [f32; 3],
     moved: bool,
     first_seen: std::time::Instant,
@@ -59,6 +60,7 @@ impl MotionObserver {
         let state = match self.peers.entry(peer_id) {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(PeerMotion {
+                    updates: 1,
                     first: position,
                     moved: false,
                     first_seen: now,
@@ -70,6 +72,7 @@ impl MotionObserver {
             }
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
         };
+        state.updates += 1;
         state.bands |= mask;
         state.moved |=
             (position[0] - state.first[0]).powi(2) + (position[2] - state.first[2]).powi(2) >= 1.0;
@@ -707,6 +710,12 @@ impl AvatarObserver {
         for (channel, count) in observed_channels {
             csv.push_str(&format!("{channel},{count}\n"));
         }
+        if let Some(motion) = &self.motion {
+            csv.push_str("all_peer_id,updates\n");
+            for (peer_id, peer) in &motion.peers {
+                csv.push_str(&format!("{peer_id},{}\n", peer.updates));
+            }
+        }
         csv.push_str("peer_id,updates,p50_gap_ms,p95_gap_ms,last_near_age_ms,stale_500ms\n");
         for (peer_id, peer) in near {
             csv.push_str(&observer_peer_csv(*peer_id, peer, report_time));
@@ -808,6 +817,25 @@ pub(crate) fn observer_peer_csv(
 #[cfg(test)]
 mod motion_tests {
     use super::*;
+
+    #[test]
+    fn motion_counts_include_peers_that_leave_or_never_enter_the_radius() {
+        let mut observer = AvatarObserver::new(40.0, 2, None, Duration::from_secs(1));
+        observer.motion = Some(MotionObserver::default());
+        let now = std::time::Instant::now();
+        let payload = vec![0; BitQuality::High.payload_len()];
+        for (peer, sequence, distance) in [(7, 1, 0.0), (7, 2, 80.0), (8, 1, 80.0)] {
+            let (channel, full) = crate::tests::observer_full_frame(peer, sequence, &payload);
+            observer.observe_channel(channel, &full, [distance, 0.0, 0.0], now);
+        }
+        let (_, csv) = observer.summary_and_csv(now);
+        let (_, rows) = csv.split_once("all_peer_id,updates\n").unwrap();
+        let (all, near) = rows.split_once("peer_id,updates,").unwrap();
+        assert!(all.lines().any(|line| line == "7,2"));
+        assert!(all.lines().any(|line| line == "8,1"));
+        assert!(near.lines().any(|line| line.starts_with("7,1,")));
+        assert!(!near.lines().any(|line| line.starts_with("8,")));
+    }
 
     #[test]
     fn leaving_and_reentering_radius_is_diagnostic_but_stopping_outside_is_stale() {

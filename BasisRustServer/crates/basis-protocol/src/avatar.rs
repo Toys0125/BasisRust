@@ -666,7 +666,7 @@ fn build_bundle_raw(
     if homogeneous {
         let raw_len = content_len + 2 * items.len().div_ceil(255);
         anyhow::ensure!(raw_len <= u16::MAX as usize, "bundle raw payload too large");
-        raw.reserve_exact(raw_len);
+        raw.reserve(raw_len);
         for chunk in items.chunks(255) {
             write_bundle_group(raw, first.original_channel, chunk.len(), |i| chunk[i]);
         }
@@ -684,7 +684,7 @@ fn build_bundle_raw(
         .sum();
     let raw_len = content_len + 2 * groups;
     anyhow::ensure!(raw_len <= u16::MAX as usize, "bundle raw payload too large");
-    raw.reserve_exact(raw_len);
+    raw.reserve(raw_len);
     let mut cursors = [0u16; 256];
     let mut offset = 0;
     for (&count, cursor) in counts.iter().zip(&mut cursors) {
@@ -725,16 +725,16 @@ fn write_bundle_group<'a>(
     count: usize,
     item: impl Fn(usize) -> AvatarBundleSlice<'a>,
 ) {
+    debug_assert!(count <= 255);
     raw.extend_from_slice(&[channel, count as u8]);
     let mut min_len = usize::MAX;
     let mut max_len = 0;
-    for i in 0..count {
-        let len = item(i).payload.len();
-        raw.extend_from_slice(&(len as u16).to_le_bytes());
-        min_len = min_len.min(len);
-        max_len = max_len.max(len);
-    }
+    let mut total_payload = 0usize;
     if channel != DELTA_CHANNEL {
+        for i in 0..count {
+            let len = item(i).payload.len();
+            raw.extend_from_slice(&(len as u16).to_le_bytes());
+        }
         for i in 0..count {
             let entry = item(i);
             let begin = raw.len();
@@ -749,39 +749,79 @@ fn write_bundle_group<'a>(
         return;
     }
 
-    // The rectangular prefix has count bytes per column. Take one checked
-    // slice per row, then copy directly into the strided output positions.
+    let mut payloads: [&'a [u8]; 255] = [&[]; 255];
+    let mut patches: [Option<(usize, u8)>; 255] = [None; 255];
+    for i in 0..count {
+        let entry = item(i);
+        let len = entry.payload.len();
+        payloads[i] = entry.payload;
+        patches[i] = entry.interval_patch.filter(|&(offset, _)| offset < len);
+        raw.extend_from_slice(&(len as u16).to_le_bytes());
+        min_len = min_len.min(len);
+        max_len = max_len.max(len);
+        total_payload += len;
+    }
+    if total_payload == 0 {
+        return;
+    }
+
     let begin = raw.len();
-    if min_len != 0 {
-        raw.resize(begin + count * min_len, 0);
-        for row in 0..count {
-            let entry = item(row);
-            for (dst, &src) in raw[begin + row..]
-                .iter_mut()
-                .step_by(count)
-                .zip(&entry.payload[..min_len])
-            {
-                *dst = src;
-            }
-            if let Some((column, value)) =
-                entry.interval_patch.filter(|&(offset, _)| offset < min_len)
-            {
-                raw[begin + count * column + row] = value;
+    raw.resize(begin + total_payload, 0);
+    let out = &mut raw[begin..begin + total_payload];
+    let payloads = &payloads[..count];
+    let mut pos = min_len * count;
+
+    // Write the rectangular prefix column-by-column sequentially into `out`.
+    for (column, dest) in out[..pos].chunks_exact_mut(count).enumerate() {
+        for (byte, payload) in dest.iter_mut().zip(payloads) {
+            *byte = payload[column];
+        }
+    }
+    let mut has_tail_patch = false;
+    for row in 0..count {
+        if let Some((column, value)) = patches[row] {
+            if column < min_len {
+                out[column * count + row] = value;
+            } else {
+                has_tail_patch = true;
             }
         }
     }
-    for column in min_len..max_len {
-        for row in 0..count {
-            let entry = item(row);
-            if let Some(&byte) = entry.payload.get(column) {
-                let byte = match entry.interval_patch {
-                    Some((patch_column, value)) if patch_column == column => value,
-                    _ => byte,
+
+    if min_len < max_len {
+        // Track only rows with bytes remaining beyond `min_len`, compacting as short rows end.
+        let mut active = [0u8; 255];
+        let mut active_len = 0usize;
+        for (row, payload) in payloads.iter().enumerate() {
+            if payload.len() > min_len {
+                active[active_len] = row as u8;
+                active_len += 1;
+            }
+        }
+        for column in min_len..max_len {
+            let mut next_active = 0usize;
+            for idx in 0..active_len {
+                let row = usize::from(active[idx]);
+                let payload = payloads[row];
+                let byte = if has_tail_patch {
+                    match patches[row] {
+                        Some((patch_col, value)) if patch_col == column => value,
+                        _ => payload[column],
+                    }
+                } else {
+                    payload[column]
                 };
-                raw.push(byte);
+                out[pos] = byte;
+                pos += 1;
+                if column + 1 < payload.len() {
+                    active[next_active] = row as u8;
+                    next_active += 1;
+                }
             }
+            active_len = next_active;
         }
     }
+    debug_assert_eq!(pos, total_payload);
 }
 
 struct AvatarBundleZstdContext {
@@ -1702,5 +1742,46 @@ mod tests {
     fn int24_position_decodes_millimeters() {
         let payload = [0xe8, 0x03, 0x00, 0x18, 0xfc, 0xff, 0x00, 0x00, 0x00];
         assert_eq!(read_position(&payload), Some([1.0, -1.0, 0.0]));
+    }
+
+    #[test]
+    fn delta_bundle_transpose_handles_ragged_lengths_and_tail_patches() {
+        // Mix short and long delta payloads with interval patches both inside the
+        // common prefix (< min_len) and in the ragged tail (>= min_len).
+        let payloads: Vec<Vec<u8>> = (0..40)
+            .map(|i| {
+                let len = if i == 0 { 3 } else { 4 + ((i * 7) % 37) };
+                (0..len)
+                    .map(|j| ((i * 13 + j * 5 + 1) & 0xff) as u8)
+                    .collect()
+            })
+            .collect();
+        let slices: Vec<AvatarBundleSlice<'_>> = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, payload)| {
+                let patch = if i % 2 == 0 {
+                    Some((2.min(payload.len() - 1), (0x80 + i) as u8))
+                } else {
+                    Some((payload.len() - 1, (0xc0 + i) as u8))
+                };
+                AvatarBundleSlice {
+                    original_channel: DELTA_CHANNEL,
+                    payload,
+                    interval_patch: patch,
+                }
+            })
+            .collect();
+        let encoded = encode_avatar_bundle_slices(&slices).unwrap();
+        let decoded = decode_avatar_bundle(&encoded).unwrap();
+        assert_eq!(decoded.len(), payloads.len());
+        for (i, item) in decoded.iter().enumerate() {
+            assert_eq!(item.original_channel, DELTA_CHANNEL);
+            let mut expected = payloads[i].clone();
+            if let Some((offset, value)) = slices[i].interval_patch {
+                expected[offset] = value;
+            }
+            assert_eq!(item.payload, expected, "mismatch at delta row {i}");
+        }
     }
 }
