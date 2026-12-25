@@ -11,6 +11,7 @@ mod net;
 mod observer;
 mod observer_sequence;
 mod observer_session;
+mod options;
 mod packet_diagnostics;
 mod persistence;
 mod population;
@@ -27,7 +28,8 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
-pub use config::{ClientOptions, Config};
+pub use config::Config;
 pub use image_benchmark::ImageBenchmarkOptions;
+pub use options::ClientOptions;
 pub use runtime::run_image_benchmark;
 pub use runtime::{run, ConsoleCommand};

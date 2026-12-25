@@ -1462,7 +1462,7 @@ fn voice_config_parses_xml_fields() {
             </Configuration>"#,
     )
     .unwrap();
-    let config = Config::from_raw(raw);
+    let config = Config::from_raw(raw, None).unwrap();
     assert!(config.voice_enabled);
     assert_eq!(config.voice_audio_folder, "samples");
     assert_eq!(config.voice_speaker_percent, 35);
@@ -1472,12 +1472,16 @@ fn voice_config_parses_xml_fields() {
 
 #[test]
 fn invalid_voice_config_values_fall_back_or_clamp() {
-    let config = Config::from_raw(RawConfig {
-        voice_speaker_percent: Some("250".to_string()),
-        voice_hearing_distance: Some("NaN".to_string()),
-        voice_frame_duration_ms: Some("0".to_string()),
-        ..RawConfig::default()
-    });
+    let config = Config::from_raw(
+        RawConfig {
+            voice_speaker_percent: Some("250".to_string()),
+            voice_hearing_distance: Some("NaN".to_string()),
+            voice_frame_duration_ms: Some("0".to_string()),
+            ..RawConfig::default()
+        },
+        None,
+    )
+    .unwrap();
     assert_eq!(config.voice_speaker_percent, 100);
     assert_eq!(
         config.voice_hearing_distance,
@@ -4351,4 +4355,39 @@ fn persistence_xml_options_round_trip_and_strict_validation() {
         assert!(Config::from_xml(&format!("<Configuration><PersistenceUploadIntervalSeconds>{value}</PersistenceUploadIntervalSeconds></Configuration>"),path,true).is_err());
     }
     assert!(!Config::default().persistence_upload_enabled);
+}
+
+#[test]
+fn strict_and_legacy_config_share_scalar_types_and_preserve_compatibility_limits() {
+    let path = Path::new("config.xml");
+    let valid = "<Configuration><VoiceSpeakerPercent>0</VoiceSpeakerPercent><PersistenceUploadIntervalSeconds>86400</PersistenceUploadIntervalSeconds></Configuration>";
+    for strict in [false, true] {
+        let config = Config::from_xml(valid, path, strict).unwrap();
+        assert_eq!(config.voice_speaker_percent, 0);
+        assert_eq!(config.persistence_upload_interval_seconds, 86400);
+    }
+    let invalid = "<Configuration><Port>private-value</Port><VoiceSpeakerPercent>255</VoiceSpeakerPercent><PersistenceUploadIntervalSeconds>0</PersistenceUploadIntervalSeconds></Configuration>";
+    let error = Config::from_xml(invalid, path, true)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Port"));
+    assert!(!error.contains("private-value"));
+    let config = Config::from_xml(invalid, path, false).unwrap();
+    assert_eq!(config.port, Config::default().port);
+    assert_eq!(config.voice_speaker_percent, 100);
+    assert_eq!(config.persistence_upload_interval_seconds, 1);
+}
+
+#[test]
+fn public_config_serde_keeps_the_flat_schema_and_skips_runtime_state() {
+    let config = Config {
+        additional_avatar_bytes: 5,
+        ..Config::default()
+    };
+    let xml = quick_xml::se::to_string(&config).unwrap();
+    assert!(xml.starts_with("<Configuration><Password>"));
+    assert!(!xml.contains("AdditionalAvatarBytes"));
+    let parsed: Config = quick_xml::de::from_str(&xml).unwrap();
+    assert_eq!(parsed.to_pretty_xml(), config.to_pretty_xml());
+    assert_eq!(parsed.additional_avatar_bytes, 0);
 }

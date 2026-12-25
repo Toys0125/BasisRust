@@ -4,7 +4,11 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
+[features]
+clap = ["dep:clap"]
+
 [dependencies]
+clap = { version = "4", features = ["derive"], optional = true }
 anyhow = "1"
 basis-protocol = { path = "../../../BasisRustServer/crates/basis-protocol" }
 basis-transport = { path = "../../../BasisRustServer/crates/basis-transport" }

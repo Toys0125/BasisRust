@@ -1,6 +1,5 @@
 use crate::config::{
-    resolve_relative_to_config, sanitize_voice_distance, sanitize_voice_frame_duration,
-    ClientOptions, Config,
+    resolve_relative_to_config, sanitize_voice_distance, sanitize_voice_frame_duration, Config,
 };
 use crate::diagnostics::{client_avatar_diagnostic_window, ClientAvatarDiagnostics};
 use crate::observer::AvatarObserver;
@@ -14,6 +13,7 @@ use crate::simulation::{movement_workers, CadenceOptions, SpawnLayout};
 use crate::transport::{ConnectOptions, MaintenanceOptions};
 use crate::voice::{voice_workers, VoiceLibrary};
 use crate::voice_diagnostics;
+use crate::ClientOptions;
 use anyhow::{anyhow, Context, Result};
 use basis_protocol::{
     channels,

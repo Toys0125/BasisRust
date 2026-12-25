@@ -1,4 +1,3 @@
-mod cli;
 mod console;
 
 use anyhow::Result;
@@ -14,7 +13,7 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()))
         .init();
-    let args = cli::Args::parse();
+    let args = basis_client_core::ClientOptions::parse();
     let worker_threads = std::env::var("BASIS_CLIENT_TOKIO_WORKERS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
@@ -26,7 +25,7 @@ fn main() -> Result<()> {
         .thread_name("basis-tokio")
         .build()?;
     let result = runtime.block_on(async {
-        basis_client_core::run(args.into(), worker_threads, || {
+        basis_client_core::run(args, worker_threads, || {
             let (commands_tx, commands_rx) = tokio::sync::mpsc::unbounded_channel();
             tokio::spawn(console::console_input(commands_tx));
             commands_rx

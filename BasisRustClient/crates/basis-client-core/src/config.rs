@@ -13,178 +13,6 @@ pub(crate) const DEFAULT_VOICE_SPEAKER_PERCENT: u8 = 10;
 pub(crate) const DEFAULT_VOICE_HEARING_DISTANCE: f32 = 25.0;
 pub(crate) const DEFAULT_VOICE_FRAME_DURATION_MS: u64 = 20;
 pub(crate) const MAX_UNITY_VOICE_FRAME_DURATION_MS: u64 = 40;
-/// Options accepted by the headless client runtime, independent of CLI parsing.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ClientOptions {
-    pub config: PathBuf,
-    /// Reject malformed XML and invalid supplied scalar fields.
-    pub strict_config: bool,
-    pub ip: Option<String>,
-    pub port: Option<u16>,
-    pub clients: Option<usize>,
-    pub no_reconnect: bool,
-    pub reconnect_min_secs: u64,
-    pub reconnect_max_secs: u64,
-    pub no_movement: bool,
-    /// Bytes in a synthetic AdditionalAvatarData item (0 disables it).
-    pub additional_avatar_bytes: u8,
-    /// Synthetic prop/scene script payload size (0 disables the workload).
-    pub scene_data_bytes: usize,
-    pub scene_data_interval_ms: u64,
-    pub scene_data_reliable: bool,
-    /// Override XML to send occasional 16 KiB storage values (disabled by default).
-    pub persistence_upload: Option<bool>,
-    pub persistence_interval_secs: Option<u64>,
-    pub observe_persistence_csv: Option<PathBuf>,
-    pub observe_persistence_start_file: Option<PathBuf>,
-    pub observe_persistence_window_secs: u64,
-    pub observe_scene_csv: Option<PathBuf>,
-    pub scene_start_file: Option<PathBuf>,
-    /// Use synchronized worker batches instead of the default per-client randomized cadence.
-    pub sync_batching: bool,
-    /// Simulate Unity's frame-quantized avatar tick, keyframes, deltas, and idle policy.
-    /// Requires server metadata from an explicitly configured, colocated server workload.
-    pub unity_avatar_policy: bool,
-    /// Simulated Unity frame rate used by --unity-avatar-policy.
-    pub unity_frame_rate: u32,
-    /// Synthetic hips-yaw animation amplitude for the opt-in Unity policy workload.
-    pub unity_pose_amplitude_degrees: f32,
-    /// Base interval between avatar movement sends in the synthetic Rust load mode.
-    pub movement_interval_ms: u64,
-    pub mixed_avatar_cadence: bool,
-    /// Maximum movement interval jitter in percent when randomized cadence is active.
-    pub movement_jitter_percent: u8,
-    /// Maximum voice packet timing jitter in percent when randomized cadence is active.
-    pub voice_jitter_percent: u8,
-    pub duration_secs: Option<u64>,
-    pub connect_batch_size: usize,
-    pub connect_batch_delay_ms: u64,
-    /// Number of clients to disconnect at a time during graceful shutdown.
-    pub quit_batch_size: usize,
-    /// Delay between graceful shutdown disconnect batches.
-    pub quit_batch_delay_ms: u64,
-    pub connect_timeout_ms: u64,
-    pub spawn_group_size: usize,
-    pub spawn_group_spacing: f32,
-    /// Use exact group centers instead of random ±0.25-unit spawn offsets.
-    pub fixed_spawn_positions: bool,
-    /// Place every client at the origin and hold its position there for the full run.
-    /// This is a dense colocated workload; it disables the per-send random positional walk.
-    pub no_spread: bool,
-    pub voice: bool,
-    pub voice_audio_folder: Option<PathBuf>,
-    pub voice_speaker_percent: Option<u8>,
-    pub voice_hearing_distance: Option<f32>,
-    pub voice_frame_duration_ms: Option<u64>,
-    pub no_voice_reencode: bool,
-    /// Enable applied-avatar metrics with failover among the first three clients.
-    pub observe_avatar_csv: Option<PathBuf>,
-    /// Radius around the observing client's current position used to select nearby senders.
-    pub avatar_observe_radius: f32,
-    /// Expected number of nearby senders, used to report senders never observed.
-    pub avatar_observe_expected_peers: usize,
-    /// Begin collecting observer cadence after this file appears; used to align with load readiness.
-    pub observe_avatar_start_file: Option<PathBuf>,
-    /// Length of the applied-avatar observation window.
-    pub observe_avatar_window_secs: u64,
-}
-
-impl ClientOptions {
-    /// Check runtime invariants for both the command line and library callers.
-    /// This does not load the config file or start any workers.
-    pub fn validate(&self) -> Result<()> {
-        anyhow::ensure!(
-            !self.mixed_avatar_cadence || !(self.sync_batching || self.unity_avatar_policy),
-            "--mixed-avatar-cadence conflicts with --sync-batching and --unity-avatar-policy"
-        );
-        anyhow::ensure!(
-            self.unity_frame_rate > 0,
-            "Unity frame rate must be positive"
-        );
-        anyhow::ensure!(
-            self.movement_interval_ms > 0,
-            "movement interval must be positive"
-        );
-        anyhow::ensure!(
-            !self.unity_avatar_policy || self.no_spread || self.fixed_spawn_positions,
-            "--unity-avatar-policy requires --no-spread or --fixed-spawn-positions"
-        );
-        anyhow::ensure!(
-            self.scene_data_bytes == 0 || (24..=1024).contains(&self.scene_data_bytes),
-            "scene data bytes must be 0 or 24..=1024"
-        );
-        anyhow::ensure!(
-            self.scene_data_interval_ms > 0,
-            "scene interval must be positive"
-        );
-        anyhow::ensure!(
-            self.persistence_interval_secs
-                .is_none_or(|seconds| (1..=86400).contains(&seconds)),
-            "persistence interval must be 1..=86400 seconds"
-        );
-        anyhow::ensure!(
-            (1..=86400).contains(&self.observe_persistence_window_secs),
-            "persistence observation window must be 1..=86400 seconds"
-        );
-        Ok(())
-    }
-}
-
-impl Default for ClientOptions {
-    fn default() -> Self {
-        Self {
-            config: PathBuf::from("Config.xml"),
-            strict_config: false,
-            ip: None,
-            port: None,
-            clients: None,
-            no_reconnect: false,
-            reconnect_min_secs: 60,
-            reconnect_max_secs: 1200,
-            no_movement: false,
-            additional_avatar_bytes: 0,
-            scene_data_bytes: 0,
-            scene_data_interval_ms: 50,
-            scene_data_reliable: false,
-            persistence_upload: None,
-            persistence_interval_secs: None,
-            observe_persistence_csv: None,
-            observe_persistence_start_file: None,
-            observe_persistence_window_secs: 60,
-            observe_scene_csv: None,
-            scene_start_file: None,
-            sync_batching: false,
-            unity_avatar_policy: false,
-            unity_frame_rate: 60,
-            unity_pose_amplitude_degrees: 20.0,
-            movement_interval_ms: 90,
-            mixed_avatar_cadence: false,
-            movement_jitter_percent: 10,
-            voice_jitter_percent: 5,
-            duration_secs: None,
-            connect_batch_size: 100,
-            connect_batch_delay_ms: 250,
-            quit_batch_size: 100,
-            quit_batch_delay_ms: 250,
-            connect_timeout_ms: 5000,
-            spawn_group_size: 0,
-            spawn_group_spacing: 1000.0,
-            fixed_spawn_positions: false,
-            no_spread: false,
-            voice: false,
-            voice_audio_folder: None,
-            voice_speaker_percent: None,
-            voice_hearing_distance: None,
-            voice_frame_duration_ms: None,
-            no_voice_reencode: false,
-            observe_avatar_csv: None,
-            avatar_observe_radius: 40.0,
-            avatar_observe_expected_peers: 9,
-            observe_avatar_start_file: None,
-            observe_avatar_window_secs: 60,
-        }
-    }
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename = "Configuration", rename_all = "PascalCase")]
@@ -362,12 +190,7 @@ impl Config {
             strict_config::validate_xml(text, path)?;
         }
         match quick_xml::de::from_str::<RawConfig>(text) {
-            Ok(raw) => {
-                if strict {
-                    strict_config::validate_scalars(&raw, path)?;
-                }
-                Ok(Self::from_raw(raw))
-            }
+            Ok(raw) => Self::from_raw(raw, strict.then_some(path)),
             Err(err) if strict => Err(anyhow!("config {}: malformed XML: {err}", path.display())),
             Err(err) => {
                 warn!(
@@ -379,16 +202,29 @@ impl Config {
         }
     }
 
-    pub(crate) fn from_raw(raw: RawConfig) -> Self {
+    pub(crate) fn from_raw(raw: RawConfig, strict_path: Option<&Path>) -> Result<Self> {
         let defaults = Self::default();
-        Self {
+        let fields = ScalarParser { strict_path };
+        Ok(Self {
             password: raw
                 .password
                 .filter(|s| !s.is_empty())
                 .unwrap_or(defaults.password),
             ip: raw.ip.filter(|s| !s.is_empty()).unwrap_or(defaults.ip),
-            port: parse_or_default(raw.port, defaults.port, "Port"),
-            client_count: parse_or_default(raw.client_count, defaults.client_count, "ClientCount"),
+            port: fields.parse(
+                raw.port,
+                defaults.port,
+                "Port",
+                "an integer from 0 to 65535",
+                |_| true,
+            )?,
+            client_count: fields.parse(
+                raw.client_count,
+                defaults.client_count,
+                "ClientCount",
+                "a nonnegative client count",
+                |_| true,
+            )?,
             company_name: raw.company_name.unwrap_or(defaults.company_name),
             product_name: raw.product_name.unwrap_or(defaults.product_name),
             avatar_password: raw
@@ -399,58 +235,65 @@ impl Config {
                 .avatar_url
                 .filter(|s| !s.is_empty())
                 .unwrap_or(defaults.avatar_url),
-            avatar_load_mode: parse_or_default(
+            avatar_load_mode: fields.parse(
                 raw.avatar_load_mode,
                 defaults.avatar_load_mode,
                 "AvatarLoadMode",
-            ),
-            persistence_upload_enabled: parse_or_default(
+                "an integer from 0 to 255",
+                |_| true,
+            )?,
+            persistence_upload_enabled: fields.parse(
                 raw.persistence_upload_enabled,
                 defaults.persistence_upload_enabled,
                 "PersistenceUploadEnabled",
-            ),
-            persistence_upload_interval_seconds: parse_or_default::<u64>(
-                raw.persistence_upload_interval_seconds,
-                defaults.persistence_upload_interval_seconds,
-                "PersistenceUploadIntervalSeconds",
-            )
-            .clamp(1, 86400),
-            persistence_session: None,
-            voice_enabled: parse_or_default(
+                "true or false",
+                |_| true,
+            )?,
+            persistence_upload_interval_seconds: fields
+                .parse(
+                    raw.persistence_upload_interval_seconds,
+                    defaults.persistence_upload_interval_seconds,
+                    "PersistenceUploadIntervalSeconds",
+                    "an integer from 1 to 86400",
+                    |v| (1..=86400).contains(&v),
+                )?
+                .clamp(1, 86400),
+            voice_enabled: fields.parse(
                 raw.voice_enabled,
                 defaults.voice_enabled,
                 "VoiceEnabled",
-            ),
+                "true or false",
+                |_| true,
+            )?,
             voice_audio_folder: raw
                 .voice_audio_folder
                 .filter(|s| !s.is_empty())
                 .unwrap_or(defaults.voice_audio_folder),
-            voice_speaker_percent: parse_or_default(
-                raw.voice_speaker_percent,
-                defaults.voice_speaker_percent,
-                "VoiceSpeakerPercent",
-            )
-            .min(100),
-            voice_hearing_distance: sanitize_voice_distance(parse_or_default(
+            voice_speaker_percent: fields
+                .parse(
+                    raw.voice_speaker_percent,
+                    defaults.voice_speaker_percent,
+                    "VoiceSpeakerPercent",
+                    "an integer from 0 to 100",
+                    |v| v <= 100,
+                )?
+                .min(100),
+            voice_hearing_distance: sanitize_voice_distance(fields.parse(
                 raw.voice_hearing_distance,
                 defaults.voice_hearing_distance,
                 "VoiceHearingDistance",
-            )),
-            voice_frame_duration_ms: sanitize_voice_frame_duration(parse_or_default(
+                "a finite nonnegative distance",
+                |v| v.is_finite() && v >= 0.0,
+            )?),
+            voice_frame_duration_ms: sanitize_voice_frame_duration(fields.parse(
                 raw.voice_frame_duration_ms,
                 defaults.voice_frame_duration_ms,
                 "VoiceFrameDurationMs",
-            )),
-            observe_avatar_csv: defaults.observe_avatar_csv,
-            avatar_observe_radius: defaults.avatar_observe_radius,
-            avatar_observe_expected_peers: defaults.avatar_observe_expected_peers,
-            observe_avatar_start_file: defaults.observe_avatar_start_file,
-            observe_avatar_window: defaults.observe_avatar_window,
-            observer_session: None,
-            additional_avatar_bytes: 0,
-            scene_session: None,
-            image_benchmark: None,
-        }
+                "a positive integer duration in milliseconds",
+                |v| v > 0,
+            )?),
+            ..defaults
+        })
     }
 
     pub(crate) fn to_pretty_xml(&self) -> String {
@@ -518,18 +361,39 @@ pub(crate) fn escape_xml(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-pub(crate) fn parse_or_default<T>(value: Option<String>, default: T, field: &str) -> T
-where
-    T: std::str::FromStr + Copy,
-{
-    match value {
-        Some(text) if !text.is_empty() => match text.parse::<T>() {
-            Ok(value) => value,
-            Err(_) => {
-                warn!("invalid config field {field}={text:?}; using default");
-                default
+/// Missing fields always inherit defaults. Strict mode rejects empty or
+/// out-of-range values before the compatibility clamps in `from_raw`.
+struct ScalarParser<'a> {
+    strict_path: Option<&'a Path>,
+}
+
+impl ScalarParser<'_> {
+    fn parse<T: std::str::FromStr + Copy>(
+        &self,
+        value: Option<String>,
+        default: T,
+        field: &str,
+        expected: &str,
+        valid: impl FnOnce(T) -> bool,
+    ) -> Result<T> {
+        let Some(text) = value else {
+            return Ok(default);
+        };
+        if let Ok(value) = text.parse::<T>() {
+            if self.strict_path.is_none() || valid(value) {
+                return Ok(value);
             }
-        },
-        _ => default,
+        }
+        // A supplied value can contain credentials. Name only the field.
+        if let Some(path) = self.strict_path {
+            return Err(anyhow!(
+                "config {}: invalid {field}; expected {expected}",
+                path.display()
+            ));
+        }
+        if !text.is_empty() {
+            warn!("invalid config field {field}; using default");
+        }
+        Ok(default)
     }
 }
