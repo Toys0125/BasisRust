@@ -86,7 +86,7 @@ use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tracing::{error, info, warn};
 use x25519_dalek::{EphemeralSecret, PublicKey};
 
-pub use avatar_sync::{AvatarSyncConfig, AvatarSyncSystem};
+pub use avatar_sync::{AvatarSyncConfig, AvatarSyncSystem, WORKERS_PER_SOCKET};
 
 #[derive(Debug, Clone)]
 pub struct ConnectedPeer {
@@ -544,7 +544,8 @@ fn avatar_sync_config(config: &ServerConfig) -> AvatarSyncConfig {
         max_receiver_slices: 32,
         tick_budget_ms: avatar_sync::DEFAULT_AVATAR_TICK_BUDGET_MS,
         receiver_cycle_budget_ms: avatar_sync::DEFAULT_AVATAR_RECEIVER_CYCLE_BUDGET_MS,
-        spatial_cull_enabled: false,
+        receiver_flush_lanes: avatar_sync::DEFAULT_RECEIVER_FLUSH_LANES,
+        sendmmsg: true,
         enable_compute_offload: config.enable_compute_offload,
         compute_device: config.compute_device.clone(),
         compute_distance_update_interval_ticks: config.compute_distance_update_interval_ticks.max(1)

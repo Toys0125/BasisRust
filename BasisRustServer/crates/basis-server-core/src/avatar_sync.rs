@@ -1,8 +1,12 @@
 mod bundle_codec;
+mod runtime;
 mod send_workers;
 
-use self::bundle_codec::{AvatarRuntimeConfig, TickBundleCodec};
-pub use self::send_workers::SendWorkerStats;
+use self::bundle_codec::TickBundleCodec;
+use self::runtime::AvatarRuntimeConfig;
+pub use self::runtime::AvatarSyncConfig;
+pub(crate) use self::runtime::DEFAULT_RECEIVER_FLUSH_LANES;
+pub use self::send_workers::{SendWorkerStats, WORKERS_PER_SOCKET};
 use anyhow::Result;
 #[cfg(test)]
 use basis_protocol::avatar_delta::build_delta;
@@ -46,7 +50,6 @@ const AVATAR_TICK_INTERVAL_MS: u64 = 4;
 const MAX_AVATAR_TICK_INTERVAL_MS: u64 = 12;
 const RECEIVER_BUILD_MIN_BATCH: usize = 4;
 const RECEIVER_FLUSH_MIN_BATCH: usize = 8;
-const MAX_RECEIVER_FLUSH_LANES: usize = 8;
 const TICK_SPIN_RESERVE_MICROS: u64 = 100;
 const MAX_SLICE_COUNT: usize = 32;
 const NO_RECEIVER_BASELINE: u64 = u64::MAX;
@@ -93,38 +96,6 @@ impl Hasher for PeerIdHasher {
 }
 
 type PeerIdMap<V> = HashMap<PeerId, V, BuildHasherDefault<PeerIdHasher>>;
-
-#[derive(Debug, Clone)]
-pub struct AvatarSyncConfig {
-    pub max_degree_of_parallelism: i32,
-    pub send_phase_budget_percent: i32,
-    pub default_interval_ms: u64,
-    pub base_multiplier: f32,
-    pub increase_rate: f32,
-    pub high_distance_sq: f32,
-    pub medium_distance_sq: f32,
-    pub low_distance_sq: f32,
-    pub enable_bundle_compression: bool,
-    pub enable_bundle_zstd: bool,
-    pub bundle_zstd_delta_bundles: bool,
-    pub bundle_zstd_level: i32,
-    pub enable_delta_compression: bool,
-    pub delta_keyframe_interval_ms: u64,
-    pub delta_keyframe_max_interval_ms: u64,
-    pub strip_additional_data_at_low_quality: bool,
-    pub bundle_min_messages: usize,
-    pub bundle_min_bytes: usize,
-    pub min_receiver_slices: usize,
-    pub max_receiver_slices: usize,
-    pub tick_budget_ms: f64,
-    pub receiver_cycle_budget_ms: f64,
-    pub spatial_cull_enabled: bool,
-    pub enable_compute_offload: bool,
-    pub compute_device: String,
-    pub compute_distance_update_interval_ticks: u64,
-    pub enable_bsr_profiling: bool,
-    pub collect_extended_metrics: bool,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PreSerializedQuality {
@@ -738,65 +709,6 @@ struct ReceiverTrackingState {
     last_distance_update_ms: Option<u64>,
     last_gpu_epoch: Option<u64>,
     last_reduction_policy: Option<ReductionPolicy>,
-}
-
-struct SpatialGrid {
-    cell_size: f32,
-    cells: HashMap<(i32, i32, i32), Vec<usize>>,
-}
-
-impl SpatialGrid {
-    fn build(
-        peer_states: &[(PeerId, Arc<PlayerAvatarState>)],
-        low_distance_sq: f32,
-    ) -> Option<Self> {
-        let cell_size = low_distance_sq.sqrt();
-        if !cell_size.is_finite() || cell_size <= f32::EPSILON {
-            return None;
-        }
-        let mut cells = HashMap::with_capacity(peer_states.len());
-        for (index, (_, state)) in peer_states.iter().enumerate() {
-            cells
-                .entry(Self::cell_for_position(state.position, cell_size))
-                .or_insert_with(Vec::new)
-                .push(index);
-        }
-        Some(Self { cell_size, cells })
-    }
-
-    fn ordered_indices(&self, position: [f32; 3], peer_count: usize) -> Vec<usize> {
-        let (cx, cy, cz) = Self::cell_for_position(position, self.cell_size);
-        let mut included = vec![false; peer_count];
-        let mut indices = Vec::new();
-        for x in (cx - 1)..=(cx + 1) {
-            for y in (cy - 1)..=(cy + 1) {
-                for z in (cz - 1)..=(cz + 1) {
-                    if let Some(cell) = self.cells.get(&(x, y, z)) {
-                        for index in cell {
-                            if *index < peer_count && !included[*index] {
-                                included[*index] = true;
-                                indices.push(*index);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for (index, seen) in included.into_iter().enumerate() {
-            if !seen {
-                indices.push(index);
-            }
-        }
-        indices
-    }
-
-    fn cell_for_position(position: [f32; 3], cell_size: f32) -> (i32, i32, i32) {
-        (
-            (position[0] / cell_size).floor() as i32,
-            (position[1] / cell_size).floor() as i32,
-            (position[2] / cell_size).floor() as i32,
-        )
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -1973,10 +1885,6 @@ pub struct AvatarSyncSystem {
     offloaded_pairs: Arc<DashMap<u64, ()>>,
     bypass_reduction_ids: Arc<DashMap<PeerId, ()>>,
     diagnostics: Option<Arc<AvatarSyncDiagnostics>>,
-    // Optional additional socket concurrency limit, independent of the build.
-    receiver_flush_lanes: usize,
-    #[cfg(target_os = "linux")]
-    sendmmsg: bool,
 }
 
 impl AvatarSyncSystem {
@@ -2011,17 +1919,6 @@ impl AvatarSyncSystem {
             offloaded_pairs: Arc::new(DashMap::new()),
             bypass_reduction_ids: Arc::new(DashMap::new()),
             diagnostics,
-            #[cfg(target_os = "linux")]
-            sendmmsg: env_bool("BASIS_AVATAR_SENDMMSG").unwrap_or(true),
-            receiver_flush_lanes: env_usize("BASIS_AVATAR_FLUSH_LANES")
-                .unwrap_or(if cfg!(windows) {
-                    6
-                } else if cfg!(target_os = "linux") {
-                    1
-                } else {
-                    0
-                })
-                .min(MAX_RECEIVER_FLUSH_LANES),
         }
     }
 
@@ -2419,7 +2316,6 @@ impl AvatarSyncSystem {
             receiver_plan.tick_period_ms,
         );
         let large_room = config.enable_bundle_compression
-            && !config.spatial_cull_enabled
             && !self.profiler.enabled()
             && (128..=4096).contains(&peer_states.len());
         // Colocated rooms share identical quality/interval tokens across receivers, so
@@ -2470,12 +2366,6 @@ impl AvatarSyncSystem {
             self.adapt_slice_count(tick_micros, config, Instant::now());
             return Ok(());
         }
-        let spatial_grid = if config.spatial_cull_enabled {
-            SpatialGrid::build(&peer_states, config.low_distance_sq)
-        } else {
-            None
-        };
-
         let build_start = Instant::now();
         // Share the census only within this immutable tick roster. Receiver builds
         // validate its epoch under the admission gate and refresh after a join/leave.
@@ -2534,7 +2424,6 @@ impl AvatarSyncSystem {
                             },
                             &peer_states,
                             Some(&sender_generations),
-                            spatial_grid.as_ref(),
                             distance_bucket.as_ref().and_then(|bucket| {
                                 bucket.row(
                                     &DistancePeer {
@@ -2591,7 +2480,6 @@ impl AvatarSyncSystem {
                             },
                             &peer_states,
                             Some(&sender_generations),
-                            spatial_grid.as_ref(),
                             distance_bucket.as_ref().and_then(|bucket| {
                                 bucket.row(
                                     &DistancePeer {
@@ -2671,18 +2559,14 @@ impl AvatarSyncSystem {
         self.profiler
             .add_phase_micros(BsrPhase::Update, build_micros);
         let flush_start = Instant::now();
-        let flush_jobs = if self.receiver_flush_lanes == 0 {
-            jobs
-        } else {
-            jobs.min(self.receiver_flush_lanes)
-        };
+        let flush_jobs = config.flush_jobs(jobs);
         let flush_result = flush_receiver_groups_parallel(
             transport.clone(),
             receiver_groups,
             self,
             flush_jobs,
             #[cfg(target_os = "linux")]
-            self.sendmmsg,
+            config.sendmmsg,
         );
         let flush_elapsed = flush_start.elapsed();
         runtime_config.workers.lock().record_phases(
@@ -2919,7 +2803,6 @@ impl AvatarSyncSystem {
         receiver_position: [f32; 3],
         bundle_wire_budget: usize,
         peer_states: &'a [(PeerId, Arc<PlayerAvatarState>)],
-        spatial_grid: Option<&SpatialGrid>,
         distance_row: Option<DistanceRow<'_>>,
         config: &AvatarSyncConfig,
         now_ms: u64,
@@ -2943,7 +2826,6 @@ impl AvatarSyncSystem {
             bundle_wire_budget,
             peer_states,
             None,
-            spatial_grid,
             distance_row,
             config,
             now_ms,
@@ -2967,7 +2849,6 @@ impl AvatarSyncSystem {
         bundle_wire_budget: usize,
         peer_states: &'a [(PeerId, Arc<PlayerAvatarState>)],
         sender_generations: Option<&[u64]>,
-        spatial_grid: Option<&SpatialGrid>,
         distance_row: Option<DistanceRow<'_>>,
         config: &AvatarSyncConfig,
         now_ms: u64,
@@ -3017,10 +2898,6 @@ impl AvatarSyncSystem {
         // Sender teardown waits on this row outside the admission lock. Its
         // incarnation check preserves replacements admitted during old teardown.
         let peer_count = peer_states.len();
-        let mut spatial_candidates: Option<Vec<usize>> = None;
-        if let Some(grid) = spatial_grid {
-            spatial_candidates = Some(grid.ordered_indices(receiver_position, peer_count));
-        }
         let initial_send_capacity = peer_count.saturating_sub(1);
         let diagnostic_active = self
             .diagnostics
@@ -3083,11 +2960,7 @@ impl AvatarSyncSystem {
         let track_cohort_active = templates.is_some()
             && scratch.cohort_epoch != 0
             && scratch.cohort_seen_sender.len() >= peer_count;
-        for offset in 0..peer_count {
-            let peer_index = match &spatial_candidates {
-                Some(indices) => indices[offset],
-                None => offset,
-            };
+        for peer_index in 0..peer_count {
             let sender_id = peer_states[peer_index].0;
             if !update_distances {
                 let sender_gen = sender_generations
@@ -3696,43 +3569,6 @@ fn select_receiver_cycle_indices(
                 })
         })
         .collect()
-}
-
-impl AvatarSyncConfig {
-    pub fn apply_env_tuning(mut self) -> Self {
-        self.min_receiver_slices = env_usize("BASIS_AVATAR_MIN_RECEIVER_SLICES")
-            .unwrap_or(self.min_receiver_slices)
-            .clamp(1, MAX_SLICE_COUNT);
-        self.max_receiver_slices = env_usize("BASIS_AVATAR_MAX_RECEIVER_SLICES")
-            .unwrap_or(self.max_receiver_slices)
-            .max(self.min_receiver_slices)
-            .min(MAX_SLICE_COUNT);
-        self.tick_budget_ms = env_f64("BASIS_AVATAR_TICK_BUDGET_MS").unwrap_or(self.tick_budget_ms);
-        self.receiver_cycle_budget_ms = env_f64("BASIS_AVATAR_RECEIVER_CYCLE_BUDGET_MS")
-            .unwrap_or(self.receiver_cycle_budget_ms);
-        self.spatial_cull_enabled =
-            env_bool("BASIS_AVATAR_SPATIAL_CULL").unwrap_or(self.spatial_cull_enabled);
-        self.enable_bsr_profiling =
-            env_bool("EnableBSRProfiling").unwrap_or(self.enable_bsr_profiling);
-        self
-    }
-}
-
-fn env_usize(name: &str) -> Option<usize> {
-    env::var(name).ok()?.parse().ok()
-}
-
-fn env_f64(name: &str) -> Option<f64> {
-    env::var(name).ok()?.parse().ok()
-}
-
-fn env_bool(name: &str) -> Option<bool> {
-    let value = env::var(name).ok()?;
-    match value.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" => Some(false),
-        _ => None,
-    }
 }
 
 // The sender indices partition into entries common to every receiver at this
@@ -5589,7 +5425,6 @@ mod tests {
                     &peers,
                     None,
                     None,
-                    None,
                     &config,
                     u64::from(step) * 1000,
                     2,
@@ -5610,7 +5445,6 @@ mod tests {
                     position,
                     1024,
                     &peers,
-                    None,
                     None,
                     None,
                     &config,
@@ -5894,7 +5728,8 @@ mod tests {
             max_receiver_slices: MAX_SLICE_COUNT,
             tick_budget_ms: DEFAULT_AVATAR_TICK_BUDGET_MS,
             receiver_cycle_budget_ms: DEFAULT_AVATAR_RECEIVER_CYCLE_BUDGET_MS,
-            spatial_cull_enabled: false,
+            receiver_flush_lanes: DEFAULT_RECEIVER_FLUSH_LANES,
+            sendmmsg: true,
             enable_compute_offload: false,
             compute_device: String::new(),
             compute_distance_update_interval_ticks: 32,
@@ -5924,7 +5759,6 @@ mod tests {
             [0.0; 3],
             AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
             peers,
-            None,
             None,
             &receiver_build_test_config(),
             1_000,
@@ -6131,7 +5965,6 @@ mod tests {
                     AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
                     &peers,
                     None,
-                    None,
                     &config,
                     1000,
                     1,
@@ -6229,7 +6062,6 @@ mod tests {
                     AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
                     &peers,
                     None,
-                    None,
                     &config,
                     1000,
                     1,
@@ -6309,7 +6141,6 @@ mod tests {
                     AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
                     &peers,
                     None,
-                    None,
                     &config,
                     1001,
                     1,
@@ -6382,7 +6213,6 @@ mod tests {
             [0.0; 3],
             AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
             &peers,
-            None,
             None,
             &config,
             1000,
@@ -6461,7 +6291,6 @@ mod tests {
             [0.0; 3],
             AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
             &peers,
-            None,
             None,
             &config,
             1000,
@@ -6545,7 +6374,6 @@ mod tests {
                 [0.0; 3],
                 AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
                 peers,
-                None,
                 None,
                 &config,
                 now_ms,
@@ -6646,7 +6474,6 @@ mod tests {
                             AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
                             &peers,
                             None,
-                            None,
                             &config,
                             now_ms,
                             plan.receiver_cycle,
@@ -6740,7 +6567,6 @@ mod tests {
                 [0.0; 3],
                 AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
                 peers,
-                None,
                 row,
                 &config,
                 now_ms,
@@ -6836,7 +6662,6 @@ mod tests {
                 [0.0; 3],
                 AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
                 &peers,
-                None,
                 None,
                 &config,
                 now_ms,
@@ -7045,7 +6870,6 @@ mod tests {
                 receiver_position,
                 AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
                 peers,
-                None,
                 None,
                 config,
                 now_ms,
@@ -7680,7 +7504,6 @@ mod tests {
                             AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
                             &peers,
                             None,
-                            None,
                             &config,
                             t + 1000,
                             plan.receiver_cycle,
@@ -8020,34 +7843,8 @@ mod tests {
     #[test]
     fn interval_byte_matches_csharp_formula() {
         let config = AvatarSyncConfig {
-            max_degree_of_parallelism: 0,
-            send_phase_budget_percent: 0,
             default_interval_ms: 50,
-            base_multiplier: 1.0,
-            increase_rate: 0.005,
-            high_distance_sq: 9.0,
-            medium_distance_sq: 100.0,
-            low_distance_sq: 400.0,
-            enable_bundle_compression: false,
-            enable_bundle_zstd: false,
-            bundle_zstd_delta_bundles: false,
-            bundle_zstd_level: -2,
-            enable_delta_compression: false,
-            delta_keyframe_interval_ms: 500,
-            delta_keyframe_max_interval_ms: 2000,
-            strip_additional_data_at_low_quality: true,
-            bundle_min_messages: 4,
-            bundle_min_bytes: 128,
-            min_receiver_slices: 1,
-            max_receiver_slices: 32,
-            tick_budget_ms: DEFAULT_AVATAR_TICK_BUDGET_MS,
-            receiver_cycle_budget_ms: DEFAULT_AVATAR_RECEIVER_CYCLE_BUDGET_MS,
-            spatial_cull_enabled: false,
-            enable_compute_offload: false,
-            compute_device: String::new(),
-            compute_distance_update_interval_ticks: 32,
-            enable_bsr_profiling: false,
-            collect_extended_metrics: false,
+            ..receiver_build_test_config()
         };
         let decision = reduction_policy(&config).decide(100.0);
         assert_eq!(decision.interval_byte, 25);
@@ -8057,34 +7854,8 @@ mod tests {
     #[test]
     fn adaptive_keyframe_interval_matches_current_csharp_rules() {
         let mut config = AvatarSyncConfig {
-            max_degree_of_parallelism: 0,
-            send_phase_budget_percent: 0,
-            default_interval_ms: 50,
-            base_multiplier: 1.0,
-            increase_rate: 0.005,
-            high_distance_sq: 9.0,
-            medium_distance_sq: 100.0,
-            low_distance_sq: 400.0,
-            enable_bundle_compression: false,
-            enable_bundle_zstd: false,
-            bundle_zstd_delta_bundles: false,
-            bundle_zstd_level: -2,
             enable_delta_compression: true,
-            delta_keyframe_interval_ms: 500,
-            delta_keyframe_max_interval_ms: 2000,
-            strip_additional_data_at_low_quality: true,
-            bundle_min_messages: 4,
-            bundle_min_bytes: 128,
-            min_receiver_slices: 1,
-            max_receiver_slices: 32,
-            tick_budget_ms: DEFAULT_AVATAR_TICK_BUDGET_MS,
-            receiver_cycle_budget_ms: DEFAULT_AVATAR_RECEIVER_CYCLE_BUDGET_MS,
-            spatial_cull_enabled: false,
-            enable_compute_offload: false,
-            compute_device: String::new(),
-            compute_distance_update_interval_ticks: 32,
-            enable_bsr_profiling: false,
-            collect_extended_metrics: false,
+            ..receiver_build_test_config()
         };
         assert_eq!(effective_keyframe_interval_ms(&config, 0), 500);
         assert_eq!(effective_keyframe_interval_ms(&config, 1), 1000);
@@ -8320,34 +8091,10 @@ mod tests {
     fn slicing_adapts_from_cycle_wall_time_with_hysteresis() {
         let finished_at = Instant::now();
         let config = AvatarSyncConfig {
-            max_degree_of_parallelism: 0,
-            send_phase_budget_percent: 0,
             default_interval_ms: 50,
-            base_multiplier: 1.0,
-            increase_rate: 0.005,
-            high_distance_sq: 9.0,
-            medium_distance_sq: 100.0,
-            low_distance_sq: 400.0,
-            enable_bundle_compression: false,
-            enable_bundle_zstd: false,
-            bundle_zstd_delta_bundles: false,
-            bundle_zstd_level: -2,
-            enable_delta_compression: false,
-            delta_keyframe_interval_ms: 500,
-            delta_keyframe_max_interval_ms: 2000,
-            strip_additional_data_at_low_quality: true,
-            bundle_min_messages: 4,
-            bundle_min_bytes: 128,
-            min_receiver_slices: 1,
-            max_receiver_slices: 32,
             tick_budget_ms: 3.0,
             receiver_cycle_budget_ms: 180.0,
-            spatial_cull_enabled: false,
-            enable_compute_offload: false,
-            compute_device: String::new(),
-            compute_distance_update_interval_ticks: 32,
-            enable_bsr_profiling: false,
-            collect_extended_metrics: false,
+            ..receiver_build_test_config()
         };
         let system = AvatarSyncSystem::new(config.clone());
 

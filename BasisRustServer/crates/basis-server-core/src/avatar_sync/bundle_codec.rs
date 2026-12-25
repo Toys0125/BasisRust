@@ -1,4 +1,4 @@
-use super::{send_workers::SendWorkers, AvatarSyncConfig, AVATAR_BUNDLE_WIRE_BUDGET_BYTES};
+use super::{AvatarSyncConfig, AVATAR_BUNDLE_WIRE_BUDGET_BYTES};
 use anyhow::Result;
 use basis_protocol::avatar::{
     try_encode_avatar_bundle_slices_with_compression, AvatarBundleCompression, AvatarBundleSlice,
@@ -11,63 +11,6 @@ use std::{
     },
     time::Instant,
 };
-
-// Snapshot configuration and its controllers together. An in-flight tick
-// cannot feed stale measurements into a newly configured controller.
-#[derive(Debug, Clone)]
-pub(super) struct AvatarRuntimeConfig {
-    pub(super) settings: AvatarSyncConfig,
-    pub(super) workers: Arc<parking_lot::Mutex<SendWorkers>>,
-    advisor: Arc<AdaptiveBundleCodec>,
-}
-
-impl AvatarRuntimeConfig {
-    fn workers(settings: &AvatarSyncConfig) -> Arc<parking_lot::Mutex<SendWorkers>> {
-        Arc::new(parking_lot::Mutex::new(SendWorkers::new(
-            settings.max_degree_of_parallelism,
-            settings.send_phase_budget_percent,
-        )))
-    }
-
-    pub(super) fn new(settings: AvatarSyncConfig) -> Self {
-        Self {
-            workers: Self::workers(&settings),
-            settings,
-            advisor: Arc::default(),
-        }
-    }
-
-    pub(super) fn replace(&mut self, settings: AvatarSyncConfig) {
-        let old = &self.settings;
-        if old.max_degree_of_parallelism != settings.max_degree_of_parallelism
-            || old.send_phase_budget_percent != settings.send_phase_budget_percent
-        {
-            self.workers = Self::workers(&settings);
-        }
-        if old.enable_bundle_zstd != settings.enable_bundle_zstd
-            || old.bundle_zstd_level != settings.bundle_zstd_level
-            || old.bundle_zstd_delta_bundles != settings.bundle_zstd_delta_bundles
-            || old.enable_bundle_compression != settings.enable_bundle_compression
-            || old.enable_delta_compression != settings.enable_delta_compression
-            || old.spatial_cull_enabled != settings.spatial_cull_enabled
-        {
-            self.advisor = Arc::default();
-        }
-        self.settings = settings;
-    }
-
-    pub(super) fn codec_for_tick(&self, large_room: bool) -> TickBundleCodec {
-        if !large_room || !self.settings.enable_bundle_zstd {
-            return TickBundleCodec::default();
-        }
-        let (prefer_zstd, ticket) = self.advisor.begin_tick();
-        TickBundleCodec {
-            prefer_zstd,
-            sample_owner: ticket.then(|| self.advisor.clone()),
-            sample_ticket: AtomicBool::new(ticket),
-        }
-    }
-}
 
 pub(super) struct TickBundleCodec {
     prefer_zstd: bool,
@@ -192,7 +135,7 @@ struct CodecSampleWindow {
 }
 
 #[derive(Debug)]
-struct AdaptiveBundleCodec {
+pub(super) struct AdaptiveBundleCodec {
     ticks: AtomicU64,
     prefer_zstd: AtomicBool,
     samples: parking_lot::Mutex<CodecSampleWindow>,
@@ -209,6 +152,15 @@ impl Default for AdaptiveBundleCodec {
 }
 
 impl AdaptiveBundleCodec {
+    pub(super) fn for_tick(self: &Arc<Self>) -> TickBundleCodec {
+        let (prefer_zstd, ticket) = self.begin_tick();
+        TickBundleCodec {
+            prefer_zstd,
+            sample_owner: ticket.then(|| Arc::clone(self)),
+            sample_ticket: AtomicBool::new(ticket),
+        }
+    }
+
     fn begin_tick(&self) -> (bool, bool) {
         let tick = self.ticks.fetch_add(1, Ordering::Relaxed);
         (
@@ -263,10 +215,11 @@ fn codec_sample_is_bounded(slices: &[AvatarBundleSlice<'_>]) -> bool {
 mod tests {
     use super::{
         codec_sample_fits_wire_budget, codec_sample_is_bounded, AdaptiveBundleCodec,
-        AvatarRuntimeConfig, CODEC_SAMPLE_DECISIONS,
+        CODEC_SAMPLE_DECISIONS,
     };
     use crate::avatar_sync::{
-        tests::receiver_build_test_config, AvatarSyncSystem, AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
+        tests::receiver_build_test_config, AvatarRuntimeConfig, AvatarSyncSystem,
+        AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
     };
     use basis_protocol::{
         avatar::{AvatarBundleCompression, AvatarBundleSlice},
