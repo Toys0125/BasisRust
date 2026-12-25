@@ -625,6 +625,54 @@ async fn offloaded_recipient_hears_announcements_on_both_ingress_paths() {
 }
 
 #[tokio::test]
+async fn realtime_delta_requests_a_keyframe_and_charges_each_upload_once() {
+    let (state, _shutdown, _) = super::tests::test_server(false).await;
+    let mut client = Client::connect(&state, "delta-sender").await;
+    state.statistics.set_enabled(true);
+    let before = state.statistics.snapshot();
+    let uploads = state.upload_budget_snapshot();
+    let quality = BitQuality::High;
+    let mut full = vec![0; 1 + quality.payload_len()];
+    full[0] = 42;
+    let mut delta = vec![quality as u8, 43, full[0]];
+    delta.extend(
+        basis_protocol::avatar_delta::build_delta(&full[1..], &full[1..], quality).unwrap(),
+    );
+
+    client.send(channels::DELTA_AVATAR, &delta, false).await;
+    let request = client.receive(|c, _| c == channels::DELTA_AVATAR).await;
+    assert_eq!(request, [channels::DELTA_CONTROL_UPLINK_KEYFRAME_REQUEST]);
+
+    // Each arrival wakes an idle worker. Wait for the keyframe before retrying
+    // the delta, so the test does not depend on UDP arrival order.
+    for (expected, channel, bytes) in [
+        (1, channels::PLAYER_AVATAR_HIGH, &full),
+        (2, channels::DELTA_AVATAR, &delta),
+    ] {
+        client.send(channel, bytes, false).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.statistics.snapshot().avatar_processed < before.avatar_processed + expected
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let stats = state.statistics.snapshot();
+    assert_eq!(stats.avatar_received - before.avatar_received, 3);
+    assert_eq!(stats.avatar_rejected - before.avatar_rejected, 1);
+    assert_eq!(stats.protocol_errors, before.protocol_errors);
+    let after = state.upload_budget_snapshot();
+    assert_eq!(after.accepted_messages - uploads.accepted_messages, 3);
+    assert_eq!(
+        after.accepted_bytes - uploads.accepted_bytes,
+        (full.len() + 2 * delta.len()) as u64
+    );
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn voice_continues_while_avatar_input_is_blocked() {
     let (state, shutdown, _) = super::tests::test_server(false).await;
     let mut sender = Client::connect(&state, "voice-sender").await;
@@ -779,9 +827,6 @@ async fn ownership_get_and_remove_use_authenticated_peer_identity() {
         channels::REMOVE_CURRENT_OWNER_REQUEST,
         DeliveryMethod::ReliableOrdered,
         Bytes::copy_from_slice(request.as_slice()),
-        false,
-        false,
-        false,
     )
     .await
     .unwrap();
@@ -864,9 +909,6 @@ async fn p2p_requests_reject_a_closing_target_before_metadata_cleanup() {
         channels::P2P,
         DeliveryMethod::ReliableOrdered,
         Bytes::copy_from_slice(writer.as_slice()),
-        false,
-        false,
-        false,
     )
     .await
     .unwrap();
@@ -1231,9 +1273,6 @@ async fn active_old_control_lease_delays_cleanup_and_id_reuse() {
             channel,
             delivery,
             payload,
-            false,
-            false,
-            false,
         )
         .await
         .unwrap();

@@ -384,9 +384,6 @@ mod tests {
             channels::SCENE,
             DeliveryMethod::Unreliable,
             payload.clone(),
-            true,
-            false,
-            false,
         )
         .await
         .unwrap();
@@ -400,9 +397,6 @@ mod tests {
             channels::SCENE,
             DeliveryMethod::Unreliable,
             payload.clone(),
-            true,
-            false,
-            false,
         )
         .await
         .unwrap();
@@ -413,9 +407,6 @@ mod tests {
             channels::SCENE,
             DeliveryMethod::Unreliable,
             payload,
-            true,
-            false,
-            false,
         )
         .await
         .unwrap();
@@ -456,9 +447,6 @@ mod tests {
             channels::SCENE,
             DeliveryMethod::ReliableOrdered,
             image_payload,
-            true,
-            false,
-            false,
         )
         .await
         .unwrap();
@@ -488,19 +476,13 @@ mod tests {
             .upload_budget
             .admit(&bucket, pose.len(), DeliveryMethod::Unreliable));
         let before = server.upload_budget_snapshot().accepted_bytes;
-        handle_message(
+        assert!(ingest_avatar(
             &server,
             0,
             None,
             channels::PLAYER_AVATAR_HIGH,
-            DeliveryMethod::Unreliable,
-            pose,
-            false,
-            true,
-            true,
-        )
-        .await
-        .unwrap();
+            &pose
+        ));
         assert_eq!(server.upload_budget_snapshot().accepted_bytes, before);
         server.shutdown().await.unwrap();
     }
@@ -563,9 +545,6 @@ mod tests {
             channels::SERVER_BOUND,
             DeliveryMethod::ReliableOrdered,
             Bytes::from_static(b"excess"),
-            true,
-            false,
-            false,
         )
         .await
         .unwrap();
@@ -694,19 +673,9 @@ mod tests {
             assert_eq!(event.3, DeliveryMethod::ReliableOrdered);
             assert_eq!(event.4.len(), payload.len());
             assert!(event.4.iter().all(|byte| *byte == 7));
-            handle_message(
-                server,
-                event.0,
-                Some(&event.1),
-                event.2,
-                event.3,
-                event.4,
-                false,
-                false,
-                false,
-            )
-            .await
-            .unwrap();
+            handle_message(server, event.0, Some(&event.1), event.2, event.3, event.4)
+                .await
+                .unwrap();
         }
 
         send_and_handle(

@@ -28,7 +28,6 @@ struct Input {
     session: PeerSession,
     voice_recipients: Option<Arc<Vec<PeerSession>>>,
     channel: u8,
-    delivery: DeliveryMethod,
     payload: Bytes,
     received: Instant,
     arrival_order: u64,
@@ -201,10 +200,94 @@ fn dense_voice_enabled(transport: &TransportHandle) -> bool {
     cfg!(target_os = "linux") && transport.compact_merge_send()
 }
 
-pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> {
+#[derive(Default)]
+struct AvatarQueue {
+    pending: HashMap<PeerId, AvatarPending>,
+    next_order: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Workers {
+    threads: Mutex<Vec<thread::JoinHandle<()>>>,
+    avatars: Mutex<AvatarQueue>,
+    avatar_ready: parking_lot::Condvar,
+}
+
+impl Workers {
+    fn push_avatar(&self, peer: PeerId, mut input: Input) -> (u64, u64) {
+        let mut queue = self.avatars.lock();
+        let was_empty = queue.pending.is_empty();
+        // Order simultaneous arrivals under the same lock that publishes them.
+        input.arrival_order = queue.next_order;
+        queue.next_order = queue.next_order.wrapping_add(1);
+        let counts = queue.pending.entry(peer).or_default().push(input);
+        drop(queue);
+        if was_empty {
+            self.avatar_ready.notify_one();
+        }
+        counts
+    }
+
+    pub(super) fn wake_shutdown(&self) {
+        // Synchronize with the worker's last check before parking.
+        let _queue = self.avatars.lock();
+        self.avatar_ready.notify_one();
+    }
+
+    pub(super) fn take_threads(&self) -> Vec<thread::JoinHandle<()>> {
+        std::mem::take(&mut *self.threads.lock())
+    }
+}
+
+fn avatar_loop(state: &ServerState) {
+    let workers = &state.realtime;
+    let mut batch = HashMap::new();
+    loop {
+        state.avatar_sync.poll_memory_reclaim();
+        {
+            let mut queue = workers.avatars.lock();
+            if queue.pending.is_empty() && !state.shutdown.load(Ordering::Acquire) {
+                // Idle allocation owners still need to poll for memory reclamation.
+                workers
+                    .avatar_ready
+                    .wait_for(&mut queue, Duration::from_millis(50));
+            }
+            if state.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            std::mem::swap(&mut batch, &mut queue.pending);
+        }
+        for (peer, pending) in batch.drain() {
+            for input in pending.into_inputs() {
+                let counter = if ingest_queued_avatar(state, peer, &input) {
+                    &state.statistics.avatar_processed
+                } else {
+                    &state.statistics.avatar_rejected
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn ingest_queued_avatar(state: &ServerState, peer: PeerId, input: &Input) -> bool {
+    let Some(_lease) = input.session.try_read_lease() else {
+        return false;
+    };
+    state.transport.is_current_session(&input.session)
+        && state.authenticated_peers.contains_key(&peer)
+        && state.avatar_sync.is_player_registered(peer)
+        && ingest_avatar(
+            state,
+            peer,
+            Some(&input.session),
+            input.channel,
+            &input.payload,
+        )
+}
+
+pub(super) fn start(state: &ServerState) -> Result<()> {
     let voice = Arc::new(VoiceInbox::default());
-    let avatars = Arc::new(Mutex::new(HashMap::<PeerId, AvatarPending>::new()));
-    let avatar_wake = Arc::new(parking_lot::Condvar::new());
     let logical_processors = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -217,109 +300,41 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
     let lanes = (0..lane_count)
         .map(|_| Arc::new(SendLane::default()))
         .collect::<Vec<_>>();
-    let mut threads = Vec::new();
-    // Retain partially started threads in the lifecycle owner if a later spawn fails.
-    let started = (|| -> Result<()> {
-        for (index, lane) in lanes.iter().enumerate() {
-            let lane = lane.clone();
-            let state = state.clone();
-            let sender = state.transport.dedicated_unreliable_sender()?;
-            threads.push(
-                thread::Builder::new()
-                    .name(format!("BSR-VoiceSend-{index}"))
-                    .spawn(move || {
-                        send_loop(&state, &sender, &lane, index);
-                    })?,
-            );
-        }
-        let coordinator_state = state.clone();
-        let coordinator_voice = voice.clone();
+    // Register each handle immediately so shutdown can join a partial start.
+    let mut threads = state.realtime.threads.lock();
+    for (index, lane) in lanes.iter().enumerate() {
+        let lane = lane.clone();
+        let state = state.clone();
+        let sender = state.transport.dedicated_unreliable_sender()?;
         threads.push(
             thread::Builder::new()
-                .name("BSR-VoiceBatch".into())
+                .name(format!("BSR-VoiceSend-{index}"))
                 .spawn(move || {
-                    voice_loop(&coordinator_state, &coordinator_voice, &lanes);
+                    send_loop(&state, &sender, &lane, index);
                 })?,
         );
-        let avatar_state = state.clone();
-        let avatar_input = avatars.clone();
-        let avatar_input_wake = avatar_wake.clone();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        threads.push(
-            thread::Builder::new()
-                .name("BSR-AvatarInput".into())
-                .spawn(move || {
-                    let mut batch = HashMap::new();
-                    while !avatar_state.shutdown.load(Ordering::Relaxed) {
-                        avatar_state.avatar_sync.poll_memory_reclaim();
-                        {
-                            let mut pending = avatar_input.lock();
-                            if pending.is_empty() {
-                                avatar_input_wake.wait_for(&mut pending, Duration::from_millis(50));
-                            }
-                            std::mem::swap(&mut batch, &mut *pending);
-                        }
-                        if batch.is_empty() {
-                            continue;
-                        }
-                        for (peer, pending) in batch.drain() {
-                            for input in pending.into_inputs() {
-                                let Some(_lease) = input.session.try_read_lease() else {
-                                    avatar_state
-                                        .statistics
-                                        .avatar_rejected
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    continue;
-                                };
-                                if !avatar_state.transport.is_current_session(&input.session)
-                                    || !avatar_state.authenticated_peers.contains_key(&peer)
-                                {
-                                    avatar_state
-                                        .statistics
-                                        .avatar_rejected
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    continue;
-                                }
-                                if let Err(error) = runtime.block_on(handle_message(
-                                    &avatar_state,
-                                    peer,
-                                    Some(&input.session),
-                                    input.channel,
-                                    input.delivery,
-                                    input.payload,
-                                    false,
-                                    true,
-                                    true,
-                                )) {
-                                    // Handled avatar rejections return Ok; only
-                                    // failures escaping processing reach this path.
-                                    avatar_state
-                                        .statistics
-                                        .avatar_rejected
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    warn!("avatar input failed: {error:#}");
-                                }
-                            }
-                        }
-                        // Batch brief arrival bursts rather than futex-waking on every datagram.
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                })?,
-        );
-        Ok(())
-    })();
-    if let Err(error) = started {
-        state.realtime_threads.lock().extend(threads);
-        return Err(error);
     }
+    let coordinator_state = state.clone();
+    let coordinator_voice = voice.clone();
+    threads.push(
+        thread::Builder::new()
+            .name("BSR-VoiceBatch".into())
+            .spawn(move || {
+                voice_loop(&coordinator_state, &coordinator_voice, &lanes);
+            })?,
+    );
+    let avatar_state = state.clone();
+    threads.push(
+        thread::Builder::new()
+            .name("BSR-AvatarInput".into())
+            .spawn(move || avatar_loop(&avatar_state))?,
+    );
+    drop(threads);
+    let workers = state.realtime.clone();
     let authenticated = state.authenticated_peers.clone();
     let configured_voice = state.voice_recipient_sessions.clone();
     let statistics = state.statistics.clone();
     let upload_budget = state.upload_budget.clone();
-    let next_arrival_order = Arc::new(AtomicU64::new(0));
-    let input_arrival_order = Arc::clone(&next_arrival_order);
     state
         .transport
         .set_realtime_handler(Some(Arc::new(move |event, session| {
@@ -381,7 +396,6 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
                 session,
                 voice_recipients,
                 channel: *channel,
-                delivery: *delivery,
                 payload: payload.clone(),
                 received: Instant::now(),
                 arrival_order: 0,
@@ -389,15 +403,7 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
             if is_voice {
                 voice.push(*peer, input);
             } else {
-                let mut avatars = avatars.lock();
-                let was_empty = avatars.is_empty();
-                let mut input = input;
-                input.arrival_order = input_arrival_order.fetch_add(1, Ordering::Relaxed);
-                let (coalesced, rejected) = avatars.entry(*peer).or_default().push(input);
-                drop(avatars);
-                if was_empty {
-                    avatar_wake.notify_one();
-                }
+                let (coalesced, rejected) = workers.push_avatar(*peer, input);
                 statistics
                     .avatar_coalesced
                     .fetch_add(coalesced, Ordering::Relaxed);
@@ -408,7 +414,7 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
             true
         })));
     info!("realtime processing: dedicated voice batch thread, {lane_count} voice send threads, avatar input thread");
-    Ok(threads)
+    Ok(())
 }
 
 fn is_avatar_input(event: &ServerEvent) -> bool {
@@ -453,9 +459,6 @@ fn voice_loop(state: &ServerState, inbox: &VoiceInbox, lanes: &[Arc<SendLane>]) 
             // VoiceInbox clears old frames on a connection change. Validate the
             // sender once per kind and compare each capture to the same snapshot.
             for shout in [false, true] {
-                if !voice_sender_is_current(state, peer, &inputs[0].session, shout) {
-                    continue;
-                }
                 let configured = if shout {
                     None
                 } else {
@@ -475,6 +478,9 @@ fn voice_loop(state: &ServerState, inbox: &VoiceInbox, lanes: &[Arc<SendLane>]) 
                 let Some(first) = selected.first() else {
                     continue;
                 };
+                if !voice_sender_is_current(state, peer, &first.session, shout) {
+                    continue;
+                }
                 let mut targets = vec![Vec::new(); lanes.len()];
                 let mut add = |id: PeerId| {
                     if id != peer {
@@ -918,7 +924,6 @@ mod tests {
             session: session.clone(),
             voice_recipients: None,
             channel,
-            delivery: DeliveryMethod::Unreliable,
             payload: Bytes::from(vec![sequence, 0, 0]),
             received,
             arrival_order: sequence as u64,

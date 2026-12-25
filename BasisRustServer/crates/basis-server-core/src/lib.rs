@@ -525,7 +525,7 @@ pub struct ServerState {
     workers: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     disconnect_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     identity_timer_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
-    realtime_threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    realtime: Arc<realtime::Workers>,
 }
 
 fn avatar_sync_config(config: &ServerConfig) -> AvatarSyncConfig {
@@ -756,7 +756,7 @@ impl ServerState {
             workers: Arc::new(Mutex::new(Vec::new())),
             disconnect_tasks: Arc::new(Mutex::new(Vec::new())),
             identity_timer_tasks: Arc::new(Mutex::new(Vec::new())),
-            realtime_threads: Arc::new(Mutex::new(Vec::new())),
+            realtime: Arc::default(),
         };
         state.scene_relay = match scene_relay::SceneRelay::from_env(
             &state.transport,
@@ -783,12 +783,9 @@ impl ServerState {
             }
         };
         *state.tick_thread.lock() = Some(tick_thread);
-        match realtime::start(&state) {
-            Ok(threads) => *state.realtime_threads.lock() = threads,
-            Err(error) => {
-                state.shutdown().await?;
-                return Err(error.context("starting realtime threads"));
-            }
+        if let Err(error) = realtime::start(&state) {
+            state.shutdown().await?;
+            return Err(error.context("starting realtime threads"));
         }
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         state.workers.lock().extend([
@@ -1058,6 +1055,7 @@ impl ServerState {
             return Ok(());
         }
         self.transport.shutdown();
+        self.realtime.wake_shutdown();
         // Save before waiting on any worker: native work or an in-flight handler
         // may never return. The console bounds this entire lifecycle, including
         // synchronous persistence and runtime teardown, with a watchdog.
@@ -1142,7 +1140,7 @@ impl ServerState {
             error!("final shutdown persistence failed: {err:#}");
         }
         let tick_thread = self.tick_thread.lock().take();
-        let realtime_threads = std::mem::take(&mut *self.realtime_threads.lock());
+        let realtime_threads = self.realtime.take_threads();
         let realtime_result = tokio::task::spawn_blocking(move || {
             let mut failed = false;
             for thread in realtime_threads {
@@ -2314,18 +2312,7 @@ async fn handle_event(state: &ServerState, event: ServerEvent) -> Result<()> {
             if !state.transport.is_current_session(&session) {
                 return Ok(());
             }
-            handle_message(
-                state,
-                peer,
-                Some(&session),
-                channel,
-                delivery,
-                payload,
-                true,
-                false,
-                false,
-            )
-            .await
+            handle_message(state, peer, Some(&session), channel, delivery, payload).await
         }
         ServerEvent::UnconnectedRequest {
             remote_addr, nonce, ..
@@ -3265,17 +3252,60 @@ fn capture_uplink_delta_baseline(state: &ServerState, peer: PeerId, payload: &[u
         });
 }
 
-async fn send_uplink_keyframe_request(state: &ServerState, peer: PeerId) -> Result<()> {
+/// Both ingress paths have already admitted this upload. The realtime worker
+/// accounts for its outcome separately from async control and reliable traffic.
+fn ingest_avatar(
+    state: &ServerState,
+    peer: PeerId,
+    session: Option<&PeerSession>,
+    channel: u8,
+    payload: &[u8],
+) -> bool {
+    let result = if channel == channels::DELTA_AVATAR {
+        ingest_avatar_delta(state, peer, session, payload)
+    } else {
+        ingest_avatar_frame(state, peer, channel, payload)
+    };
+    result.unwrap_or_else(|err| {
+        state
+            .statistics
+            .protocol_errors
+            .fetch_add(1, Ordering::Relaxed);
+        warn!("invalid avatar update from peer {peer} on channel {channel}: {err}");
+        false
+    })
+}
+
+fn ingest_avatar_frame(
+    state: &ServerState,
+    peer: PeerId,
+    channel: u8,
+    payload: &[u8],
+) -> Result<bool> {
+    if payload.is_empty() {
+        return Ok(false);
+    }
+    let quality = match channels::quality_from_channel(channel) {
+        0 => BitQuality::VeryLow,
+        1 => BitQuality::Low,
+        2 => BitQuality::Medium,
+        _ => BitQuality::High,
+    };
+    let (channel, payload) = if channels::channel_has_additional_data(channel)
+        && state.global_state.read().additional_avatar_data_lock
+    {
+        let end = (1 + quality.payload_len()).min(payload.len());
+        (channel - 1, &payload[..end])
+    } else {
+        (channel, payload)
+    };
     state
-        .transport
-        .send(
-            peer,
-            channels::DELTA_AVATAR,
-            DeliveryMethod::ReliableOrdered,
-            &[channels::DELTA_CONTROL_UPLINK_KEYFRAME_REQUEST],
-        )
-        .await?;
-    Ok(())
+        .avatar_sync
+        .upsert_from_channel_payload(peer, channel, payload)?;
+    if quality == BitQuality::High {
+        capture_uplink_delta_baseline(state, peer, payload);
+    }
+    Ok(true)
 }
 
 thread_local! {
@@ -3298,9 +3328,10 @@ fn with_uplink_delta_scratch<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
     })
 }
 
-async fn handle_uplink_avatar_delta(
+fn ingest_avatar_delta(
     state: &ServerState,
     peer: PeerId,
+    session: Option<&PeerSession>,
     payload: &[u8],
 ) -> Result<bool> {
     if payload.is_empty() {
@@ -3385,12 +3416,21 @@ async fn handle_uplink_avatar_delta(
         }
     };
     if should_nack {
-        send_uplink_keyframe_request(state, peer).await?;
+        if let Some(session) = session {
+            // Queue directly on the captured connection after releasing the baseline guard.
+            anyhow::ensure!(
+                state.transport.queue_reliable_ordered_session(
+                    session,
+                    channels::DELTA_AVATAR,
+                    &[channels::DELTA_CONTROL_UPLINK_KEYFRAME_REQUEST],
+                ),
+                "failed to queue uplink keyframe request"
+            );
+        }
     }
     Ok(false)
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Dispatch a client protocol message, applying channel-specific authorization
 /// before invoking player storage or other application services.
 async fn handle_message(
@@ -3400,38 +3440,20 @@ async fn handle_message(
     channel: u8,
     delivery: DeliveryMethod,
     payload: Bytes,
-    count_inbound: bool,
-    count_avatar: bool,
-    upload_admitted: bool,
 ) -> Result<()> {
-    if count_inbound {
-        state
-            .statistics
-            .inbound_packets
-            .fetch_add(1, Ordering::Relaxed);
-    }
+    state
+        .statistics
+        .inbound_packets
+        .fetch_add(1, Ordering::Relaxed);
     if channel != channels::AUTH_IDENTITY && !state.authenticated_peers.contains_key(&peer) {
-        if count_avatar {
-            state
-                .statistics
-                .avatar_rejected
-                .fetch_add(1, Ordering::Relaxed);
-        }
         return Ok(());
     }
-    if (channels::PLAYER_AVATAR_QUALITY_CHANNELS.contains(&channel)
-        || channel == channels::DELTA_AVATAR)
-        && !state.avatar_sync.is_player_registered(peer)
-    {
-        if count_avatar {
-            state
-                .statistics
-                .avatar_rejected
-                .fetch_add(1, Ordering::Relaxed);
-        }
+    let is_avatar = channels::PLAYER_AVATAR_QUALITY_CHANNELS.contains(&channel)
+        || channel == channels::DELTA_AVATAR;
+    if is_avatar && !state.avatar_sync.is_player_registered(peer) {
         return Ok(());
     }
-    if !upload_admitted && upload_budget::is_data(channel, &payload) {
+    if upload_budget::is_data(channel, &payload) {
         let image = matches!(channel, channels::SCENE | channels::DIRECT_SCENE_SERVER)
             && is_image_scene_upload(state, &payload);
         if image {
@@ -3457,6 +3479,10 @@ async fn handle_message(
             }
             return Ok(());
         }
+    }
+    if is_avatar {
+        ingest_avatar(state, peer, session, channel, &payload);
+        return Ok(());
     }
     match channel {
         channels::AUTH_IDENTITY => {
@@ -3498,112 +3524,6 @@ async fn handle_message(
                 finalize_accept(state, session, pending.ready, true).await?;
             }
         }
-        channels::PLAYER_AVATAR_VERY_LOW
-        | channels::PLAYER_AVATAR_VERY_LOW_ADDITIONAL
-        | channels::PLAYER_AVATAR_LOW
-        | channels::PLAYER_AVATAR_LOW_ADDITIONAL
-        | channels::PLAYER_AVATAR_MEDIUM
-        | channels::PLAYER_AVATAR_MEDIUM_ADDITIONAL
-        | channels::PLAYER_AVATAR_HIGH
-        | channels::PLAYER_AVATAR_HIGH_ADDITIONAL
-        | channels::PLAYER_AVATAR_VERY_LOW_LARGE
-        | channels::PLAYER_AVATAR_VERY_LOW_ADDITIONAL_LARGE
-        | channels::PLAYER_AVATAR_LOW_LARGE
-        | channels::PLAYER_AVATAR_LOW_ADDITIONAL_LARGE
-        | channels::PLAYER_AVATAR_MEDIUM_LARGE
-        | channels::PLAYER_AVATAR_MEDIUM_ADDITIONAL_LARGE
-        | channels::PLAYER_AVATAR_HIGH_LARGE
-        | channels::PLAYER_AVATAR_HIGH_ADDITIONAL_LARGE => {
-            let strip_additional = state.global_state.read().additional_avatar_data_lock
-                && channels::channel_has_additional_data(channel);
-            let ingest_channel = if strip_additional {
-                channel - 1
-            } else {
-                channel
-            };
-            let quality = match channels::quality_from_channel(channel) {
-                0 => BitQuality::VeryLow,
-                1 => BitQuality::Low,
-                2 => BitQuality::Medium,
-                _ => BitQuality::High,
-            };
-            let ingest_payload = if strip_additional {
-                let end = (1 + quality.payload_len()).min(payload.len());
-                &payload[..end]
-            } else {
-                payload.as_ref()
-            };
-            if ingest_payload.is_empty() {
-                if count_avatar {
-                    state
-                        .statistics
-                        .avatar_rejected
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                return Ok(());
-            }
-            match state.avatar_sync.upsert_from_channel_payload(
-                peer,
-                ingest_channel,
-                ingest_payload,
-            ) {
-                Ok(()) => {
-                    if quality == BitQuality::High {
-                        capture_uplink_delta_baseline(state, peer, ingest_payload);
-                    }
-                    if count_avatar {
-                        state
-                            .statistics
-                            .avatar_processed
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                Err(err) => {
-                    state
-                        .statistics
-                        .protocol_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    if count_avatar {
-                        state
-                            .statistics
-                            .avatar_rejected
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    warn!("invalid avatar update from peer {peer}: {err}");
-                }
-            }
-        }
-        channels::DELTA_AVATAR => match handle_uplink_avatar_delta(state, peer, &payload).await {
-            Ok(true) => {
-                if count_avatar {
-                    state
-                        .statistics
-                        .avatar_processed
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            Ok(false) => {
-                if count_avatar {
-                    state
-                        .statistics
-                        .avatar_rejected
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            Err(err) => {
-                state
-                    .statistics
-                    .protocol_errors
-                    .fetch_add(1, Ordering::Relaxed);
-                if count_avatar {
-                    state
-                        .statistics
-                        .avatar_rejected
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                warn!("invalid avatar delta from peer {peer}: {err}");
-            }
-        },
         channels::CHAT => {
             if admin_runtime::is_text_muted(state, peer) {
                 return Ok(());

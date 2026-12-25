@@ -371,9 +371,6 @@ async fn upload_exemption_requires_reserved_namespace_and_valid_image_framing() 
         channels::SCENE,
         DeliveryMethod::ReliableOrdered,
         Bytes::from(ordinary),
-        false,
-        false,
-        false,
     )
     .await
     .unwrap();
@@ -385,9 +382,6 @@ async fn upload_exemption_requires_reserved_namespace_and_valid_image_framing() 
         channels::SCENE,
         DeliveryMethod::ReliableOrdered,
         Bytes::from(malformed_image),
-        false,
-        false,
-        false,
     )
     .await
     .unwrap();
@@ -399,9 +393,6 @@ async fn upload_exemption_requires_reserved_namespace_and_valid_image_framing() 
         channels::SCENE,
         DeliveryMethod::ReliableOrdered,
         Bytes::from(valid_image),
-        false,
-        false,
-        false,
     )
     .await
     .unwrap();
