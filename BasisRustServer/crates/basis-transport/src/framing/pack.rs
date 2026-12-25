@@ -246,6 +246,14 @@ thread_local! {
         const { RefCell::new((Packer::new(), Vec::new())) };
 }
 
+pub(crate) fn clear_current_thread_scratch() {
+    UNRELIABLE_SEND_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            *scratch = (Packer::new(), Vec::new());
+        }
+    });
+}
+
 fn with_unreliable_send_scratch<R>(f: impl FnOnce(&mut Packer, &mut Vec<u8>) -> R) -> R {
     const MAX_RETAINED_SCRATCH_CAP: usize = 16 * 1024;
     UNRELIABLE_SEND_SCRATCH.with(|cell| {
@@ -343,4 +351,25 @@ pub(crate) fn build_compact_merged_datagrams(
     packets: Vec<Vec<u8>>,
 ) -> Vec<Vec<u8>> {
     build_send_datagrams(connection_number, mtu, true, packets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reclaim_releases_both_scratch_buffers_between_batches() {
+        with_unreliable_send_scratch(|packer, single| {
+            packer.current.reserve(1024);
+            single.reserve(1024);
+            // A nested callback cannot invalidate the in-use buffers.
+            crate::clear_current_thread_send_scratch();
+            assert!(single.capacity() >= 1024);
+        });
+        crate::clear_current_thread_send_scratch();
+        with_unreliable_send_scratch(|packer, single| {
+            assert_eq!(packer.current.capacity(), 0);
+            assert_eq!(single.capacity(), 0);
+        });
+    }
 }

@@ -20,9 +20,12 @@ pub use wire::{
     LITENETLIB_FRAGMENT_HEADER_SIZE, LITENETLIB_INITIAL_MTU, MAX_SEQUENCE,
     RELIABLE_FRAGMENT_PAYLOAD_SIZE,
 };
-mod datagram_batch;
 #[cfg(target_os = "linux")]
-mod multi_send;
+mod linux_udp;
+#[cfg(target_os = "linux")]
+use linux_udp::send_raw_dontwait;
+mod unreliable;
+pub use unreliable::clear_current_thread_send_scratch;
 mod pre_auth;
 mod reliable_send;
 #[cfg(test)]
@@ -287,57 +290,7 @@ pub enum TransportError {
 
 pub type Result<T> = std::result::Result<T, TransportError>;
 
-pub trait UnreliablePacket {
-    fn channel(&self) -> u8;
-    fn payload(&self) -> &[u8];
-    fn interval_patch(&self) -> Option<(usize, u8)>;
-}
-
-impl<T: UnreliablePacket + ?Sized> UnreliablePacket for &T {
-    fn channel(&self) -> u8 {
-        (**self).channel()
-    }
-    fn payload(&self) -> &[u8] {
-        (**self).payload()
-    }
-    fn interval_patch(&self) -> Option<(usize, u8)> {
-        (**self).interval_patch()
-    }
-}
-
-impl<P: AsRef<[u8]>> UnreliablePacket for (u8, P, Option<(usize, u8)>) {
-    #[inline]
-    fn channel(&self) -> u8 {
-        self.0
-    }
-
-    #[inline]
-    fn payload(&self) -> &[u8] {
-        self.1.as_ref()
-    }
-
-    #[inline]
-    fn interval_patch(&self) -> Option<(usize, u8)> {
-        self.2
-    }
-}
-
-impl UnreliablePacket for (u8, Bytes) {
-    #[inline]
-    fn channel(&self) -> u8 {
-        self.0
-    }
-
-    #[inline]
-    fn payload(&self) -> &[u8] {
-        self.1.as_ref()
-    }
-
-    #[inline]
-    fn interval_patch(&self) -> Option<(usize, u8)> {
-        None
-    }
-}
+pub use unreliable::UnreliablePacket;
 
 #[derive(Debug, Clone)]
 pub struct ConnectionRequest {
@@ -2194,24 +2147,43 @@ impl TransportHandle {
             return Ok(());
         };
         let sent = socket.send_to(bytes, addr).await?;
+        self.record_raw_sent(1, || sent);
+        Ok(())
+    }
+
+    #[inline]
+    fn record_raw_sent(&self, packets: usize, bytes: impl FnOnce() -> usize) {
         if self.statistics_enabled() {
-            self.stats.raw_packets_sent.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .raw_packets_sent
+                .fetch_add(packets as u64, Ordering::Relaxed);
             self.stats
                 .raw_bytes_sent
-                .fetch_add(sent as u64, Ordering::Relaxed);
+                .fetch_add(bytes() as u64, Ordering::Relaxed);
         }
-        Ok(())
+    }
+
+    #[inline]
+    fn record_raw_received(&self, len: usize) {
+        if self.statistics_enabled() {
+            self.stats
+                .raw_packets_received
+                .fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .raw_bytes_received
+                .fetch_add(len as u64, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    fn send_blocked(&self, addr: SocketAddr) -> bool {
+        self.hooks.blocked_send_addrs.read().contains(&addr)
     }
 
     fn try_send_raw_to(&self, bytes: &[u8], addr: SocketAddr) -> Result<bool> {
         #[cfg(test)]
-        if self.hooks.blocked_send_addrs.read().contains(&addr) {
-            if self.statistics_enabled() {
-                self.stats
-                    .raw_send_would_block
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            return Ok(false);
+        if self.send_blocked(addr) {
+            return self.cold_send_would_block();
         }
         let result = match (&self.synchronous_sender, &self.socket) {
             (Some(socket), _) => send_raw_dontwait(socket, bytes, addr),
@@ -2220,12 +2192,7 @@ impl TransportHandle {
         };
         match result {
             Ok(sent) => {
-                if self.statistics_enabled() {
-                    self.stats.raw_packets_sent.fetch_add(1, Ordering::Relaxed);
-                    self.stats
-                        .raw_bytes_sent
-                        .fetch_add(sent as u64, Ordering::Relaxed);
-                }
+                self.record_raw_sent(1, || sent);
                 Ok(true)
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -2483,7 +2450,11 @@ impl TransportHandle {
         }
     }
 
-    fn validate_fixed_mtu(&self, delivery: DeliveryMethod, payload_len: usize) -> Result<()> {
+    pub(crate) fn validate_fixed_mtu(
+        &self,
+        delivery: DeliveryMethod,
+        payload_len: usize,
+    ) -> Result<()> {
         let header = match delivery {
             DeliveryMethod::ReliableOrdered | DeliveryMethod::ReliableUnordered => {
                 let fixed_limit = self
@@ -2563,96 +2534,6 @@ impl TransportHandle {
         debug_assert!(built.reliable_key.is_none());
         self.send_raw_to(&built.bytes, state.addr).await?;
         Ok(())
-    }
-
-    pub fn try_send_session_many_unreliable_packets<T: UnreliablePacket>(
-        &self,
-        session: &PeerSession,
-        packets: &[T],
-    ) -> Result<usize> {
-        if packets.is_empty() || !self.is_current_session(session) {
-            return Ok(0);
-        }
-        let state = &session.state;
-        let all_fit = self.fixed_mtu
-            && packets.iter().all(|packet| {
-                self.validate_fixed_mtu(DeliveryMethod::Unreliable, packet.payload().len())
-                    .is_ok()
-            });
-        let filtered = (self.fixed_mtu && !all_fit).then(|| {
-            packets
-                .iter()
-                .filter(|packet| {
-                    self.validate_fixed_mtu(DeliveryMethod::Unreliable, packet.payload().len())
-                        .is_ok()
-                })
-                .collect::<Vec<_>>()
-        });
-        let packet_count = filtered.as_ref().map_or(packets.len(), Vec::len);
-        if packet_count == 0 {
-            return Ok(0);
-        }
-        if !self.compact_merge_send() {
-            return match filtered.as_ref() {
-                Some(valid) => self.try_send_many_unreliable_merged_packets(state, valid),
-                None => self.try_send_many_unreliable_merged_packets(state, packets),
-            };
-        }
-        let mtu = state.confirmed_mtu.load(Ordering::Relaxed);
-        // Once the payloads alone fill an MTU, compact framing must emit
-        // multiple datagrams. Even two segments can share a Linux sendmsg.
-        let gso_packets = if packet_count >= 16 {
-            let total_bytes: usize = match filtered.as_ref() {
-                Some(valid) => valid.iter().map(|p| p.payload().len()).sum(),
-                None => packets.iter().map(|p| p.payload().len()).sum(),
-            };
-            if total_bytes >= mtu {
-                packet_count
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        let mut batch = datagram_batch::DatagramBatch::new(self, state.addr, gso_packets);
-        match filtered.as_ref() {
-            Some(valid) => Self::emit_compact(state, valid, |packet| batch.push(packet))?,
-            None => Self::emit_compact(state, packets, |packet| batch.push(packet))?,
-        }
-        batch.finish()
-    }
-
-    fn emit_compact<T: UnreliablePacket>(
-        state: &PeerState,
-        packets: &[T],
-        emit: impl FnMut(&[u8]) -> Result<()>,
-    ) -> Result<()> {
-        framing::emit_unreliable(
-            state.connection_number,
-            state.confirmed_mtu.load(Ordering::Relaxed),
-            true,
-            packets,
-            emit,
-        )
-    }
-
-    fn try_send_many_unreliable_merged_packets<T: UnreliablePacket>(
-        &self,
-        state: &PeerState,
-        packets: &[T],
-    ) -> Result<usize> {
-        let mut sent = 0;
-        framing::emit_unreliable(
-            state.connection_number,
-            state.confirmed_mtu.load(Ordering::Relaxed),
-            false,
-            packets,
-            |packet| {
-                sent += usize::from(self.try_send_non_reliable_raw_to(packet, state.addr)?);
-                Ok(())
-            },
-        )?;
-        Ok(sent)
     }
 
     /// Validate all payloads and admit reliable packets as one atomic batch.
@@ -2889,20 +2770,13 @@ fn build_queued_reliable_packet(
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn send_raw_dontwait(
     socket: &std::net::UdpSocket,
     bytes: &[u8],
     addr: SocketAddr,
 ) -> std::io::Result<usize> {
-    #[cfg(target_os = "linux")]
-    {
-        use rustix::net::{addr::SocketAddrArg, sendto, SendFlags};
-        sendto(socket, bytes, SendFlags::DONTWAIT, &addr.as_any()).map_err(std::io::Error::from)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        socket.send_to(bytes, addr)
-    }
+    socket.send_to(bytes, addr)
 }
 
 fn bind_std_udp_socket(
@@ -2970,16 +2844,7 @@ fn blocking_read_thread(
         }
         match received {
             Ok((len, remote_addr)) => {
-                if handle.statistics_enabled() {
-                    handle
-                        .stats
-                        .raw_packets_received
-                        .fetch_add(1, Ordering::Relaxed);
-                    handle
-                        .stats
-                        .raw_bytes_received
-                        .fetch_add(len as u64, Ordering::Relaxed);
-                }
+                handle.record_raw_received(len);
                 let bytes = &mut buf[..len];
                 let result = match try_dispatch_sync_datagram(&handle, &tx, remote_addr, bytes) {
                     Ok(false) => rt_handle.block_on(dispatch_async_datagram(
@@ -3086,16 +2951,7 @@ async fn read_loop(handle: TransportHandle, tx: mpsc::Sender<ServerEvent>) {
             }
             match socket.try_recv_from(&mut buf) {
                 Ok((len, remote_addr)) => {
-                    if handle.statistics_enabled() {
-                        handle
-                            .stats
-                            .raw_packets_received
-                            .fetch_add(1, Ordering::Relaxed);
-                        handle
-                            .stats
-                            .raw_bytes_received
-                            .fetch_add(len as u64, Ordering::Relaxed);
-                    }
+                    handle.record_raw_received(len);
                     if let Err(err) =
                         process_packet_in_place(&handle, &tx, remote_addr, &mut buf[..len]).await
                     {
@@ -12219,8 +12075,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scalar_groups_report_each_hard_error_and_skip_stale_or_blocked_targets() {
+        let (handle, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
+        handle.shutdown();
+        let sender = handle.dedicated_unreliable_sender().unwrap();
+        sender.set_compact_merge_send(false);
+        let mut sessions = Vec::new();
+        for id in 0..5 {
+            let mut peer = test_peer_state(id);
+            Arc::get_mut(&mut peer).unwrap().addr = loopback_addr(30000 + id);
+            handle.peers.insert(id, peer);
+            sessions.push(handle.peer_session(id).unwrap());
+        }
+        handle.peers.insert(1, test_peer_state(1));
+        sessions[2].state.read_gate.close_admission();
+        handle
+            .hooks
+            .blocked_send_addrs
+            .write()
+            .insert(sessions[3].state.addr);
+        let invalid = [(channels::VOICE, Bytes::from(vec![0; 65536]))];
+        let mut failures = Vec::new();
+        let (batched, result) = sender.try_send_unreliable_groups_with_failures(
+            sessions.iter().map(|session| (session, invalid.as_slice())),
+            |session| failures.push(session.peer_id()),
+        );
+        assert!(result.is_err());
+        assert_eq!(batched, 0);
+        assert_eq!(failures, [0, 4]);
+        let stats = handle.stats_snapshot();
+        assert_eq!(stats.raw_packets_sent, 0);
+        assert_eq!(stats.raw_send_would_block, 1);
+        assert_eq!(stats.non_reliable_dropped_datagrams, 1);
+    }
+
+    #[tokio::test]
     #[cfg(target_os = "linux")]
-    async fn sendmmsg_fallback_skips_failed_datagram_without_replaying_the_prefix() {
+    async fn sendmmsg_revalidates_entries_at_flush_even_if_no_new_group_is_added() {
+        let (handle, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
+        handle.shutdown();
+        let sender = handle.dedicated_unreliable_sender().unwrap();
+        for id in 0..2 {
+            handle.peers.insert(id, test_peer_state(id));
+        }
+        let first = handle.peer_session(0).unwrap();
+        let second = handle.peer_session(1).unwrap();
+        let packets = [(channels::VOICE, Bytes::from_static(b"discard"))];
+        let groups = [(&first, &packets[..]), (&second, &packets[..])]
+            .into_iter()
+            .chain(std::iter::from_fn(|| {
+                handle.peers.insert(0, test_peer_state(0));
+                second.state.read_gate.close_admission();
+                None
+            }));
+        let (batched, result) = sender.try_send_unreliable_groups_with_failures(groups, |_| {
+            panic!("retired sessions are skipped")
+        });
+        result.unwrap();
+        assert_eq!(batched, 0);
+        assert_eq!(sender.stats_snapshot().raw_packets_sent, 0);
+    }
+
+    #[tokio::test]
+    async fn group_failure_is_isolated_without_replaying_the_successful_prefix() {
         let (handle, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
         handle.shutdown();
         let sender = handle.dedicated_unreliable_sender().unwrap();
@@ -12249,7 +12166,7 @@ mod tests {
             |peer| failed.push(peer.peer_id()),
         );
         assert!(result.is_err());
-        assert_eq!(batched, 1);
+        assert_eq!(batched, usize::from(cfg!(target_os = "linux")));
         assert_eq!(failed, [session.peer_id()]);
         let mut bytes = [0; 32];
         let n = time::timeout(Duration::from_secs(1), socket.recv(&mut bytes))
@@ -13425,10 +13342,16 @@ mod tests {
             .map(|i| (channels::VOICE, vec![i; 80], None))
             .collect();
         let mut expected = Vec::new();
-        TransportHandle::emit_compact(&session.state, &frames, |packet| {
-            expected.push(packet.to_vec());
-            Ok(())
-        })
+        framing::emit_unreliable(
+            session.state.connection_number,
+            session.mtu(),
+            true,
+            &frames,
+            |packet| {
+                expected.push(packet.to_vec());
+                Ok(())
+            },
+        )
         .unwrap();
         assert_eq!(expected.len(), 2);
         assert!(expected[1].len() < expected[0].len());
