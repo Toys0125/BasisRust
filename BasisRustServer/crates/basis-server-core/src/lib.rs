@@ -19,6 +19,7 @@ mod image_governor;
 mod image_tests;
 pub mod memory_reclaim;
 mod p2p;
+mod rate_limit;
 mod realtime;
 mod rest_api;
 mod scene_relay;
@@ -76,6 +77,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use hkdf::Hkdf;
 use parking_lot::{Mutex, RwLock};
+use rate_limit::{RateLimit, TokenBucket};
 use sha2::Sha256;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -351,18 +353,6 @@ impl UplinkDeltaState {
     }
 }
 
-#[derive(Debug, Clone)]
-struct SceneEgressBucket {
-    tokens: f64,
-    last_refill: Instant,
-}
-
-#[derive(Debug, Clone)]
-struct JiggleTokenBucket {
-    tokens: f32,
-    last_refill: Instant,
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StatisticsSnapshot {
     pub inbound_packets: u64,
@@ -505,12 +495,12 @@ pub struct ServerState {
     voice_recipient_sessions: Arc<DashMap<PeerId, Arc<Vec<PeerSession>>>>,
     pub message_subscriptions: Arc<DashMap<PeerId, HashSet<u16>>>,
     uplink_delta_states: Arc<DashMap<PeerId, UplinkDeltaState>>,
-    scene_egress: Arc<DashMap<PeerId, SceneEgressBucket>>,
+    scene_egress: Arc<DashMap<PeerId, TokenBucket>>,
     upload_budget: Arc<upload_budget::UploadBudget>,
     scene_relay: Option<Arc<scene_relay::SceneRelay>>,
     image_governor: Arc<image_governor::ImageBandwidthGovernor<PeerSession>>,
     image_cache: Arc<Mutex<image_cache::ImageCache>>,
-    jiggle_buckets: Arc<Mutex<HashMap<PeerId, JiggleTokenBucket>>>,
+    jiggle_buckets: Arc<Mutex<HashMap<PeerId, TokenBucket>>>,
     error_report_hashes: Arc<DashMap<String, HashSet<u64>>>,
     pub avatar_sync: AvatarSyncSystem,
     pub p2p_broker: p2p::P2pBroker,
@@ -841,28 +831,12 @@ impl ServerState {
         if megabits <= 0 || bytes == 0 {
             return true;
         }
-        const MEGABITS_TO_BYTES: f64 = 125_000.0;
-        const BURST_SECONDS: f64 = 2.0;
-        let rate = megabits as f64 * MEGABITS_TO_BYTES;
+        let limit = RateLimit::bandwidth(f64::from(megabits));
         let now = Instant::now();
-        let mut bucket = self
-            .scene_egress
+        self.scene_egress
             .entry(peer_id)
-            .or_insert_with(|| SceneEgressBucket {
-                tokens: rate * BURST_SECONDS,
-                last_refill: now,
-            });
-        let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
-        if elapsed > 0.0 {
-            bucket.last_refill = now;
-            let ceiling = rate * BURST_SECONDS;
-            bucket.tokens = (bucket.tokens + rate * elapsed).min(ceiling);
-        }
-        if bucket.tokens <= 0.0 {
-            return false;
-        }
-        bucket.tokens -= bytes as f64;
-        true
+            .or_insert_with(|| limit.full_bucket(now))
+            .consume_packet(limit, now, bytes)
     }
 
     fn jiggle_token_allowed(&self, peer_id: PeerId) -> bool {
@@ -1230,38 +1204,27 @@ impl ServerState {
 const MAX_JIGGLE_BUCKETS: usize = 4096;
 
 fn consume_jiggle_token(
-    buckets: &Mutex<HashMap<PeerId, JiggleTokenBucket>>,
+    buckets: &Mutex<HashMap<PeerId, TokenBucket>>,
     peer_id: PeerId,
     now: Instant,
 ) -> bool {
-    const TOKENS_PER_SECOND: f32 = 8.0;
-    const TOKEN_BURST: f32 = 16.0;
+    const LIMIT: RateLimit = RateLimit::new(8.0, 16.0);
     // Refills, eviction and admission share a lock so a selected victim cannot
     // become active before removal and concurrent admissions cannot exceed the cap.
     let mut buckets = buckets.lock();
     if !buckets.contains_key(&peer_id) && buckets.len() >= MAX_JIGGLE_BUCKETS {
         evict_oldest_jiggle_bucket(&mut buckets);
     }
-    let bucket = buckets.entry(peer_id).or_insert_with(|| JiggleTokenBucket {
-        tokens: TOKEN_BURST,
-        last_refill: now,
-    });
-    let elapsed = now
-        .saturating_duration_since(bucket.last_refill)
-        .as_secs_f32();
-    bucket.last_refill = now.max(bucket.last_refill);
-    bucket.tokens = (bucket.tokens + elapsed * TOKENS_PER_SECOND).min(TOKEN_BURST);
-    if bucket.tokens < 1.0 {
-        return false;
-    }
-    bucket.tokens -= 1.0;
-    true
+    buckets
+        .entry(peer_id)
+        .or_insert_with(|| LIMIT.full_bucket(now))
+        .consume_one(LIMIT, now)
 }
 
-fn evict_oldest_jiggle_bucket(buckets: &mut HashMap<PeerId, JiggleTokenBucket>) {
+fn evict_oldest_jiggle_bucket(buckets: &mut HashMap<PeerId, TokenBucket>) {
     if let Some(oldest) = buckets
         .iter()
-        .min_by_key(|(_, bucket)| bucket.last_refill)
+        .min_by_key(|(_, bucket)| bucket.last_refill())
         .map(|(peer, _)| *peer)
     {
         buckets.remove(&oldest);
@@ -6784,10 +6747,7 @@ mod tests {
         for (peer, age) in [(1, 30), (2, 20), (3, 10)] {
             buckets.insert(
                 peer,
-                JiggleTokenBucket {
-                    tokens: 3.0,
-                    last_refill: now - Duration::from_secs(age),
-                },
+                RateLimit::new(8.0, 3.0).full_bucket(now - Duration::from_secs(age)),
             );
         }
 
@@ -6806,10 +6766,7 @@ mod tests {
                 .map(|peer| {
                     (
                         peer as PeerId,
-                        JiggleTokenBucket {
-                            tokens: 0.0,
-                            last_refill: now - Duration::from_secs(2),
-                        },
+                        RateLimit::new(8.0, 0.0).full_bucket(now - Duration::from_secs(2)),
                     )
                 })
                 .collect(),
@@ -6832,10 +6789,9 @@ mod tests {
                 });
             }
         });
-        let buckets = buckets.lock();
-        assert_eq!(buckets.len(), MAX_JIGGLE_BUCKETS);
-        assert_eq!(buckets[&0].last_refill, now);
-        assert_eq!(buckets[&0].tokens, 0.0);
+        assert_eq!(buckets.lock().len(), MAX_JIGGLE_BUCKETS);
+        assert_eq!(buckets.lock()[&0].last_refill(), now);
+        assert!(!consume_jiggle_token(&buckets, 0, now));
     }
 
     #[test]

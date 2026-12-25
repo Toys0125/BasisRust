@@ -6,7 +6,7 @@ use unicode_general_category::{get_general_category, GeneralCategory};
 
 #[derive(Debug)]
 pub(super) struct AdminRuntime {
-    queries: Mutex<HashMap<PeerId, QueryBucket>>,
+    queries: Mutex<HashMap<PeerId, TokenBucket>>,
     permission_retries: Mutex<HashSet<PeerId>>,
     announcing: RwLock<HashSet<PeerId>>,
     shouting: RwLock<HashSet<PeerId>>,
@@ -60,24 +60,7 @@ impl AdminRuntime {
     }
 }
 
-#[derive(Debug)]
-struct QueryBucket {
-    tokens: f64,
-    updated: Instant,
-}
-
-impl QueryBucket {
-    fn consume(&mut self, now: Instant) -> bool {
-        self.tokens =
-            (self.tokens + now.duration_since(self.updated).as_secs_f64() * 10.0).min(60.0);
-        self.updated = now;
-        if self.tokens < 1.0 {
-            return false;
-        }
-        self.tokens -= 1.0;
-        true
-    }
-}
+const QUERY_LIMIT: RateLimit = RateLimit::new(10.0, 60.0);
 
 fn peer_uuid(state: &ServerState, peer: PeerId) -> Option<String> {
     state
@@ -582,11 +565,8 @@ async fn handle_query(state: &ServerState, peer: PeerId, reader: &mut NetReader<
         .queries
         .lock()
         .entry(peer)
-        .or_insert(QueryBucket {
-            tokens: 60.0,
-            updated: now,
-        })
-        .consume(now)
+        .or_insert_with(|| QUERY_LIMIT.full_bucket(now))
+        .consume_one(QUERY_LIMIT, now)
     {
         return Ok(());
     }
@@ -788,16 +768,15 @@ mod tests {
     #[test]
     fn permission_queries_have_a_bounded_burst_and_refill() {
         let now = Instant::now();
-        let mut bucket = QueryBucket {
-            tokens: 60.0,
-            updated: now,
-        };
+        let mut bucket = QUERY_LIMIT.full_bucket(now);
         for _ in 0..60 {
-            assert!(bucket.consume(now));
+            assert!(bucket.consume_one(QUERY_LIMIT, now));
         }
-        assert!(!bucket.consume(now));
-        assert!(bucket.consume(now + Duration::from_millis(100)));
-        assert!(!bucket.consume(now + Duration::from_millis(100)));
+        assert!(!bucket.consume_one(QUERY_LIMIT, now));
+        let later = now + Duration::from_millis(100);
+        assert!(bucket.consume_one(QUERY_LIMIT, later));
+        assert!(!bucket.consume_one(QUERY_LIMIT, now));
+        assert!(!bucket.consume_one(QUERY_LIMIT, later));
     }
 
     #[test]

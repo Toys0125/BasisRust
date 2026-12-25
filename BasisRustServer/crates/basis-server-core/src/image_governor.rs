@@ -1,5 +1,6 @@
 //! Image relay enforcement and paced cache downloads, matching the C# governor.
 use crate::image_cache::ReplayPayload;
+use crate::rate_limit::{RateLimit, TokenBucket};
 use basis_protocol::config::ServerConfig;
 use basis_transport::{PeerId, PeerSession};
 use parking_lot::Mutex;
@@ -8,35 +9,6 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
-
-const MEGABITS_TO_BYTES: f64 = 125_000.0;
-const BURST_SECONDS: f64 = 2.0;
-
-struct Bucket {
-    tokens: f64,
-    last_refill: Instant,
-}
-
-impl Bucket {
-    fn new(rate: f64, now: Instant) -> Self {
-        Self {
-            tokens: rate * BURST_SECONDS,
-            last_refill: now,
-        }
-    }
-
-    fn refill(&mut self, rate: f64, now: Instant) {
-        self.tokens = (self.tokens
-            + rate
-                * now
-                    .saturating_duration_since(self.last_refill)
-                    .as_secs_f64())
-        .min(rate * BURST_SECONDS);
-        // Callers can capture time before another task wins the bucket lock.
-        // A stale observation must not rewind the refill clock and mint credit.
-        self.last_refill = self.last_refill.max(now);
-    }
-}
 
 #[derive(Clone, Debug)]
 pub(crate) struct PendingPayload {
@@ -52,8 +24,38 @@ struct QueuedPayload {
 struct ReplayJob<T> {
     target: T,
     payloads: VecDeque<QueuedPayload>,
-    bucket: Bucket,
+    bucket: TokenBucket,
     in_flight: bool,
+}
+
+impl<T> ReplayJob<T> {
+    /// Both inline admission and the pump drain the same FIFO. A retransmission
+    /// has already spent its credit and must stay ahead of newer work.
+    fn drain_ready(&mut self, limit: RateLimit, now: Instant) -> Vec<PendingPayload> {
+        let mut batch = Vec::new();
+        if self.in_flight || self.payloads.is_empty() {
+            return batch;
+        }
+        if limit.enabled() {
+            self.bucket.refill(limit, now);
+        }
+        while let Some(front) = self.payloads.front() {
+            let size = front.pending.payload.len();
+            if size > 0
+                && limit.enabled()
+                && !front.bypass_pacing
+                && !self.bucket.charge_packet(size as u64)
+            {
+                break;
+            }
+            let queued = self.payloads.pop_front().unwrap();
+            if size > 0 {
+                batch.push(queued.pending);
+            }
+        }
+        self.in_flight = !batch.is_empty();
+        batch
+    }
 }
 
 pub(crate) trait SameReplayTarget {
@@ -81,7 +83,7 @@ impl SameReplayTarget for PeerSession {
 // T is the recipient's transport session in production. Keeping it in the job
 // prevents queued data reaching a different connection that reuses the peer ID.
 pub(crate) struct ImageBandwidthGovernor<T> {
-    egress: Mutex<HashMap<PeerId, Bucket>>,
+    egress: Mutex<HashMap<PeerId, TokenBucket>>,
     replays: Mutex<HashMap<PeerId, Vec<ReplayJob<T>>>>,
     dropped_messages: AtomicU64,
     dropped_bytes: AtomicU64,
@@ -109,22 +111,19 @@ impl<T: Clone + SameReplayTarget> ImageBandwidthGovernor<T> {
         if config.image_share_egress_megabits_per_second <= 0 || bytes == 0 {
             return true;
         }
-        let rate = f64::from(config.image_share_egress_megabits_per_second)
-            * MEGABITS_TO_BYTES
-            * (f64::from(config.image_share_egress_enforcement_percent.max(100)) / 100.0);
+        let headroom = f64::from(config.image_share_egress_enforcement_percent.max(100)) / 100.0;
+        let limit = RateLimit::bandwidth(
+            f64::from(config.image_share_egress_megabits_per_second) * headroom,
+        );
         let mut egress = self.egress.lock();
         let bucket = egress
             .entry(sender)
-            .or_insert_with(|| Bucket::new(rate, now));
-        bucket.refill(rate, now);
-        // Admit one whole chunk when there is credit, even if its fan-out costs
-        // more than the burst. Debt must refill before another chunk can pass.
-        if bucket.tokens <= 0.0 {
+            .or_insert_with(|| limit.full_bucket(now));
+        if !bucket.consume_packet(limit, now, bytes) {
             self.dropped_messages.fetch_add(1, Ordering::Relaxed);
             self.dropped_bytes.fetch_add(bytes, Ordering::Relaxed);
             return false;
         }
-        bucket.tokens -= bytes as f64;
         true
     }
 
@@ -161,7 +160,8 @@ impl<T: Clone + SameReplayTarget> ImageBandwidthGovernor<T> {
         config: &ServerConfig,
         now: Instant,
     ) -> Vec<PendingPayload> {
-        let rate = f64::from(config.image_share_download_megabits_per_second) * MEGABITS_TO_BYTES;
+        let limit =
+            RateLimit::bandwidth(f64::from(config.image_share_download_megabits_per_second));
         if payloads.is_empty() {
             return payloads;
         }
@@ -174,7 +174,7 @@ impl<T: Clone + SameReplayTarget> ImageBandwidthGovernor<T> {
             jobs.push(ReplayJob {
                 target: target.clone(),
                 payloads: VecDeque::new(),
-                bucket: Bucket::new(rate.max(0.0), now),
+                bucket: limit.full_bucket(now),
                 in_flight: false,
             });
             jobs.len() - 1
@@ -188,33 +188,13 @@ impl<T: Clone + SameReplayTarget> ImageBandwidthGovernor<T> {
         job.payloads
             .extend(payloads.into_iter().map(|pending| QueuedPayload {
                 pending,
-                bypass_pacing: !paced || rate <= 0.0,
+                bypass_pacing: !paced || !limit.enabled(),
             }));
-        if !job.in_flight && (!paced || rate <= 0.0) {
-            if rate > 0.0 {
-                job.bucket.refill(rate, now);
-            }
-            let mut batch = Vec::new();
-            while let Some(front) = job.payloads.front() {
-                if rate > 0.0 && !front.bypass_pacing && job.bucket.tokens <= 0.0 {
-                    break;
-                }
-                let queued = job.payloads.pop_front().unwrap();
-                let size = queued.pending.payload.len();
-                if size == 0 {
-                    continue;
-                }
-                if rate > 0.0 && !queued.bypass_pacing {
-                    job.bucket.tokens -= size as f64;
-                }
-                batch.push(queued.pending);
-            }
-            if !batch.is_empty() {
-                job.in_flight = true;
-                return batch;
-            }
+        if paced && limit.enabled() {
+            Vec::new()
+        } else {
+            job.drain_ready(limit, now)
         }
-        Vec::new()
     }
 
     /// Retain payloads that were removed by `pump` but refused by the transport queue.
@@ -245,9 +225,10 @@ impl<T: Clone + SameReplayTarget> ImageBandwidthGovernor<T> {
 
     /// Take one pump pass; transport sends run after releasing the state lock.
     pub fn pump(&self, config: &ServerConfig, now: Instant) -> Vec<(T, Vec<PendingPayload>)> {
-        let rate = f64::from(config.image_share_download_megabits_per_second) * MEGABITS_TO_BYTES;
+        let limit =
+            RateLimit::bandwidth(f64::from(config.image_share_download_megabits_per_second));
         let mut replays = self.replays.lock();
-        if rate <= 0.0 {
+        if !limit.enabled() {
             for jobs in replays.values_mut() {
                 for job in jobs.iter_mut() {
                     if !job.in_flight {
@@ -263,29 +244,8 @@ impl<T: Clone + SameReplayTarget> ImageBandwidthGovernor<T> {
             for job in jobs.iter_mut() {
                 job.payloads
                     .retain(|queued| queued.pending.payload.len() > 0);
-                if job.in_flight || job.payloads.is_empty() {
-                    continue;
-                }
-                if rate > 0.0 {
-                    job.bucket.refill(rate, now);
-                }
-                let mut batch = Vec::new();
-                while let Some(front) = job.payloads.front() {
-                    if rate > 0.0 && !front.bypass_pacing && job.bucket.tokens <= 0.0 {
-                        break;
-                    }
-                    let queued = job.payloads.pop_front().unwrap();
-                    let size = queued.pending.payload.len();
-                    if size == 0 {
-                        continue;
-                    }
-                    if rate > 0.0 && !queued.bypass_pacing {
-                        job.bucket.tokens -= size as f64;
-                    }
-                    batch.push(queued.pending);
-                }
+                let batch = job.drain_ready(limit, now);
                 if !batch.is_empty() {
-                    job.in_flight = true;
                     batches.push((job.target.clone(), batch));
                 }
             }
