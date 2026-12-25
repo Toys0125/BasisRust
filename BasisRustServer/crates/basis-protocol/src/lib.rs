@@ -12,6 +12,7 @@ pub mod permissions;
 pub mod server_info;
 pub mod storage;
 pub mod version;
+mod wire;
 
 pub use config::ServerConfig;
 pub use io::{NetReader, NetWriter};

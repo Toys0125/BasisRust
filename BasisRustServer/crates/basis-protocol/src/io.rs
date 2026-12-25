@@ -6,6 +6,8 @@ pub enum NetReadError {
     Underflow { needed: usize, remaining: usize },
     #[error("invalid UTF-8 string")]
     Utf8,
+    #[error("invalid wire data: {0}")]
+    InvalidData(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, NetReadError>;
@@ -14,6 +16,8 @@ pub type Result<T> = std::result::Result<T, NetReadError>;
 pub enum NetWriteError {
     #[error("length-prefixed payload has {length} bytes, maximum is {max}")]
     LengthOverflow { length: usize, max: usize },
+    #[error("invalid wire data: {0}")]
+    InvalidData(&'static str),
 }
 
 pub type WriteResult<T> = std::result::Result<T, NetWriteError>;
@@ -60,6 +64,15 @@ impl NetWriter {
 
     pub fn put_u16(&mut self, value: u16) {
         self.data.extend_from_slice(&value.to_le_bytes());
+    }
+
+    pub(crate) fn put_u16_count(&mut self, count: usize) -> WriteResult<()> {
+        let count = u16::try_from(count).map_err(|_| NetWriteError::LengthOverflow {
+            length: count,
+            max: usize::from(u16::MAX),
+        })?;
+        self.put_u16(count);
+        Ok(())
     }
 
     pub fn put_i16(&mut self, value: i16) {
@@ -121,11 +134,7 @@ impl NetWriter {
 
     /// Writes a byte length and payload, leaving the writer unchanged on overflow.
     pub fn put_bytes_with_length(&mut self, value: &[u8]) -> WriteResult<()> {
-        let length = u16::try_from(value.len()).map_err(|_| NetWriteError::LengthOverflow {
-            length: value.len(),
-            max: usize::from(u16::MAX),
-        })?;
-        self.put_u16(length);
+        self.put_u16_count(value.len())?;
         self.put_bytes(value);
         Ok(())
     }
@@ -260,11 +269,62 @@ impl<'a> NetReader<'a> {
         let len = self.get_u16()? as usize;
         self.take(len)
     }
+
+    /// Read a u16-counted sequence. Reject impossible counts before reserving
+    /// space, using the minimum wire size of one encoded entry.
+    pub fn get_vec_u16<T>(
+        &mut self,
+        min_item_bytes: usize,
+        read_item: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let count = usize::from(self.get_u16()?);
+        self.get_vec(count, min_item_bytes, read_item)
+    }
+
+    pub(crate) fn get_vec<T>(
+        &mut self,
+        count: usize,
+        min_item_bytes: usize,
+        mut read_item: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let needed = count.saturating_mul(min_item_bytes.max(1));
+        if needed > self.remaining() {
+            return Err(NetReadError::Underflow {
+                needed,
+                remaining: self.remaining(),
+            });
+        }
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            items.push(read_item(self)?);
+        }
+        Ok(items)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counted_sequences_validate_the_minimum_size_before_reading_entries() {
+        let mut reader = NetReader::new(&[0xff, 0xff, 1, 2]);
+        let result: Result<Vec<u16>> = reader.get_vec_u16(2, |_| panic!("impossible count"));
+        assert_eq!(
+            result,
+            Err(NetReadError::Underflow {
+                needed: 131070,
+                remaining: 2
+            })
+        );
+        assert_eq!(reader.position(), 2);
+        let mut reader = NetReader::new(&[2, 0, 1, 0, 0x34, 0x12, 9]);
+        assert_eq!(
+            reader.get_vec_u16(2, NetReader::get_u16).unwrap(),
+            [1, 0x1234]
+        );
+        assert_eq!(reader.remaining_slice(), [9]);
+    }
 
     #[test]
     fn primitives_are_little_endian() {
