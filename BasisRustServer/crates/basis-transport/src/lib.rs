@@ -1759,7 +1759,7 @@ impl TransportHandle {
 
         let std_socket = bind_std_udp_socket(addr, !use_blocking_recv_thread)?;
         let (raw_socket, socket) = if use_blocking_recv_thread {
-            let _ = std_socket.set_read_timeout(Some(Duration::from_millis(50)));
+            std_socket.set_read_timeout(Some(Duration::from_millis(50)))?;
             (Arc::new(std_socket), None)
         } else {
             let cloned: std::net::UdpSocket =
@@ -1818,10 +1818,6 @@ impl TransportHandle {
         #[cfg(target_os = "linux")]
         if use_blocking_recv_thread {
             let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
-            tokio::spawn(async move {
-                let _guard = drop_tx;
-                std::future::pending::<()>().await;
-            });
             let rt_handle = tokio::runtime::Handle::current();
             let recv_handle = handle.clone();
             let recv_tx = tx.clone();
@@ -1830,6 +1826,7 @@ impl TransportHandle {
                 .spawn(move || {
                     blocking_read_thread(recv_handle, recv_tx, raw_socket, rt_handle, drop_rx);
                 })?;
+            spawn_receiver_sentinel(handle.shutdown_notify.clone(), drop_tx);
         } else {
             for _ in 0..receive_workers {
                 tokio::spawn(read_loop(handle.clone(), tx.clone()));
@@ -3612,6 +3609,19 @@ fn udp_receive_worker_count() -> usize {
     1
 }
 
+// Runtime teardown cancels this task and drops the sender. Register the
+// notification before spawning so even shutdown before the first poll is seen.
+#[cfg(target_os = "linux")]
+fn spawn_receiver_sentinel(shutdown: Arc<Notify>, mut drop_tx: tokio::sync::oneshot::Sender<()>) {
+    let stopping = shutdown.notified_owned();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = stopping => {}
+            _ = drop_tx.closed() => {}
+        }
+    });
+}
+
 #[cfg(target_os = "linux")]
 fn blocking_read_thread(
     handle: TransportHandle,
@@ -3643,21 +3653,19 @@ fn blocking_read_thread(
                         .raw_bytes_received
                         .fetch_add(len as u64, Ordering::Relaxed);
                 }
-                if !try_process_realtime_unreliable_sync(
-                    &handle,
-                    &tx,
-                    &rt_handle,
-                    remote_addr,
-                    &mut buf[..len],
-                ) {
-                    if let Err(err) = rt_handle.block_on(process_packet_in_place(
+                let bytes = &mut buf[..len];
+                let result = match try_dispatch_sync_datagram(&handle, &tx, remote_addr, bytes) {
+                    Ok(false) => rt_handle.block_on(dispatch_async_datagram(
                         &handle,
                         &tx,
                         remote_addr,
-                        &mut buf[..len],
-                    )) {
-                        warn!("transport packet processing failed: {err}");
-                    }
+                        bytes,
+                    )),
+                    Ok(true) => Ok(()),
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = result {
+                    warn!("transport packet processing failed: {err}");
                 }
             }
             Err(err)
@@ -3668,68 +3676,64 @@ fn blocking_read_thread(
                         | std::io::ErrorKind::Interrupted
                 ) => {}
             Err(err) => {
-                rt_handle.block_on(cold_recv_error(&tx, err));
+                cold_recv_error(&tx, err);
             }
         }
     }
 }
 
-#[cfg(target_os = "linux")]
-fn try_process_realtime_unreliable_sync(
+/// Handle the common datagrams without entering Tokio on the blocking receiver.
+/// False means the buffer is untouched and needs asynchronous dispatch.
+#[inline]
+fn try_dispatch_sync_datagram(
     handle: &TransportHandle,
     tx: &mpsc::Sender<ServerEvent>,
-    rt_handle: &tokio::runtime::Handle,
     remote_addr: SocketAddr,
     bytes: &mut [u8],
-) -> bool {
-    let Some(header) = bytes.first().copied() else {
-        return true;
-    };
-    let property = PacketProperty::from_byte(header);
-    if !matches!(
-        property,
-        Some(PacketProperty::Unreliable | PacketProperty::Pong)
-    ) || server_info_payload(bytes).is_some()
-    {
-        return false;
+) -> Result<bool> {
+    // A raw server-info query can look like a transport header.
+    if dispatch_server_info(handle, tx, remote_addr, bytes)? {
+        return Ok(true);
     }
-    let connection_number = (header & 0x60) >> 5;
-    let Some(peer_id) = handle.by_addr.get(&remote_addr).map(|peer| *peer) else {
-        return true;
+    let Some(&header) = bytes.first() else {
+        return Ok(true);
     };
-    let Some(peer) = handle.peers.get(&peer_id).map(|peer| peer.clone()) else {
-        return true;
+    let Some(property @ (PacketProperty::Unreliable | PacketProperty::Pong)) =
+        PacketProperty::from_byte(header)
+    else {
+        return Ok(false);
     };
-    if !matches_connection(handle, &peer, connection_number) {
-        return true;
-    }
+    let Some(peer) = connected_peer(handle, remote_addr, (header >> 5) & 3) else {
+        return Ok(true);
+    };
     let Some(opened) = peer.inbound_seal.lock().open_in_place(bytes) else {
-        return true;
+        return Ok(true);
     };
-    if property == Some(PacketProperty::Pong) {
-        if is_valid_pong(opened) {
-            *peer.last_seen.lock() = Instant::now();
-        }
-        return true;
+    if property == PacketProperty::Pong {
+        receive_pong(&peer, opened);
+    } else if let Some(frame) = parse_message_packet(property, opened) {
+        *peer.last_seen.lock() = Instant::now();
+        dispatch_lossy_message(handle, tx, &peer, frame)?;
     }
-    let Some(frame) = parse_message_packet(PacketProperty::Unreliable, opened) else {
-        return true;
-    };
-    *peer.last_seen.lock() = Instant::now();
-    let event = ServerEvent::Message {
-        peer: peer.id,
-        session: PeerSession {
-            peer: peer.id,
-            state: peer.clone(),
-        },
-        channel: frame.channel,
-        delivery: DeliveryMethod::Unreliable,
-        payload: Bytes::copy_from_slice(frame.payload),
-    };
-    if !handle.route_realtime(&event, &peer) && handle.is_current_peer_state(peer.id, &peer) {
-        let _ = rt_handle.block_on(enqueue_lossy_event(tx, event));
+    Ok(true)
+}
+
+#[inline]
+fn connected_peer(
+    handle: &TransportHandle,
+    addr: SocketAddr,
+    connection_number: u8,
+) -> Option<Arc<PeerState>> {
+    let id = *handle.by_addr.get(&addr)?;
+    let peer = handle.peers.get(&id)?.clone();
+    matches_connection(handle, &peer, connection_number).then_some(peer)
+}
+
+#[inline]
+fn receive_pong(peer: &PeerState, bytes: &[u8]) {
+    if is_valid_pong(bytes) {
+        *peer.last_seen.lock() = Instant::now();
     }
-    true
 }
 
 async fn read_loop(handle: TransportHandle, tx: mpsc::Sender<ServerEvent>) {
@@ -3738,9 +3742,15 @@ async fn read_loop(handle: TransportHandle, tx: mpsc::Sender<ServerEvent>) {
     };
     const MAX_RECV_BURST: usize = 32;
     let mut buf = vec![0u8; 64 * 1024];
+    let stopping = handle.shutdown_notify.notified();
+    tokio::pin!(stopping);
     while !handle.shutdown.load(Ordering::Relaxed) {
-        if let Err(err) = socket.readable().await {
-            cold_recv_error(&tx, err).await;
+        let ready = tokio::select! {
+            _ = &mut stopping => break,
+            ready = socket.readable() => ready,
+        };
+        if let Err(err) = ready {
+            cold_recv_error(&tx, err);
             continue;
         }
         for _ in 0..MAX_RECV_BURST {
@@ -3767,7 +3777,7 @@ async fn read_loop(handle: TransportHandle, tx: mpsc::Sender<ServerEvent>) {
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(err) => {
-                    cold_recv_error(&tx, err).await;
+                    cold_recv_error(&tx, err);
                     break;
                 }
             }
@@ -3778,7 +3788,7 @@ async fn read_loop(handle: TransportHandle, tx: mpsc::Sender<ServerEvent>) {
 /// Socket receive errors are rare next to per-datagram work; ICMP-driven ConnectionReset
 /// storms still skip the network-error event, matching the historical loop behavior.
 #[cold]
-async fn cold_recv_error(tx: &mpsc::Sender<ServerEvent>, err: std::io::Error) {
+fn cold_recv_error(tx: &mpsc::Sender<ServerEvent>, err: std::io::Error) {
     if err.kind() == std::io::ErrorKind::ConnectionReset {
         return;
     }
@@ -3804,10 +3814,18 @@ async fn process_packet_in_place(
     remote_addr: SocketAddr,
     bytes: &mut [u8],
 ) -> Result<()> {
-    if dispatch_server_info(handle, tx, remote_addr, bytes).await? {
+    if try_dispatch_sync_datagram(handle, tx, remote_addr, bytes)? {
         return Ok(());
     }
+    dispatch_async_datagram(handle, tx, remote_addr, bytes).await
+}
 
+async fn dispatch_async_datagram(
+    handle: &TransportHandle,
+    tx: &mpsc::Sender<ServerEvent>,
+    remote_addr: SocketAddr,
+    bytes: &mut [u8],
+) -> Result<()> {
     let Some(header) = bytes.first().copied() else {
         return Ok(());
     };
@@ -3817,15 +3835,9 @@ async fn process_packet_in_place(
         return Ok(());
     };
     let active_peer = if requires_connection(property) {
-        let Some(peer_id) = handle.by_addr.get(&remote_addr).map(|peer| *peer) else {
+        let Some(peer) = connected_peer(handle, remote_addr, connection_number) else {
             return Ok(());
         };
-        let Some(peer) = handle.peers.get(&peer_id).map(|peer| peer.clone()) else {
-            return Ok(());
-        };
-        if !matches_connection(handle, &peer, connection_number) {
-            return Ok(());
-        }
         Some(peer)
     } else {
         None
@@ -3859,7 +3871,7 @@ async fn process_packet_in_place(
     }
 }
 
-async fn dispatch_server_info(
+fn dispatch_server_info(
     handle: &TransportHandle,
     tx: &mpsc::Sender<ServerEvent>,
     remote_addr: SocketAddr,
@@ -3881,9 +3893,7 @@ async fn dispatch_server_info(
                     nonce: parse_server_info_query_nonce(server_info_payload).unwrap_or_default(),
                     payload: Bytes::copy_from_slice(server_info_payload),
                 },
-            )
-            .await
-            .map_err(|_| TransportError::EventChannelClosed)?;
+            )?;
             return Ok(true);
         }
     }
@@ -4130,10 +4140,7 @@ async fn dispatch_wire_frame(
             let Some(peer) = active_peer else {
                 return Ok(());
             };
-            if !is_valid_pong(bytes) {
-                return Ok(());
-            }
-            *peer.last_seen.lock() = Instant::now();
+            receive_pong(peer, bytes);
         }
         PacketProperty::MtuCheck => {
             let Some(peer) = active_peer else {
@@ -4173,9 +4180,7 @@ async fn dispatch_wire_frame(
                         local_addr,
                         token,
                     },
-                )
-                .await
-                .map_err(|_| TransportError::EventChannelClosed)?;
+                )?;
             }
         }
         PacketProperty::Ack => {
@@ -4193,7 +4198,7 @@ async fn dispatch_wire_frame(
                 dispatch_message(handle, tx, peer, frame).await?;
             }
         }
-        _ => cold_ignored_property(remote_addr, property).await,
+        _ => cold_ignored_property(remote_addr, property),
     }
     Ok(())
 }
@@ -4208,6 +4213,20 @@ struct MessageFrame<'a> {
 }
 
 impl<'a> MessageFrame<'a> {
+    #[inline]
+    fn event(&self, peer: &Arc<PeerState>) -> ServerEvent {
+        ServerEvent::Message {
+            peer: peer.id,
+            session: PeerSession {
+                peer: peer.id,
+                state: peer.clone(),
+            },
+            channel: self.channel,
+            delivery: self.delivery,
+            payload: Bytes::copy_from_slice(self.payload),
+        }
+    }
+
     fn unreliable(channel: u8, payload: &'a [u8]) -> Self {
         Self {
             channel,
@@ -4220,6 +4239,20 @@ impl<'a> MessageFrame<'a> {
     }
 }
 
+#[inline]
+fn dispatch_lossy_message(
+    handle: &TransportHandle,
+    tx: &mpsc::Sender<ServerEvent>,
+    peer: &Arc<PeerState>,
+    frame: MessageFrame<'_>,
+) -> Result<()> {
+    let event = frame.event(peer);
+    if !handle.route_realtime(&event, peer) && handle.is_current_peer_state(peer.id, peer) {
+        enqueue_lossy_event(tx, event)?;
+    }
+    Ok(())
+}
+
 async fn dispatch_message(
     handle: &TransportHandle,
     tx: &mpsc::Sender<ServerEvent>,
@@ -4227,12 +4260,12 @@ async fn dispatch_message(
     frame: MessageFrame<'_>,
 ) -> Result<()> {
     let MessageFrame {
-        channel,
         delivery,
         sequence,
         channel_id,
         payload,
         fragment,
+        ..
     } = frame;
     if fragment.as_ref().is_some_and(|fragment| {
         !matches!(
@@ -4258,16 +4291,7 @@ async fn dispatch_message(
         return Ok(());
     }
     *peer.last_seen.lock() = Instant::now();
-    let make_event = || ServerEvent::Message {
-        peer: peer.id,
-        session: PeerSession {
-            peer: peer.id,
-            state: peer.clone(),
-        },
-        channel,
-        delivery,
-        payload: Bytes::copy_from_slice(payload),
-    };
+    let make_event = || frame.event(peer);
     let result = match delivery {
         DeliveryMethod::ReliableOrdered => admit_reliable_ordered(
             handle, tx, peer.id, peer, channel_id, sequence, make_event, fragment,
@@ -4280,11 +4304,7 @@ async fn dispatch_message(
                 .await;
         }
         DeliveryMethod::Unreliable | DeliveryMethod::Sequenced => {
-            let event = make_event();
-            if !handle.route_realtime(&event, peer) && handle.is_current_peer_state(peer.id, peer) {
-                enqueue_lossy_event(tx, event).await?;
-            }
-            return Ok(());
+            return dispatch_lossy_message(handle, tx, peer, frame);
         }
     };
     if matches!(result, Err(TransportError::InvalidFragment(_))) {
@@ -4362,7 +4382,7 @@ async fn dispatch_reliable_sequenced(
 /// acknowledgements, peer-not-found, broadcast, empty — are rare on a healthy wire, so their
 /// logging stays out of the per-datagram dispatch path.
 #[cold]
-async fn cold_ignored_property(remote_addr: SocketAddr, property: PacketProperty) {
+fn cold_ignored_property(remote_addr: SocketAddr, property: PacketProperty) {
     debug!("ignored packet property {property:?} from {remote_addr}");
 }
 
@@ -5213,10 +5233,7 @@ fn looks_like_server_info_payload(bytes: &[u8]) -> bool {
 
 // Reserve without awaiting: unauthenticated work cannot stall receive workers or
 // occupy more than this prefix of the shared queue. Authenticated event semantics stay unchanged.
-async fn enqueue_pre_auth_event(
-    tx: &mpsc::Sender<ServerEvent>,
-    event: ServerEvent,
-) -> Result<bool> {
+fn enqueue_pre_auth_event(tx: &mpsc::Sender<ServerEvent>, event: ServerEvent) -> Result<bool> {
     let Some(mut permits) = reserve_pre_auth_events(tx, 1)? else {
         return Ok(false);
     };
@@ -5253,7 +5270,7 @@ fn try_reserve_lifecycle_event(
     }
 }
 
-async fn enqueue_lossy_event(tx: &mpsc::Sender<ServerEvent>, event: ServerEvent) -> Result<()> {
+fn enqueue_lossy_event(tx: &mpsc::Sender<ServerEvent>, event: ServerEvent) -> Result<()> {
     match tx.try_send(event) {
         Ok(()) => Ok(()),
         Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
@@ -5916,7 +5933,7 @@ async fn process_merged_packet(
         let packet = &entries[2..2 + size];
         entries = &entries[2 + size..];
         if !is_nested_merged_packet(packet)
-            && !dispatch_server_info(handle, tx, remote_addr, packet).await?
+            && !dispatch_server_info(handle, tx, remote_addr, packet)?
         {
             dispatch_inner_wire_frame(handle, tx, remote_addr, packet, peer).await?;
         }
@@ -6114,8 +6131,16 @@ async fn timeout_loop(handle: TransportHandle, tx: mpsc::Sender<ServerEvent>) {
     let mut tick = time::interval(Duration::from_millis(200).min(handle.disconnect_timeout));
     tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut cursor = 0u32;
+    let stopping = handle.shutdown_notify.notified();
+    tokio::pin!(stopping);
     while !handle.shutdown.load(Ordering::Relaxed) {
-        tick.tick().await;
+        tokio::select! {
+            _ = &mut stopping => break,
+            _ = tick.tick() => {}
+        }
+        if handle.shutdown.load(Ordering::Relaxed) {
+            break;
+        }
         let now = Instant::now();
         handle
             .pending_requests
@@ -6420,8 +6445,11 @@ async fn reliable_maintenance_loop(handle: TransportHandle) {
     ping_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut builder = MergedDatagramBuilder::new();
     let mut retransmits: Vec<(Vec<u8>, u64)> = Vec::new();
+    let stopping = handle.shutdown_notify.notified();
+    tokio::pin!(stopping);
     while !handle.shutdown.load(Ordering::Relaxed) {
         let ping_due = tokio::select! {
+            _ = &mut stopping => break,
             _ = ping_tick.tick() => true,
             _ = retransmit_tick.tick() => false,
         };
@@ -9727,6 +9755,103 @@ mod tests {
 
     #[tokio::test]
     #[cfg(target_os = "linux")]
+    async fn receiver_sentinel_exits_on_shutdown_even_before_first_poll() {
+        for poll_first in [false, true] {
+            let stopping = Arc::new(Notify::new());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            spawn_receiver_sentinel(stopping.clone(), tx);
+            if poll_first {
+                tokio::task::yield_now().await;
+            }
+            stopping.notify_waiters();
+            // The Tokio runtime is still live. Only the sentinel can drop tx.
+            assert!(time::timeout(Duration::from_secs(1), rx)
+                .await
+                .unwrap()
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_idle_receive_workers_without_network_traffic() {
+        for workers in [1, 2] {
+            let (handle, tx, mut rx) =
+                TransportHandle::bind_with_options(loopback_addr(0), true, true, 1, workers)
+                    .await
+                    .unwrap();
+            drop(tx);
+            tokio::task::yield_now().await;
+            handle.shutdown();
+            assert!(time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_and_async_dispatch_distinguish_closed_from_full_lossy_queues() {
+        let (handle, tx, rx) =
+            TransportHandle::bind_with_options(loopback_addr(0), true, true, 1, 0)
+                .await
+                .unwrap();
+        let peer = test_peer_state(1);
+        let addr = peer.addr;
+        handle.by_addr.insert(addr, peer.id);
+        handle.peers.insert(peer.id, peer);
+        let mut packet = [PacketProperty::Unreliable as u8, channels::VOICE, 42];
+        tx.try_send(ServerEvent::PeerConnected(1)).unwrap();
+        assert!(try_dispatch_sync_datagram(&handle, &tx, addr, &mut packet).unwrap());
+        process_packet_in_place(&handle, &tx, addr, &mut packet)
+            .await
+            .unwrap();
+        drop(rx);
+        assert!(matches!(
+            try_dispatch_sync_datagram(&handle, &tx, addr, &mut packet),
+            Err(TransportError::EventChannelClosed)
+        ));
+        assert!(matches!(
+            process_packet_in_place(&handle, &tx, addr, &mut packet).await,
+            Err(TransportError::EventChannelClosed)
+        ));
+        handle.set_realtime_handler(Some(Arc::new(|_, _| true)));
+        assert!(try_dispatch_sync_datagram(&handle, &tx, addr, &mut packet).unwrap());
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn sync_dispatch_validates_pong_and_leaves_other_datagrams_for_async_dispatch() {
+        let (handle, tx, mut rx) =
+            TransportHandle::bind_with_options(loopback_addr(0), true, true, 1, 0)
+                .await
+                .unwrap();
+        let peer = test_peer_state(1);
+        let addr = peer.addr;
+        handle.by_addr.insert(addr, peer.id);
+        handle.peers.insert(peer.id, peer.clone());
+        let before = Instant::now() - Duration::from_millis(10);
+        *peer.last_seen.lock() = before;
+        let mut pong = [PacketProperty::Pong as u8; 11];
+        assert!(try_dispatch_sync_datagram(&handle, &tx, addr, &mut pong[..10]).unwrap());
+        assert_eq!(*peer.last_seen.lock(), before);
+        assert!(try_dispatch_sync_datagram(&handle, &tx, addr, &mut pong).unwrap());
+        assert!(*peer.last_seen.lock() > before);
+        let mut ping = build_ping_packet(0, 42);
+        assert!(!try_dispatch_sync_datagram(&handle, &tx, addr, &mut ping).unwrap());
+        assert_eq!(ping, build_ping_packet(0, 42));
+        let mut query = vec![0; SERVER_INFO_MIN_REQUEST_BYTES];
+        query[..4].copy_from_slice(&SERVER_INFO_QUERY_MAGIC.to_le_bytes());
+        query[4..6].copy_from_slice(&SERVER_INFO_PROTOCOL_VERSION.to_le_bytes());
+        assert!(try_dispatch_sync_datagram(&handle, &tx, addr, &mut query).unwrap());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ServerEvent::UnconnectedRequest { .. })
+        ));
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
     async fn blocking_receiver_observes_runtime_drop_even_with_ready_datagrams() {
         let (handle, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
         let socket = std::net::UdpSocket::bind(loopback_addr(0)).unwrap();
@@ -9755,18 +9880,12 @@ mod tests {
     async fn preauth_queue_is_bounded_without_blocking_receive_workers() {
         let (tx, mut rx) = mpsc::channel(8192);
         for _ in 0..pre_auth::MAX_PENDING_REQUESTS {
-            assert!(enqueue_pre_auth_event(&tx, ServerEvent::PeerConnected(0))
-                .await
-                .unwrap());
+            assert!(enqueue_pre_auth_event(&tx, ServerEvent::PeerConnected(0)).unwrap());
         }
-        assert!(!enqueue_pre_auth_event(&tx, ServerEvent::PeerConnected(0))
-            .await
-            .unwrap());
+        assert!(!enqueue_pre_auth_event(&tx, ServerEvent::PeerConnected(0)).unwrap());
         assert_eq!(rx.len(), pre_auth::MAX_PENDING_REQUESTS);
         rx.recv().await.unwrap();
-        assert!(enqueue_pre_auth_event(&tx, ServerEvent::PeerConnected(0))
-            .await
-            .unwrap());
+        assert!(enqueue_pre_auth_event(&tx, ServerEvent::PeerConnected(0)).unwrap());
     }
 
     #[tokio::test]
