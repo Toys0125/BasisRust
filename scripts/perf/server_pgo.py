@@ -17,6 +17,7 @@ import shutil
 import statistics
 import subprocess
 import tarfile
+from xml.dom import minidom
 
 import avatar_benchmark
 from avatar_benchmark import run_workload, select_port, workload_metadata, write_json
@@ -117,6 +118,31 @@ def check_artifacts(artifacts):
     for artifact in artifacts.values():
         if sha256(Path(artifact['path'])) != artifact['sha256']:
             raise ValueError('Frozen artifact changed: ' + artifact['path'])
+
+
+def write_checksums(root):
+    manifest = root / 'SHA256SUMS'
+    names = sorted(path.relative_to(root).as_posix() for path in root.rglob('*')
+                   if path.is_file() and path != manifest)
+    manifest.write_text(''.join(f'{sha256(root / name)}  {name}\n' for name in names),
+                        encoding='utf-8', newline='\n')
+
+
+def write_packaged_config(source, destination):
+    """Format the packaged copy only, preserving text and comments in the sample."""
+    def strip_whitespace(node):
+        for child in list(node.childNodes):
+            if child.nodeType == child.TEXT_NODE and not child.data.strip():
+                node.removeChild(child)
+            elif child.hasChildNodes():
+                strip_whitespace(child)
+
+    with minidom.parse(str(source)) as document:
+        strip_whitespace(document)
+        pretty = document.documentElement.toprettyxml(indent='  ', newl='\n')
+    if '\n  <' not in pretty or not pretty.endswith('\n'):
+        raise ValueError(f'{source} was not pretty-printed')
+    destination.write_text(pretty, encoding='utf-8', newline='\n')
 
 
 def host_controls():
@@ -472,7 +498,7 @@ class Pipeline:
         shutil.copy2(binary['path'], staging / executable_name('basis-server-console', self.target))
         shutil.copy2(self.source / 'BasisRustServer/Config.xml', staging / 'Config.xml')
         shutil.copy2(self.root / 'PGO-VALIDATION.md', staging / 'PGO-VALIDATION.md')
-        (staging / 'SHA256SUMS').write_text(''.join(f'{sha256(p)}  {p.name}\n' for p in sorted(staging.iterdir()) if p.is_file()))
+        write_checksums(staging)
         check_artifacts({'server': binary, 'client': self.client})
         self.verify_source()
         release = self.root / 'release'
@@ -480,10 +506,28 @@ class Pipeline:
         shutil.copy2(binary['path'], release / executable_name('basis-server-console', self.target))
         shutil.copy2(self.client['path'], release / executable_name('basis-rust-client', self.host_target))
         shutil.copy2(self.root / 'PGO-VALIDATION.md', release / 'PGO-VALIDATION.md')
-        (release / 'SHA256SUMS').write_text(''.join(f'{sha256(p)}  {p.name}\n' for p in sorted(release.iterdir()) if p.is_file()))
+        write_checksums(release)
         with tarfile.open(dist / ('BasisRust-server-' + self.target + '-pgo.tar.gz'), 'w:gz') as archive:
             for path in sorted(staging.iterdir()):
                 archive.add(path, arcname=path.name)
+        if self.options.release_package is not None:
+            self.stage_release_package(release, self.options.release_package)
+
+    def stage_release_package(self, release, package):
+        """Stage the standard platform archive from the qualified exports."""
+        package.mkdir(parents=True)  # Never include an earlier build's files.
+        shutil.copy2(ROOT / 'README.md', package)
+        server = package / 'server'
+        server.mkdir()
+        shutil.copy2(release / executable_name('basis-server-console', self.target), server)
+        shutil.copy2(release / 'PGO-VALIDATION.md', server)
+        write_packaged_config(self.source / 'BasisRustServer/Config.xml', server / 'Config.xml')
+        if not self.target.endswith('-musl'):
+            client = package / 'client'
+            client.mkdir()
+            shutil.copy2(release / executable_name('basis-rust-client', self.host_target), client)
+            write_packaged_config(self.source / 'BasisRustClient/Config.xml', client / 'Config.xml')
+        write_checksums(package)
 
 
 def parse_options(argv=None):
@@ -500,7 +544,10 @@ def parse_options(argv=None):
     parser.add_argument('--evaluation-rounds', type=int, default=4)
     parser.add_argument('--server-cpus')
     parser.add_argument('--client-cpus')
-    parser.add_argument('--smoke', action='store_true', help='Short end-to-end CI check with the selected population and fallback; never packages a distributable')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--smoke', action='store_true', help='Short end-to-end CI check with the selected population and fallback; never packages a distributable')
+    mode.add_argument('--release-package', type=Path,
+                      help='Also stage the standard platform archive in a fresh directory after qualification')
     args = parser.parse_args(argv)
     if platform.system() not in ('Linux', 'Windows', 'Darwin'):
         parser.error('PGO qualification requires a supported native Linux, Windows or macOS runner')

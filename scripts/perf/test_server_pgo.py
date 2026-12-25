@@ -1,4 +1,5 @@
 """Test fail-closed promotion, fresh profiles and bounded fallback boundaries."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -6,7 +7,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from server_pgo import Pipeline, build_environment, populations, require_valid, parse_options, native_target, executable_name, generation_flags, COMMON_FLAGS, server_flags
+from server_pgo import (COMMON_FLAGS, ROOT, TARGETS, Pipeline, build_environment, executable_name,
+                        generation_flags, native_target, parse_options, populations, require_valid,
+                        server_flags, write_checksums, write_packaged_config)
 
 
 class PromotionTests(unittest.TestCase):
@@ -39,6 +42,7 @@ class PromotionTests(unittest.TestCase):
             args = parse_options(['--output', '/tmp/pgo-options-test', *extra])
             self.assertEqual((args.clients, args.minimum_clients), (300, 100))
             self.assertEqual(args.avatar_motion, 'random-walk')
+            self.assertIsNone(args.release_package)
         custom = parse_options(['--output', '/tmp/pgo-options-test', '--smoke',
                                 '--clients', '150', '--minimum-clients', '100'])
         self.assertEqual((custom.clients, custom.minimum_clients), (150, 100))
@@ -50,6 +54,9 @@ class PromotionTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 parse_options(['--output', '/tmp/pgo-options-test', '--smoke',
                                '--clients', '100', '--minimum-clients', '99'])
+            with self.assertRaises(SystemExit):
+                parse_options(['--output', '/tmp/pgo-options-test', '--smoke',
+                               '--release-package', 'package'])
 
     def test_profiles_cannot_cross_native_targets(self):
         hosts = ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu',
@@ -68,21 +75,26 @@ class PromotionTests(unittest.TestCase):
         self.assertEqual(executable_name('llvm-profdata', hosts[3]), 'llvm-profdata')
 
     def test_package_exports_only_the_validated_pair_and_markdown(self):
-        from types import SimpleNamespace
         from avatar_tuning import sha256
         import tarfile
-        for target in ['x86_64-pc-windows-msvc', 'x86_64-unknown-linux-musl']:
-            with tempfile.TemporaryDirectory() as tmp:
+        for target in TARGETS:
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 server = root / 'frozen-server'; server.write_bytes(b'validated PGO')
                 client = root / 'frozen-client'; client.write_bytes(b'shared client')
                 source = root / 'source/BasisRustServer'; source.mkdir(parents=True)
-                (source / 'Config.xml').write_text('<Configuration/>')
+                sample = b'<Configuration>\r\n    <SetPort>4296</SetPort>\r\n</Configuration>'
+                (source / 'Config.xml').write_bytes(sample)
+                if not target.endswith('-musl'):
+                    client_source = root / 'source/BasisRustClient'
+                    client_source.mkdir()
+                    (client_source / 'Config.xml').write_bytes(b'<Configuration><Port>4296</Port></Configuration>')
                 (root / 'PGO-VALIDATION.md').write_text('Valid test report')
                 pipeline = object.__new__(Pipeline)
                 pipeline.root = root; pipeline.source = root / 'source'; pipeline.target = target
                 pipeline.host_target = target.replace('-musl', '-gnu')
-                pipeline.options = SimpleNamespace(smoke=False)
+                package = root / 'standard release'
+                pipeline.options = parse_options(['--output', str(root), '--release-package', str(package)])
                 pipeline.verify_source = lambda: None
                 binary = {'path': str(server), 'sha256': sha256(server)}
                 pipeline.client = {'path': str(client), 'sha256': sha256(client)}
@@ -101,12 +113,50 @@ class PromotionTests(unittest.TestCase):
                     self.assertEqual(set(archive.getnames()),
                                      {executable_name('basis-server-console', target),
                                       'Config.xml', 'PGO-VALIDATION.md', 'SHA256SUMS'})
+                    self.assertEqual(archive.extractfile('Config.xml').read(), sample)
+                self.assertEqual((source / 'Config.xml').read_bytes(), sample)
+                self.assert_platform_package(package, target)
+                with self.assertRaises(FileExistsError):
+                    pipeline.stage_release_package(release, package)
+
+    def assert_platform_package(self, package, target):
+        suffix = '.exe' if 'windows' in target else ''
+        files = {
+            'README.md': (ROOT / 'README.md').read_bytes(),
+            'server/PGO-VALIDATION.md': b'Valid test report',
+            'server/basis-server-console' + suffix: b'validated PGO',
+            'server/Config.xml': b'<Configuration>\n  <SetPort>4296</SetPort>\n</Configuration>\n',
+        }
+        if target.endswith('-musl'):
+            self.assertFalse((package / 'client').exists())
+        else:
+            files['client/basis-rust-client' + suffix] = b'shared client'
+            files['client/Config.xml'] = b'<Configuration>\n  <Port>4296</Port>\n</Configuration>\n'
+        checksums = ''.join(f'{hashlib.sha256(data).hexdigest()}  {name}\n'
+                            for name, data in sorted(files.items()))
+        files['SHA256SUMS'] = checksums.encode()
+        self.assertEqual({path.relative_to(package).as_posix(): path.read_bytes()
+                          for path in package.rglob('*') if path.is_file()}, files)
+        write_checksums(package)
+        self.assertEqual((package / 'SHA256SUMS').read_bytes(), files['SHA256SUMS'])
+
+    def test_packaged_config_preserves_text_and_rejects_empty_configuration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, dest = Path(tmp) / 'sample.xml', Path(tmp) / 'Config.xml'
+            source.write_bytes(b'<Configuration/>')
+            with self.assertRaisesRegex(ValueError, 'pretty-printed'):
+                write_packaged_config(source, dest)
+            self.assertFalse(dest.exists())
+            source.write_bytes(b'<Configuration><!--sample--><Name> A &amp; B </Name></Configuration>')
+            write_packaged_config(source, dest)
+            self.assertEqual(dest.read_bytes(), b'<Configuration>\n  <!--sample-->\n  <Name> A &amp; B </Name>\n</Configuration>\n')
 
     def test_macos_retention_is_matched_across_server_stages(self):
+        profiles = Path('/tmp/fresh-profiles')
         for target in ['aarch64-apple-darwin', 'x86_64-unknown-linux-gnu',
                        'x86_64-pc-windows-msvc']:
-            flags = generation_flags(target, Path('/tmp/fresh-profiles'))
-            self.assertIn('-Cprofile-generate=/tmp/fresh-profiles', flags)
+            flags = generation_flags(target, profiles)
+            self.assertIn(f'-Cprofile-generate={profiles}', flags)
             self.assertEqual('-Clink-dead-code=yes' in flags, target == 'aarch64-apple-darwin')
             self.assertTrue(flags.startswith(server_flags(target)))
             self.assertEqual('-Clink-dead-code=yes' in server_flags(target), target == 'aarch64-apple-darwin')
