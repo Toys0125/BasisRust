@@ -3,21 +3,42 @@ use std::{collections::HashMap, sync::Arc};
 
 #[derive(Debug, Clone, Default)]
 pub struct NetIdState {
-    by_name: Arc<RwLock<HashMap<String, u16>>>,
-    next_id: Arc<RwLock<u32>>,
-    per_peer_assigned: Arc<RwLock<HashMap<u16, usize>>>,
-    reserved_name: Option<Arc<str>>,
+    inner: Arc<RwLock<NetIdTable>>,
+}
+
+#[derive(Debug, Default)]
+struct NetIdTable {
+    by_name: HashMap<String, u16>,
+    // Keep one past u16::MAX representable so exhaustion cannot wrap to ID zero.
+    next_id: u32,
+    per_peer_assigned: HashMap<u16, usize>,
+    reserved_name: Option<String>,
+}
+
+impl NetIdTable {
+    fn reset(&mut self) {
+        self.by_name.clear();
+        self.per_peer_assigned.clear();
+        self.next_id = if let Some(name) = &self.reserved_name {
+            self.by_name.insert(name.clone(), 0);
+            1
+        } else {
+            0
+        };
+    }
 }
 
 impl NetIdState {
     /// Reserve a server-owned shared service before accepting client registrations.
     /// Clients may discover the existing mapping without creating or owning it.
     pub fn with_reserved_name(name: &str) -> Self {
+        let mut table = NetIdTable {
+            reserved_name: Some(name.to_owned()),
+            ..NetIdTable::default()
+        };
+        table.reset();
         Self {
-            by_name: Arc::new(RwLock::new(HashMap::from([(name.to_owned(), 0)]))),
-            next_id: Arc::new(RwLock::new(1)),
-            reserved_name: Some(Arc::from(name)),
-            ..Self::default()
+            inner: Arc::new(RwLock::new(table)),
         }
     }
 
@@ -27,65 +48,84 @@ impl NetIdState {
         peer_id: u16,
         max_per_peer: usize,
     ) -> Option<(u16, bool)> {
-        if let Some(id) = self.by_name.read().get(name).copied() {
+        let mut table = self.inner.write();
+        if let Some(&id) = table.by_name.get(name) {
             return Some((id, true));
         }
-        let mut by_name = self.by_name.write();
-        if let Some(id) = by_name.get(name).copied() {
-            return Some((id, true));
-        }
-        let mut counts = self.per_peer_assigned.write();
-        let assigned = counts.get(&peer_id).copied().unwrap_or(0);
+        let assigned = table.per_peer_assigned.get(&peer_id).copied().unwrap_or(0);
         if assigned >= max_per_peer {
             return None;
         }
-        let mut next = self.next_id.write();
-        if *next > u16::MAX as u32 {
-            return None;
-        }
-        let id = *next as u16;
-        *next += 1;
-        by_name.insert(name.to_string(), id);
-        counts.insert(peer_id, assigned + 1);
+        let id = u16::try_from(table.next_id).ok()?;
+        table.next_id += 1;
+        table.by_name.insert(name.to_owned(), id);
+        table.per_peer_assigned.insert(peer_id, assigned + 1);
         Some((id, false))
     }
 
     pub fn remove_peer(&self, peer_id: u16) {
-        self.per_peer_assigned.write().remove(&peer_id);
+        self.inner.write().per_peer_assigned.remove(&peer_id);
     }
 
     pub fn find(&self, name: &str) -> Option<u16> {
-        self.by_name.read().get(name).copied()
+        self.inner.read().by_name.get(name).copied()
     }
 
     pub fn all(&self) -> Vec<(String, u16)> {
-        self.by_name
+        self.inner
             .read()
+            .by_name
             .iter()
             .map(|(name, id)| (name.clone(), *id))
             .collect()
     }
 
     pub fn reset(&self) {
-        // Match registration's lock order and keep the reserved mapping visible
-        // throughout reset; a client must never win a new allocation for it.
-        let mut by_name = self.by_name.write();
-        let mut counts = self.per_peer_assigned.write();
-        let mut next_id = self.next_id.write();
-        by_name.clear();
-        counts.clear();
-        *next_id = if let Some(name) = &self.reserved_name {
-            by_name.insert(name.to_string(), 0);
-            1
-        } else {
-            0
-        };
+        self.inner.write().reset();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_registration_charges_only_the_winner_and_reset_keeps_the_reservation() {
+        let state = NetIdState::with_reserved_name("service");
+        let start = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            [1, 2]
+                .map(|peer| {
+                    let start = &start;
+                    let state = state.clone();
+                    scope.spawn(move || {
+                        start.wait();
+                        state.add_or_find_for_peer("shared", peer, 1).unwrap()
+                    })
+                })
+                .map(|worker| worker.join().unwrap())
+        });
+        assert!(matches!(
+            results,
+            [(1, false), (1, true)] | [(1, true), (1, false)]
+        ));
+        let (winner, other) = if results[0].1 { (2, 1) } else { (1, 2) };
+        assert_eq!(state.add_or_find_for_peer("extra", winner, 1), None);
+        assert_eq!(
+            state.add_or_find_for_peer("extra", other, 1),
+            Some((2, false))
+        );
+        state.reset();
+        assert_eq!(state.all(), vec![("service".into(), 0)]);
+        assert_eq!(
+            state.add_or_find_for_peer("service", winner, 0),
+            Some((0, true))
+        );
+        assert_eq!(
+            state.add_or_find_for_peer("next", winner, 1),
+            Some((1, false))
+        );
+    }
 
     #[test]
     fn net_id_namespace_exhausts_gracefully_and_preserves_live_names_until_reset() {

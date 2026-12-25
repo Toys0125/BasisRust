@@ -11,9 +11,77 @@ use std::{
 
 #[derive(Debug, Clone, Default)]
 pub struct ResourceState {
-    resources: Arc<RwLock<HashMap<String, ResourceManagementMessage>>>,
-    creator_counts: Arc<RwLock<HashMap<String, usize>>>,
-    preload_sessions: Arc<RwLock<HashMap<String, PreloadSession>>>,
+    inner: Arc<RwLock<ResourceTable>>,
+}
+
+#[derive(Debug, Default)]
+struct ResourceTable {
+    resources: HashMap<String, ResourceManagementMessage>,
+    creator_counts: HashMap<String, usize>,
+    preload_sessions: HashMap<String, PreloadSession>,
+}
+
+impl ResourceTable {
+    fn insert(&mut self, message: ResourceManagementMessage, max_per_creator: usize) -> bool {
+        let id = &message.loaded_net_id;
+        if id.is_empty() || self.resources.contains_key(id) {
+            return false;
+        }
+        let creator = &message.uuid_of_creator;
+        if !creator.is_empty() {
+            let count = self.creator_counts.get(creator).copied().unwrap_or(0);
+            if count >= max_per_creator {
+                return false;
+            }
+            self.creator_counts.insert(creator.clone(), count + 1);
+        }
+        self.resources.insert(id.clone(), message);
+        true
+    }
+
+    fn remove(&mut self, id: &str) -> Option<ResourceManagementMessage> {
+        let removed = self.resources.remove(id)?;
+        self.preload_sessions.remove(id);
+        let creator = &removed.uuid_of_creator;
+        if let Some(count) = self.creator_counts.get_mut(creator) {
+            *count -= 1;
+            if *count == 0 {
+                self.creator_counts.remove(creator);
+            }
+        }
+        Some(removed)
+    }
+
+    // Selection and cleanup share the caller's write guard. An ID cannot be
+    // reused for a different creator or a persistent resource between them.
+    fn unload_matching(
+        &mut self,
+        matches: impl Fn(&ResourceManagementMessage) -> bool,
+    ) -> Vec<UnloadResource> {
+        let unloads: Vec<_> = self
+            .resources
+            .values()
+            .filter(|resource| matches(resource))
+            .map(|resource| UnloadResource {
+                mode: resource.mode,
+                loaded_net_id: resource.loaded_net_id.clone(),
+            })
+            .collect();
+        for unload in &unloads {
+            self.remove(&unload.loaded_net_id);
+        }
+        unloads
+    }
+
+    fn finish_preloads(
+        &mut self,
+        mut complete: impl FnMut(&mut PreloadSession) -> bool,
+    ) -> Vec<SpawnPreloadedMessage> {
+        self.preload_sessions
+            .extract_if(|_, session| complete(session))
+            .map(|(loaded_net_id, _)| SpawnPreloadedMessage { loaded_net_id })
+            .collect()
+    }
 }
 
 impl ResourceState {
@@ -26,33 +94,7 @@ impl ResourceState {
         message: ResourceManagementMessage,
         max_per_creator: usize,
     ) -> bool {
-        self.insert_resource(&mut self.resources.write(), message, max_per_creator)
-    }
-
-    fn insert_resource(
-        &self,
-        resources: &mut HashMap<String, ResourceManagementMessage>,
-        message: ResourceManagementMessage,
-        max_per_creator: usize,
-    ) -> bool {
-        let id = message.loaded_net_id.clone();
-        if id.is_empty() {
-            return false;
-        }
-        let creator = message.uuid_of_creator.clone();
-        if resources.contains_key(&id) {
-            return false;
-        }
-        if !creator.is_empty() {
-            let mut counts = self.creator_counts.write();
-            let count = counts.get(&creator).copied().unwrap_or(0);
-            if count >= max_per_creator {
-                return false;
-            }
-            counts.insert(creator.clone(), count + 1);
-        }
-        resources.insert(id, message);
-        true
+        self.inner.write().insert(message, max_per_creator)
     }
 
     pub fn unload_resource(&self, id: &str) -> Option<ResourceManagementMessage> {
@@ -65,32 +107,11 @@ impl ResourceState {
         id: &str,
         allowed: impl FnOnce(&ResourceManagementMessage) -> bool,
     ) -> Option<ResourceManagementMessage> {
-        let mut resources = self.resources.write();
-        if !allowed(resources.get(id)?) {
+        let mut table = self.inner.write();
+        if !allowed(table.resources.get(id)?) {
             return None;
         }
-        let removed = resources.remove(id)?;
-        // Keep the resource lock until cleanup completes so a replacement with
-        // the same ID cannot lose its preload session or creator accounting.
-        self.preload_sessions.write().remove(id);
-        self.note_resource_removed(&removed.uuid_of_creator);
-        Some(removed)
-    }
-
-    fn note_resource_removed(&self, creator: &str) {
-        if creator.is_empty() {
-            return;
-        }
-        let mut counts = self.creator_counts.write();
-        match counts.get(creator).copied() {
-            Some(0) | None => {}
-            Some(1) => {
-                counts.remove(creator);
-            }
-            Some(count) => {
-                counts.insert(creator.to_string(), count - 1);
-            }
-        }
+        table.remove(id)
     }
 
     pub fn modify_resource(&self, message: &ModifyResource) -> bool {
@@ -105,8 +126,8 @@ impl ResourceState {
         message: &ModifyResource,
         allowed: impl FnOnce(&ResourceManagementMessage) -> bool,
     ) -> Option<ModifyResource> {
-        let mut resources = self.resources.write();
-        let resource = resources.get_mut(&message.loaded_net_id)?;
+        let mut table = self.inner.write();
+        let resource = table.resources.get_mut(&message.loaded_net_id)?;
         if !allowed(resource) {
             return None;
         }
@@ -128,94 +149,46 @@ impl ResourceState {
     /// Complete a scene switch without unloading the scene being spawned.
     /// A stale spawn signal must never clear the current scenes.
     pub fn scene_unloads_except(&self, keep: Option<&str>) -> Vec<UnloadResource> {
-        let mut resources = self.resources.write();
+        let mut table = self.inner.write();
         if let Some(id) = keep {
-            if resources.get(id).is_none_or(|resource| resource.mode != 1) {
+            if table
+                .resources
+                .get(id)
+                .is_none_or(|resource| resource.mode != 1)
+            {
                 return Vec::new();
             }
         }
-        let scene_ids: Vec<String> = resources
-            .iter()
-            .filter_map(|(id, resource)| {
-                (resource.mode == 1 && Some(id.as_str()) != keep).then_some(id.clone())
-            })
-            .collect();
-        let mut sessions = self.preload_sessions.write();
-        scene_ids
-            .into_iter()
-            .filter_map(|id| {
-                resources.remove(&id).map(|resource| {
-                    sessions.remove(&id);
-                    self.note_resource_removed(&resource.uuid_of_creator);
-                    UnloadResource {
-                        mode: resource.mode,
-                        loaded_net_id: id,
-                    }
-                })
-            })
-            .collect()
+        table.unload_matching(|resource| {
+            resource.mode == 1 && Some(resource.loaded_net_id.as_str()) != keep
+        })
     }
 
     pub fn reset_non_persistent(&self) -> Vec<UnloadResource> {
-        let ids: Vec<String> = self
-            .resources
-            .read()
-            .iter()
-            .filter_map(|(id, resource)| (!resource.persist).then_some(id.clone()))
-            .collect();
-        let mut resources = self.resources.write();
-        ids.into_iter()
-            .filter_map(|id| {
-                resources.remove(&id).map(|resource| {
-                    self.note_resource_removed(&resource.uuid_of_creator);
-                    UnloadResource {
-                        mode: resource.mode,
-                        loaded_net_id: id,
-                    }
-                })
-            })
-            .collect()
+        self.inner
+            .write()
+            .unload_matching(|resource| !resource.persist)
     }
 
     pub fn reset(&self) {
-        self.resources.write().clear();
-        self.creator_counts.write().clear();
-        self.preload_sessions.write().clear();
+        *self.inner.write() = ResourceTable::default();
     }
 
     pub fn all_resources(&self) -> Vec<ResourceManagementMessage> {
-        self.resources.read().values().cloned().collect()
+        self.inner.read().resources.values().cloned().collect()
     }
 
     pub fn contains_resource(&self, id: &str) -> bool {
-        self.resources.read().contains_key(id)
+        self.inner.read().resources.contains_key(id)
     }
 
     pub fn remove_creator_non_persistent(&self, creator: &str) -> Vec<UnloadResource> {
         if creator.is_empty() {
             return Vec::new();
         }
-        let ids: Vec<String> = self
-            .resources
-            .read()
-            .iter()
-            .filter_map(|(id, resource)| {
-                (!resource.persist && resource.uuid_of_creator == creator).then_some(id.clone())
-            })
-            .collect();
-        let mut resources = self.resources.write();
-        ids.into_iter()
-            .filter_map(|id| {
-                resources.remove(&id).map(|resource| {
-                    self.preload_sessions.write().remove(&id);
-                    self.note_resource_removed(&resource.uuid_of_creator);
-                    UnloadResource {
-                        mode: resource.mode,
-                        loaded_net_id: id,
-                    }
-                })
-            })
-            .collect()
+        self.inner
+            .write()
+            .unload_matching(|resource| !resource.persist && resource.uuid_of_creator == creator)
     }
 
     pub fn start_preload(
@@ -224,16 +197,15 @@ impl ResourceState {
         peers: &[u16],
         max_per_creator: usize,
     ) -> bool {
-        let mut resources = self.resources.write();
-        if !self.insert_resource(&mut resources, resource.clone(), max_per_creator) {
+        let mut table = self.inner.write();
+        let id = resource.loaded_net_id.clone();
+        if !table.insert(resource, max_per_creator) {
             return false;
         }
-        self.preload_sessions.write().insert(
-            resource.loaded_net_id.clone(),
+        table.preload_sessions.insert(
+            id,
             PreloadSession {
-                ready_peers: HashSet::new(),
-                failed_peers: HashSet::new(),
-                total_peer_count: peers.len(),
+                pending_peers: peers.iter().copied().collect(),
                 started_at: Instant::now(),
             },
         );
@@ -245,87 +217,54 @@ impl ResourceState {
         peer_id: u16,
         message: PreloadReadyMessage,
     ) -> Option<SpawnPreloadedMessage> {
-        let mut sessions = self.preload_sessions.write();
-        let session = sessions.get_mut(&message.loaded_net_id)?;
-        session.ready_peers.remove(&peer_id);
-        session.failed_peers.remove(&peer_id);
-        if message.is_ready {
-            session.ready_peers.insert(peer_id);
-        } else {
-            session.failed_peers.insert(peer_id);
+        let mut table = self.inner.write();
+        let session = table.preload_sessions.get_mut(&message.loaded_net_id)?;
+        // Both successful and failed loads count as a response.
+        if !session.finish_peer(peer_id) {
+            return None;
         }
-        if session.is_complete() {
-            sessions.remove(&message.loaded_net_id);
-            Some(SpawnPreloadedMessage {
-                loaded_net_id: message.loaded_net_id,
-            })
-        } else {
-            None
-        }
+        table.preload_sessions.remove(&message.loaded_net_id);
+        Some(SpawnPreloadedMessage {
+            loaded_net_id: message.loaded_net_id,
+        })
     }
 
     pub fn complete_empty_preload(&self, id: &str) -> Option<SpawnPreloadedMessage> {
-        let mut sessions = self.preload_sessions.write();
-        if sessions.get(id)?.total_peer_count != 0 {
+        let mut table = self.inner.write();
+        if !table.preload_sessions.get(id)?.pending_peers.is_empty() {
             return None;
         }
-        sessions.remove(id);
+        table.preload_sessions.remove(id);
         Some(SpawnPreloadedMessage {
             loaded_net_id: id.to_owned(),
         })
     }
 
     pub fn remove_preload_peer(&self, peer_id: u16) -> Vec<SpawnPreloadedMessage> {
-        let mut sessions = self.preload_sessions.write();
-        let mut completed = Vec::new();
-        for (id, session) in sessions.iter_mut() {
-            session.ready_peers.remove(&peer_id);
-            session.failed_peers.remove(&peer_id);
-            session.total_peer_count = session.total_peer_count.saturating_sub(1);
-            if session.total_peer_count == 0 || session.is_complete() {
-                completed.push(id.clone());
-            }
-        }
-        completed
-            .into_iter()
-            .filter_map(|id| {
-                sessions
-                    .remove(&id)
-                    .map(|_| SpawnPreloadedMessage { loaded_net_id: id })
-            })
-            .collect()
+        self.inner
+            .write()
+            .finish_preloads(|session| session.finish_peer(peer_id))
     }
 
     pub fn timed_out_preloads(&self) -> Vec<SpawnPreloadedMessage> {
         const TIMEOUT: Duration = Duration::from_secs(5 * 60);
-        let mut sessions = self.preload_sessions.write();
-        let ids: Vec<String> = sessions
-            .iter()
-            .filter_map(|(id, session)| {
-                (session.started_at.elapsed() >= TIMEOUT).then_some(id.clone())
-            })
-            .collect();
-        ids.into_iter()
-            .filter_map(|id| {
-                sessions
-                    .remove(&id)
-                    .map(|_| SpawnPreloadedMessage { loaded_net_id: id })
-            })
-            .collect()
+        self.inner
+            .write()
+            .finish_preloads(|session| session.started_at.elapsed() >= TIMEOUT)
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct PreloadSession {
-    ready_peers: HashSet<u16>,
-    failed_peers: HashSet<u16>,
-    total_peer_count: usize,
+    pending_peers: HashSet<u16>,
     started_at: Instant,
 }
 
 impl PreloadSession {
-    fn is_complete(&self) -> bool {
-        self.ready_peers.len() + self.failed_peers.len() >= self.total_peer_count
+    // Late joiners, repeated reports and departures after a report cannot
+    // satisfy another participant's obligation or complete an empty preload.
+    fn finish_peer(&mut self, peer_id: u16) -> bool {
+        self.pending_peers.remove(&peer_id) && self.pending_peers.is_empty()
     }
 }
 
@@ -372,7 +311,7 @@ mod tests {
         let committed = state
             .modify_resource_if(&request, |current| {
                 assert!(
-                    state.resources.try_write().is_none(),
+                    state.inner.try_write().is_none(),
                     "authorization must hold the mutation lock"
                 );
                 current.uuid_of_creator == "alice"
@@ -385,7 +324,7 @@ mod tests {
         assert!(state
             .modify_resource_if(&request, |current| current.uuid_of_creator == "alice")
             .is_none());
-        let current = state.resources.read()["one"].clone();
+        let current = state.inner.read().resources["one"].clone();
         assert!(!current.static_resource && !current.static_admin_locked);
         assert!(state
             .modify_resource_if(
@@ -412,19 +351,19 @@ mod tests {
         assert!(state
             .unload_resource_if("one", |resource| !resource.is_admin_locked)
             .is_none());
-        assert!(state.preload_sessions.read().contains_key("one"));
+        assert!(state.inner.read().preload_sessions.contains_key("one"));
         assert!(!state.load_resource_with_limit(resource("two", "alice"), 1));
         assert!(state
             .unload_resource_if("one", |resource| resource.uuid_of_creator == "alice")
             .is_some());
-        assert!(!state.preload_sessions.read().contains_key("one"));
+        assert!(!state.inner.read().preload_sessions.contains_key("one"));
         assert!(state.unload_resource("one").is_none());
         assert!(state.load_resource_with_limit(resource("one", "bob"), 1));
         assert!(state
             .unload_resource_if("one", |resource| resource.uuid_of_creator == "alice")
             .is_none());
         assert!(state.load_resource_with_limit(resource("two", "alice"), 1));
-        assert_eq!(state.creator_counts.read().get("bob"), Some(&1));
+        assert_eq!(state.inner.read().creator_counts.get("bob"), Some(&1));
     }
 
     #[test]
@@ -445,12 +384,12 @@ mod tests {
                 mode: 1
             }]
         );
-        assert!(state.preload_sessions.read().contains_key("new"));
-        assert!(!state.preload_sessions.read().contains_key("old"));
-        assert!(state.preload_sessions.read().contains_key("prop"));
+        assert!(state.inner.read().preload_sessions.contains_key("new"));
+        assert!(!state.inner.read().preload_sessions.contains_key("old"));
+        assert!(state.inner.read().preload_sessions.contains_key("prop"));
         assert_eq!(state.all_scene_unloads().len(), 1);
-        assert!(!state.preload_sessions.read().contains_key("new"));
-        assert!(state.preload_sessions.read().contains_key("prop"));
+        assert!(!state.inner.read().preload_sessions.contains_key("new"));
+        assert!(state.inner.read().preload_sessions.contains_key("prop"));
         assert!(state
             .mark_preload_ready(
                 1,
@@ -468,6 +407,97 @@ mod tests {
     }
 
     #[test]
+    fn reset_non_persistent_cancels_only_removed_preloads_before_id_reuse() {
+        let state = ResourceState::default();
+        let persistent = LocalLoadResource {
+            persist: true,
+            ..resource("keep", "alice")
+        };
+        assert!(state.start_preload(persistent, &[1], 2));
+        assert!(state.start_preload(resource("reuse", "alice"), &[1], 2));
+        assert_eq!(
+            state.reset_non_persistent(),
+            vec![UnloadResource {
+                mode: 0,
+                loaded_net_id: "reuse".into(),
+            }]
+        );
+        assert!(state.load_resource_with_limit(resource("reuse", "alice"), 2));
+        assert!(!state.load_resource_with_limit(resource("over-limit", "alice"), 2));
+        let ready = |id: &str| PreloadReadyMessage {
+            loaded_net_id: id.into(),
+            is_ready: true,
+        };
+        assert!(state.mark_preload_ready(1, ready("reuse")).is_none());
+        assert!(state.mark_preload_ready(1, ready("keep")).is_some());
+        assert!(state.remove_preload_peer(1).is_empty());
+    }
+
+    #[test]
+    fn cleanup_racing_id_reuse_preserves_persistent_replacements() {
+        const COUNT: usize = 128;
+        for by_creator in [true, false] {
+            let state = ResourceState::default();
+            for id in 0..COUNT {
+                assert!(state.start_preload(resource(&id.to_string(), "alice"), &[1], COUNT));
+            }
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    if by_creator {
+                        state.remove_creator_non_persistent("alice");
+                    } else {
+                        state.reset_non_persistent();
+                    }
+                });
+                start.wait();
+                for id in 0..COUNT {
+                    let id = id.to_string();
+                    state.unload_resource(&id);
+                    let replacement = LocalLoadResource {
+                        persist: true,
+                        ..resource(&id, "bob")
+                    };
+                    assert!(state.start_preload(replacement, &[2], COUNT));
+                }
+            });
+            assert_eq!(state.all_resources().len(), COUNT);
+            assert!(state.remove_preload_peer(1).is_empty());
+            assert_eq!(state.remove_preload_peer(2).len(), COUNT);
+            assert!(!state.load_resource_with_limit(resource("extra", "bob"), COUNT));
+            assert!(state.load_resource_with_limit(resource("extra", "alice"), 1));
+            state.reset();
+            assert!(state.all_resources().is_empty());
+            assert!(state.start_preload(resource("extra", "bob"), &[2], 1));
+        }
+    }
+
+    #[test]
+    fn only_waiting_preload_participants_can_advance_completion() {
+        let state = ResourceState::default();
+        assert!(state.start_preload(resource("one", "alice"), &[1, 2, 3], 1));
+        let reply = |peer_id, is_ready| {
+            state.mark_preload_ready(
+                peer_id,
+                PreloadReadyMessage {
+                    loaded_net_id: "one".into(),
+                    is_ready,
+                },
+            )
+        };
+        assert!(reply(1, true).is_none());
+        assert!(reply(1, false).is_none());
+        assert!(reply(9, true).is_none());
+        assert!(state.remove_preload_peer(9).is_empty());
+        assert!(state.remove_preload_peer(1).is_empty());
+        assert!(state.remove_preload_peer(2).is_empty());
+        assert!(state.remove_preload_peer(2).is_empty());
+        assert_eq!(reply(3, false).unwrap().loaded_net_id, "one");
+        assert!(reply(3, true).is_none());
+    }
+
+    #[test]
     fn empty_and_timed_out_preloads_complete_once_and_unloads_cancel_them() {
         let state = ResourceState::default();
         assert!(state.start_preload(resource("empty", "alice"), &[], 3));
@@ -476,8 +506,9 @@ mod tests {
         assert!(state.start_preload(resource("timeout", "alice"), &[1], 3));
         assert!(state.complete_empty_preload("timeout").is_none());
         state
-            .preload_sessions
+            .inner
             .write()
+            .preload_sessions
             .get_mut("timeout")
             .unwrap()
             .started_at = Instant::now() - Duration::from_secs(301);
