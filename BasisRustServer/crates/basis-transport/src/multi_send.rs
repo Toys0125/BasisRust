@@ -37,16 +37,6 @@ struct Batch<'a> {
 }
 
 impl TransportHandle {
-    /// Returns the number of UDP datagrams accepted by sendmmsg, excluding
-    /// ordinary sends and fallbacks. A group must stay within one flush job.
-    pub fn try_send_unreliable_groups<'a, T: UnreliablePacket + 'a>(
-        &self,
-        groups: impl IntoIterator<Item = (&'a PeerSession, &'a [T])>,
-    ) -> Result<usize> {
-        let (batched, result) = self.try_send_unreliable_groups_with_failures(groups, |_| {});
-        result.map(|()| batched)
-    }
-
     /// Report hard failures per destination. Return the accepted sendmmsg
     /// count independently of the first error so a partial flush is measurable.
     pub fn try_send_unreliable_groups_with_failures<'a, T: UnreliablePacket + 'a>(
@@ -91,7 +81,8 @@ impl TransportHandle {
             #[cfg(test)]
             let ordinary = ordinary
                 || self
-                    .test_blocked_send_addrs
+                    .hooks
+                    .blocked_send_addrs
                     .read()
                     .contains(&session.state.addr);
             let result = if ordinary {

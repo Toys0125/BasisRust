@@ -38,8 +38,9 @@ mod bench_branches;
 #[cfg(test)]
 mod nat_tests;
 
+#[cfg(test)]
+use basis_protocol::channels;
 use basis_protocol::{
-    channels,
     config::ServerConfig,
     io::NetWriter,
     server_info::{
@@ -1530,22 +1531,23 @@ pub struct TransportHandle {
     reorder_budget: Arc<ReorderBudget>,
     realtime_handler: Arc<parking_lot::RwLock<Option<Arc<RealtimeHandler>>>>,
     lifecycle_event_senders: Arc<parking_lot::RwLock<Option<LifecycleEventSenders>>>,
-    ordered_event_sender: Arc<parking_lot::RwLock<Option<mpsc::Sender<ServerEvent>>>>,
     ordered_admission: Arc<parking_lot::RwLock<Option<Arc<OrderedAdmissionQueues>>>>,
     /// Send-side CompactMerged toggle (BasisVR `LNLTransportConfig` parity).
     /// Defaults to true; when false, qualifying batches pack as classic
     /// LiteNetLib Merged datagrams instead.
     compact_merge_send: Arc<AtomicBool>,
     #[cfg(test)]
-    test_blocked_send_addrs: Arc<parking_lot::RwLock<HashSet<SocketAddr>>>,
-    #[cfg(test)]
-    test_event_full_count: Arc<AtomicUsize>,
-    #[cfg(test)]
-    test_ordered_rejected_count: Arc<AtomicUsize>,
-    #[cfg(test)]
-    test_ordered_duplicate_count: Arc<AtomicUsize>,
-    #[cfg(test)]
-    test_stale_connection_count: Arc<AtomicUsize>,
+    hooks: Arc<TestHooks>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestHooks {
+    blocked_send_addrs: parking_lot::RwLock<HashSet<SocketAddr>>,
+    event_full_count: AtomicUsize,
+    ordered_rejected_count: AtomicUsize,
+    ordered_duplicate_count: AtomicUsize,
+    stale_connection_count: AtomicUsize,
 }
 
 /// An incarnation of a connection, so queued work cannot target a reused peer ID.
@@ -1718,19 +1720,10 @@ impl TransportHandle {
             reorder_budget: Arc::new(ReorderBudget::default()),
             realtime_handler: Arc::new(parking_lot::RwLock::new(None)),
             lifecycle_event_senders: Arc::new(parking_lot::RwLock::new(None)),
-            ordered_event_sender: Arc::new(parking_lot::RwLock::new(None)),
             ordered_admission: Arc::new(parking_lot::RwLock::new(None)),
             compact_merge_send: Arc::new(AtomicBool::new(true)),
             #[cfg(test)]
-            test_blocked_send_addrs: Arc::new(parking_lot::RwLock::new(HashSet::new())),
-            #[cfg(test)]
-            test_event_full_count: Arc::new(AtomicUsize::new(0)),
-            #[cfg(test)]
-            test_ordered_rejected_count: Arc::new(AtomicUsize::new(0)),
-            #[cfg(test)]
-            test_ordered_duplicate_count: Arc::new(AtomicUsize::new(0)),
-            #[cfg(test)]
-            test_stale_connection_count: Arc::new(AtomicUsize::new(0)),
+            hooks: Arc::new(TestHooks::default()),
         };
         #[cfg(target_os = "linux")]
         if use_blocking_recv_thread {
@@ -1827,33 +1820,6 @@ impl TransportHandle {
         Ok(handle)
     }
 
-    /// Install a bounded ordered ingress queue once, before application dispatch starts.
-    /// A full queue withholds new ordered admission/ACKs without blocking lifecycle traffic.
-    pub fn enable_ordered_event_queue(
-        &self,
-        capacity: usize,
-    ) -> Result<mpsc::Receiver<ServerEvent>> {
-        if capacity == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "ordered event capacity must be positive",
-            )
-            .into());
-        }
-        let mut configured = self.ordered_event_sender.write();
-        let admission = self.ordered_admission.write();
-        if configured.is_some() || admission.is_some() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "ordered event queue already installed",
-            )
-            .into());
-        }
-        let (sender, receiver) = mpsc::channel(capacity);
-        *configured = Some(sender);
-        Ok(receiver)
-    }
-
     /// Install independent bounded regular and critical ordered queues with outstanding-work quotas.
     pub fn enable_ordered_admission(
         &self,
@@ -1873,9 +1839,8 @@ impl TransportHandle {
             )
             .into());
         }
-        let legacy = self.ordered_event_sender.write();
         let mut configured = self.ordered_admission.write();
-        if legacy.is_some() || configured.is_some() {
+        if configured.is_some() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 "ordered event queue already installed",
@@ -1908,34 +1873,6 @@ impl TransportHandle {
         self.peers
             .get(&session.peer)
             .is_some_and(|state| Arc::ptr_eq(&state, &session.state))
-    }
-
-    /// Whether this incarnation has finished reliable delivery on a channel.
-    /// Closed or replaced recipients no longer need to acknowledge lifecycle barriers.
-    /// Call after enqueueing the barrier packet; a later producer may enqueue new work.
-    /// A busy send turn is conservatively non-idle because the dispatcher can temporarily
-    /// hold dequeued packets in a local batch before publishing their in-flight entries.
-    pub fn reliable_channel_idle(
-        &self,
-        session: &PeerSession,
-        channel: u8,
-        delivery: DeliveryMethod,
-    ) -> bool {
-        if session.state.read_gate.is_closed() || !self.is_current_session(session) {
-            return true;
-        }
-        let Some(_send_turn) = try_peer_send_turn(&session.state) else {
-            return false;
-        };
-        let channel_id = DeliveryMethod::channel_id(channel, delivery);
-        // Match refresh_reliable_active's lock order. Unsent datagrams can contain an ACKed
-        // retransmission or another channel; retaining any of them conservatively delays reuse.
-        let datagrams = session.state.pending_datagrams.lock();
-        let pending = session.state.pending_reliable.lock();
-        let outgoing = session.state.outgoing_reliable.lock();
-        datagrams.is_empty()
-            && pending.get(&channel_id).is_none_or(VecDeque::is_empty)
-            && outgoing.get(&channel_id).is_none_or(VecDeque::is_empty)
     }
 
     /// Whether all reliable delivery has completed for this captured recipient.
@@ -2268,7 +2205,7 @@ impl TransportHandle {
 
     fn try_send_raw_to(&self, bytes: &[u8], addr: SocketAddr) -> Result<bool> {
         #[cfg(test)]
-        if self.test_blocked_send_addrs.read().contains(&addr) {
+        if self.hooks.blocked_send_addrs.read().contains(&addr) {
             if self.statistics_enabled() {
                 self.stats
                     .raw_send_would_block
@@ -2628,93 +2565,6 @@ impl TransportHandle {
         Ok(())
     }
 
-    pub async fn send_many(
-        &self,
-        peer: PeerId,
-        packets: &[(u8, DeliveryMethod, Vec<u8>)],
-    ) -> Result<()> {
-        self.send_many_ref(peer, packets).await
-    }
-
-    pub async fn send_many_bytes(
-        &self,
-        peer: PeerId,
-        packets: &[(u8, DeliveryMethod, Bytes)],
-    ) -> Result<()> {
-        self.send_many_ref(peer, packets).await
-    }
-
-    pub fn try_send_many_bytes(
-        &self,
-        peer: PeerId,
-        packets: &[(u8, DeliveryMethod, Bytes)],
-    ) -> Result<usize> {
-        if packets.is_empty() {
-            return Ok(0);
-        }
-        let Some(state) = self.peers.get(&peer).map(|p| p.clone()) else {
-            return Ok(0);
-        };
-
-        for (_, delivery, payload) in packets {
-            self.validate_fixed_mtu(*delivery, payload.len())?;
-        }
-        let reliable_batch = packets
-            .iter()
-            .filter(|(_, delivery, _)| is_reliable_delivery(*delivery))
-            .map(|(channel, delivery, payload)| (*channel, *delivery, payload.as_ref()))
-            .collect::<Vec<_>>();
-        if !enqueue_reliable_batch(&state, &reliable_batch) {
-            return Err(TransportError::ReliableQueueFull);
-        }
-
-        let mut outbound = Vec::with_capacity(packets.len());
-        for (channel, delivery, payload) in packets {
-            if is_reliable_delivery(*delivery) {
-                continue;
-            }
-            let built = build_outbound_packet(&state, *channel, *delivery, payload.as_ref());
-            debug_assert!(built.reliable_key.is_none());
-            outbound.push(built.bytes);
-        }
-
-        let mut sent = 0usize;
-        for packet in build_send_datagrams(
-            state.connection_number,
-            state.confirmed_mtu.load(Ordering::Relaxed),
-            self.compact_merge_send(),
-            outbound,
-        ) {
-            if self.try_send_non_reliable_raw_to(&packet, state.addr)? {
-                sent += 1;
-            }
-        }
-        Ok(sent)
-    }
-
-    pub fn try_send_many_unreliable_bytes(
-        &self,
-        peer: PeerId,
-        packets: &[(u8, Bytes)],
-    ) -> Result<usize> {
-        self.try_send_many_unreliable_packets(peer, packets)
-    }
-
-    pub fn try_send_many_unreliable_packets<T: UnreliablePacket>(
-        &self,
-        peer: PeerId,
-        packets: &[T],
-    ) -> Result<usize> {
-        if packets.is_empty() {
-            return Ok(0);
-        }
-        let Some(state) = self.peers.get(&peer).map(|p| p.clone()) else {
-            return Ok(0);
-        };
-
-        self.try_send_session_many_unreliable_packets(&PeerSession { peer, state }, packets)
-    }
-
     pub fn try_send_session_many_unreliable_packets<T: UnreliablePacket>(
         &self,
         session: &PeerSession,
@@ -2805,18 +2655,11 @@ impl TransportHandle {
         Ok(sent)
     }
 
-    pub async fn send_many_slices(
+    /// Validate all payloads and admit reliable packets as one atomic batch.
+    pub async fn send_many(
         &self,
         peer: PeerId,
-        packets: &[(u8, DeliveryMethod, &[u8])],
-    ) -> Result<()> {
-        self.send_many_ref(peer, packets).await
-    }
-
-    async fn send_many_ref<P: AsRef<[u8]>>(
-        &self,
-        peer: PeerId,
-        packets: &[(u8, DeliveryMethod, P)],
+        packets: &[(u8, DeliveryMethod, Vec<u8>)],
     ) -> Result<()> {
         if packets.is_empty() {
             return Ok(());
@@ -2826,12 +2669,12 @@ impl TransportHandle {
         };
 
         for (_, delivery, payload) in packets {
-            self.validate_fixed_mtu(*delivery, payload.as_ref().len())?;
+            self.validate_fixed_mtu(*delivery, payload.len())?;
         }
         let reliable_batch = packets
             .iter()
             .filter(|(_, delivery, _)| is_reliable_delivery(*delivery))
-            .map(|(channel, delivery, payload)| (*channel, *delivery, payload.as_ref()))
+            .map(|(channel, delivery, payload)| (*channel, *delivery, payload.as_slice()))
             .collect::<Vec<_>>();
         if !enqueue_reliable_batch(&state, &reliable_batch) {
             return Err(TransportError::ReliableQueueFull);
@@ -2842,7 +2685,7 @@ impl TransportHandle {
             if is_reliable_delivery(*delivery) {
                 continue;
             }
-            let built = build_outbound_packet(&state, *channel, *delivery, payload.as_ref());
+            let built = build_outbound_packet(&state, *channel, *delivery, payload.as_slice());
             debug_assert!(built.reliable_key.is_none());
             outbound.push(built.bytes);
         }
@@ -3405,7 +3248,8 @@ fn matches_connection(_handle: &TransportHandle, peer: &PeerState, connection_nu
     if peer.connection_number != connection_number {
         #[cfg(test)]
         _handle
-            .test_stale_connection_count
+            .hooks
+            .stale_connection_count
             .fetch_add(1, Ordering::Relaxed);
         return false;
     }
@@ -3575,7 +3419,10 @@ async fn dispatch_wire_frame(
                 Ok(permit) => permit,
                 Err(mpsc::error::TrySendError::Full(())) => {
                     #[cfg(test)]
-                    handle.test_event_full_count.fetch_add(1, Ordering::Relaxed);
+                    handle
+                        .hooks
+                        .event_full_count
+                        .fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 }
                 Err(mpsc::error::TrySendError::Closed(())) => {
@@ -3836,7 +3683,10 @@ async fn dispatch_reliable_sequenced(
         }
         Err(mpsc::error::TrySendError::Full(())) => {
             #[cfg(test)]
-            handle.test_event_full_count.fetch_add(1, Ordering::Relaxed);
+            handle
+                .hooks
+                .event_full_count
+                .fetch_add(1, Ordering::Relaxed);
             let ack_sequence = {
                 let mut sequences = peer.remote_sequenced_sequence.lock();
                 let current = sequences.get(&channel_id).copied().unwrap_or_default();
@@ -3920,7 +3770,8 @@ fn admit_reliable_ordered(
             }
             #[cfg(test)]
             handle
-                .test_ordered_duplicate_count
+                .hooks
+                .ordered_duplicate_count
                 .fetch_add(1, Ordering::Relaxed);
             if handle.extended_statistics_enabled() {
                 handle
@@ -4125,7 +3976,8 @@ fn admit_reliable_ordered(
         if state.future.len() >= MAX_ORDERED_REORDER_AHEAD {
             #[cfg(test)]
             handle
-                .test_ordered_rejected_count
+                .hooks
+                .ordered_rejected_count
                 .fetch_add(1, Ordering::Relaxed);
             if handle.extended_statistics_enabled() {
                 handle
@@ -4144,7 +3996,8 @@ fn admit_reliable_ordered(
         else {
             #[cfg(test)]
             handle
-                .test_ordered_rejected_count
+                .hooks
+                .ordered_rejected_count
                 .fetch_add(1, Ordering::Relaxed);
             if handle.extended_statistics_enabled() {
                 handle
@@ -4184,7 +4037,8 @@ fn admit_reliable_ordered(
     } else {
         #[cfg(test)]
         handle
-            .test_ordered_rejected_count
+            .hooks
+            .ordered_rejected_count
             .fetch_add(1, Ordering::Relaxed);
     }
     // Future packets inside the receive window are retained and ACKed only after budget
@@ -4285,13 +4139,14 @@ fn deliver_ordered_event_with_realtime(
             )
             .is_some());
     }
-    let ordered_sender = handle.ordered_event_sender.read().clone();
-    let tx = ordered_sender.as_ref().unwrap_or(tx);
     let permit = match tx.try_reserve() {
         Ok(permit) => Some(permit),
         Err(mpsc::error::TrySendError::Full(())) => {
             #[cfg(test)]
-            handle.test_event_full_count.fetch_add(1, Ordering::Relaxed);
+            handle
+                .hooks
+                .event_full_count
+                .fetch_add(1, Ordering::Relaxed);
             None
         }
         Err(mpsc::error::TrySendError::Closed(())) => {
@@ -4669,7 +4524,10 @@ fn admit_reliable_unordered(
         Ok(permit) => Some(permit),
         Err(mpsc::error::TrySendError::Full(())) => {
             #[cfg(test)]
-            handle.test_event_full_count.fetch_add(1, Ordering::Relaxed);
+            handle
+                .hooks
+                .event_full_count
+                .fetch_add(1, Ordering::Relaxed);
             None
         }
         Err(mpsc::error::TrySendError::Closed(())) => {
@@ -5984,29 +5842,12 @@ fn peer_send_turn(
     true
 }
 
-pub fn any_addr(port: u16) -> SocketAddr {
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)
-}
-
-pub fn channel_name(channel: u8) -> &'static str {
-    match channel {
-        channels::AUTH_IDENTITY => "AuthIdentity",
-        channels::META_DATA => "MetaData",
-        channels::DISCONNECTION => "Disconnection",
-        channels::VOICE => "Voice",
-        channels::PLAYER_AVATAR_HIGH => "PlayerAvatarHigh",
-        channels::CHAT => "Chat",
-        channels::ADMIN => "Admin",
-        _ => "Unknown",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn reliable_channel_idle_covers_queued_inflight_and_staged_packets() {
+    async fn reliable_idle_covers_queued_inflight_and_staged_packets() {
         let (handle, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
         // Assemble state without races from background dispatch, as in queue-depth tests.
         handle.shutdown();
@@ -6016,12 +5857,9 @@ mod tests {
         let channel = channels::DISCONNECTION;
         let delivery = DeliveryMethod::ReliableOrdered;
         let channel_id = DeliveryMethod::channel_id(channel, delivery);
-        assert!(handle.reliable_channel_idle(&session, channel, delivery));
         assert!(handle.reliable_idle(&session));
         enqueue_reliable_payload(&peer, channel, delivery, &[7]);
-        assert!(!handle.reliable_channel_idle(&session, channel, delivery));
         assert!(!handle.reliable_idle(&session));
-        assert!(handle.reliable_channel_idle(&session, channels::CHAT, delivery));
         let turn = try_peer_send_turn(&peer).unwrap();
         let queued = peer
             .outgoing_reliable
@@ -6031,13 +5869,11 @@ mod tests {
             .pop_front()
             .unwrap();
         // This is the real dispatch gap: the outgoing queue is empty but the packet is local.
-        assert!(!handle.reliable_channel_idle(&session, channel, delivery));
         assert!(!handle.reliable_idle(&session));
         let built = build_queued_reliable_packet(&peer, channel_id, queued);
         let sequence = built.sequence;
         record_pending_reliable(&peer, channel_id, sequence, built.bytes, None);
         drop(turn);
-        assert!(!handle.reliable_channel_idle(&session, channel, delivery));
         assert!(!handle.reliable_idle(&session));
         let mut bits = vec![0; 17];
         let bit = sequence as usize % DEFAULT_WINDOW_SIZE;
@@ -6047,12 +5883,10 @@ mod tests {
             &build_ack_packet(peer.connection_number, channel_id, 0, &bits),
             None,
         );
-        assert!(handle.reliable_channel_idle(&session, channel, delivery));
         assert!(handle.reliable_idle(&session));
         let ownership_channel = channels::REMOVE_CURRENT_OWNER_REQUEST;
         let ownership_id = DeliveryMethod::channel_id(ownership_channel, delivery);
         enqueue_reliable_payload(&peer, ownership_channel, delivery, &[8]);
-        assert!(handle.reliable_channel_idle(&session, channel, delivery));
         assert!(
             !handle.reliable_idle(&session),
             "another reliable channel is still queued"
@@ -6073,7 +5907,6 @@ mod tests {
             ownership.bytes,
             None,
         );
-        assert!(handle.reliable_channel_idle(&session, channel, delivery));
         assert!(
             !handle.reliable_idle(&session),
             "another reliable channel still awaits ACK"
@@ -6091,20 +5924,16 @@ mod tests {
             bytes: vec![0],
             oldest_generation: u64::MAX,
         });
-        assert!(!handle.reliable_channel_idle(&session, channel, delivery));
         assert!(!handle.reliable_idle(&session));
-        assert!(!handle.reliable_channel_idle(&session, channels::CHAT, delivery));
         peer.pending_datagrams.lock().clear();
         let replacement = test_peer_state(peer.id);
         handle.peers.insert(peer.id, replacement.clone());
-        assert!(handle.reliable_channel_idle(&session, channel, delivery));
         assert!(handle.reliable_idle(&session));
         let replacement_session = handle.peer_session(peer.id).unwrap();
         enqueue_reliable_payload(&replacement, channel, delivery, &[8]);
-        assert!(!handle.reliable_channel_idle(&replacement_session, channel, delivery));
+        assert!(!handle.reliable_idle(&replacement_session));
         replacement.read_gate.close_admission();
         let _turn = try_peer_send_turn(&replacement).unwrap();
-        assert!(handle.reliable_channel_idle(&replacement_session, channel, delivery));
         assert!(handle.reliable_idle(&replacement_session));
     }
 
@@ -6291,7 +6120,7 @@ mod tests {
                 builder.push_with_generation(&bytes, 1);
             }
         }
-        handle.test_blocked_send_addrs.write().insert(addr);
+        handle.hooks.blocked_send_addrs.write().insert(addr);
         assert!(!builder.flush_for_peer(&peer, &handle, addr));
         assert_eq!(peer.pending_datagrams.lock().len(), 2);
 
@@ -6301,7 +6130,7 @@ mod tests {
             item.last_sent = expired;
         }
         assert!(!retry_peer_datagrams(&peer, &handle, addr));
-        handle.test_blocked_send_addrs.write().remove(&addr);
+        handle.hooks.blocked_send_addrs.write().remove(&addr);
         let before_recovery = Instant::now();
         assert!(retry_peer_datagrams(&peer, &handle, addr));
         let mut wire = [0; 128];
@@ -6368,7 +6197,7 @@ mod tests {
 
         // This test-only fault injection makes try_send_to report WouldBlock for exactly one
         // peer while the real reliable dispatcher, maintenance loop, and UDP receive loops run.
-        handle.test_blocked_send_addrs.write().insert(addr_a);
+        handle.hooks.blocked_send_addrs.write().insert(addr_a);
         handle
             .send(
                 peer_a,
@@ -6435,7 +6264,7 @@ mod tests {
             .send_to(&ack_b, handle.local_addr().unwrap())
             .await
             .unwrap();
-        handle.test_blocked_send_addrs.write().remove(&addr_a);
+        handle.hooks.blocked_send_addrs.write().remove(&addr_a);
 
         let mut a_received_reliable = false;
         let mut a_received_ack = false;
@@ -7240,7 +7069,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reliable_batch_admission_is_atomic_for_both_public_batch_paths() {
+    async fn reliable_batch_admission_is_atomic_for_send_many() {
         let (handle, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
         let peer_id = handle
             .accept(&ConnectionRequest {
@@ -7276,36 +7105,16 @@ mod tests {
         handle.set_extended_statistics_enabled(true);
 
         let fragmented = vec![7; MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES];
-        let byte_batch = [
+        let batch = [
             (
                 channels::CHAT,
                 DeliveryMethod::ReliableOrdered,
-                Bytes::from_static(b"first"),
+                b"first".to_vec(),
             ),
-            (
-                channels::CHAT,
-                DeliveryMethod::ReliableOrdered,
-                Bytes::copy_from_slice(&fragmented),
-            ),
+            (channels::CHAT, DeliveryMethod::ReliableOrdered, fragmented),
         ];
         assert!(matches!(
-            handle.try_send_many_bytes(peer_id, &byte_batch),
-            Err(TransportError::ReliableQueueFull)
-        ));
-        let slice_batch = [
-            (
-                channels::CHAT,
-                DeliveryMethod::ReliableOrdered,
-                b"first".as_slice(),
-            ),
-            (
-                channels::CHAT,
-                DeliveryMethod::ReliableOrdered,
-                fragmented.as_slice(),
-            ),
-        ];
-        assert!(matches!(
-            handle.send_many_slices(peer_id, &slice_batch).await,
+            handle.send_many(peer_id, &batch).await,
             Err(TransportError::ReliableQueueFull)
         ));
         assert_eq!(
@@ -7343,29 +7152,26 @@ mod tests {
             (
                 channels::CHAT,
                 DeliveryMethod::ReliableOrdered,
-                b"ok".as_slice(),
+                b"ok".to_vec(),
             ),
             (
                 channels::CHAT,
                 DeliveryMethod::ReliableOrdered,
-                small_fragment.as_slice(),
+                small_fragment,
             ),
         ];
+        handle.send_many(success_id, &success_batch).await.unwrap();
         handle
-            .send_many_slices(success_id, &success_batch)
+            .send_many(
+                success_id,
+                &[(
+                    channels::CHAT,
+                    DeliveryMethod::ReliableOrdered,
+                    b"next".to_vec(),
+                )],
+            )
             .await
             .unwrap();
-        let success_bytes = [(
-            channels::CHAT,
-            DeliveryMethod::ReliableOrdered,
-            Bytes::from_static(b"next"),
-        )];
-        assert_eq!(
-            handle
-                .try_send_many_bytes(success_id, &success_bytes)
-                .unwrap(),
-            0
-        );
         let success_peer = handle.peers.get(&success_id).unwrap().clone();
         assert_eq!(
             success_peer.total_queued() + success_peer.total_pending(),
@@ -8026,9 +7832,9 @@ mod tests {
         const PAYLOAD: usize = 64;
         const CHANNEL: u8 = channels::CHAT;
 
-        // NOTE: bind to loopback, not `any_addr(0)`. `bind_udp_socket` enables dual stack, and
+        // NOTE: bind to loopback, not a wildcard address. `bind_udp_socket` enables dual stack, and
         // on Windows binding the wildcard address with an ephemeral port fails with
-        // AddrNotAvailable (10049). `any_addr(0)` is still correct for real servers.
+        // AddrNotAvailable (10049).
         let (handle, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
         let server_addr = handle.local_addr().unwrap();
         let client = UdpSocket::bind(loopback_addr(0)).await.unwrap();
@@ -8864,7 +8670,7 @@ mod tests {
                         .unwrap();
                 let peer = test_peer_state(1);
                 let addr = peer.addr;
-                handle.test_blocked_send_addrs.write().insert(addr);
+                handle.hooks.blocked_send_addrs.write().insert(addr);
                 handle.by_addr.insert(addr, peer.id);
                 handle.peers.insert(peer.id, peer);
                 if full {
@@ -8921,14 +8727,14 @@ mod tests {
         let client = UdpSocket::bind(loopback_addr(0)).await.unwrap();
         let a = host.local_addr().unwrap();
         let b = client.local_addr().unwrap();
-        handle.test_blocked_send_addrs.write().insert(b);
+        handle.hooks.blocked_send_addrs.write().insert(b);
         time::timeout(Duration::from_secs(2), async {
             let receive = async {
                 let mut buf = [0; 256];
                 let n = host.recv(&mut buf).await.unwrap();
                 assert_eq!(&buf[..n], build_nat_introduce_response(b, b, "token", 3));
                 assert!(handle.stats_snapshot().raw_send_would_block > 0);
-                handle.test_blocked_send_addrs.write().remove(&b);
+                handle.hooks.blocked_send_addrs.write().remove(&b);
                 let n = client.recv(&mut buf).await.unwrap();
                 assert_eq!(&buf[..n], build_nat_introduce_response(a, a, "token", 2));
             };
@@ -8961,7 +8767,7 @@ mod tests {
             handle.peers.insert(id, peer);
         }
         let addr = first.local_addr().unwrap();
-        handle.test_blocked_send_addrs.write().insert(addr);
+        handle.hooks.blocked_send_addrs.write().insert(addr);
         let channel = DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableSequenced);
         let packet = [PacketProperty::Channeled as u8, 1, 0, channel, 42];
         first.send_to(&packet, server).await.unwrap();
@@ -8985,7 +8791,7 @@ mod tests {
         assert!(is_valid_pong(&buf[..n]));
         assert_eq!(handle.stats_snapshot().raw_send_would_block, 2);
 
-        handle.test_blocked_send_addrs.write().remove(&addr);
+        handle.hooks.blocked_send_addrs.write().remove(&addr);
         first.send_to(&packet, server).await.unwrap();
         let n = time::timeout(Duration::from_secs(1), first.recv(&mut buf))
             .await
@@ -9940,6 +9746,18 @@ mod tests {
         handle.shutdown();
     }
 
+    fn single_slot_admission() -> OrderedAdmissionConfig {
+        OrderedAdmissionConfig {
+            regular_capacity: 1,
+            critical_capacity: 1,
+            per_lane: 2,
+            per_peer: 2,
+            critical_per_lane: 1,
+            critical_per_peer: 1,
+            critical_channel: channels::REGISTRY_CONTROL,
+        }
+    }
+
     #[tokio::test]
     async fn closed_ordered_receiver_preserves_live_session_and_other_routes() {
         let (handle, tx, mut events) =
@@ -9950,8 +9768,9 @@ mod tests {
         let peer = test_peer_state(0);
         handle.peers.insert(peer.id, peer.clone());
         handle.by_addr.insert(peer.addr, peer.id);
-        let (ordered_tx, ordered_rx) = mpsc::channel(1);
-        *handle.ordered_event_sender.write() = Some(ordered_tx);
+        let (ordered_rx, _critical) = handle
+            .enable_ordered_admission(single_slot_admission())
+            .unwrap();
 
         let ordered_channel =
             DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableOrdered);
@@ -10205,9 +10024,12 @@ mod tests {
                 .await
                 .unwrap();
         handle.shutdown();
-        assert!(handle.enable_ordered_event_queue(0).is_err());
-        let mut ordered = handle.enable_ordered_event_queue(1).unwrap();
-        assert!(handle.enable_ordered_event_queue(1).is_err());
+        let (mut ordered, _critical) = handle
+            .enable_ordered_admission(single_slot_admission())
+            .unwrap();
+        assert!(handle
+            .enable_ordered_admission(single_slot_admission())
+            .is_err());
         let peer = test_peer_state(0);
         handle.peers.insert(0, peer.clone());
         let mut receive = OrderedReceiveState {
@@ -10259,7 +10081,7 @@ mod tests {
             Some(ServerEvent::NetworkError(_))
         ));
         assert!(matches!(
-            ordered.recv().await,
+            ordered.recv().await.map(|entry| entry.event),
             Some(ServerEvent::Message { .. })
         ));
         assert!(deliver_ordered_event(
@@ -10276,7 +10098,7 @@ mod tests {
         assert!(receive.is_committed(1));
         assert!(ack_bit(&peer.outgoing_acks.lock()[&channel_id].bits, 1));
         assert!(matches!(
-            ordered.recv().await,
+            ordered.recv().await.map(|entry| entry.event),
             Some(ServerEvent::Message { .. })
         ));
     }
@@ -11228,7 +11050,7 @@ mod tests {
         // The full counter proves the expected packet reached event admission; the retained
         // budget proves the second packet reached ordered receive admission on another worker.
         tokio::time::timeout(Duration::from_secs(1), async {
-            while handle.test_event_full_count.load(Ordering::Relaxed) < 1
+            while handle.hooks.event_full_count.load(Ordering::Relaxed) < 1
                 || handle.reorder_budget_snapshot().retained_packets != 1
             {
                 tokio::task::yield_now().await;
@@ -11412,7 +11234,7 @@ mod tests {
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
-            while handle.test_event_full_count.load(Ordering::Relaxed) < 4 {
+            while handle.hooks.event_full_count.load(Ordering::Relaxed) < 4 {
                 tokio::task::yield_now().await;
             }
         })
@@ -11463,7 +11285,7 @@ mod tests {
         disconnect.extend_from_slice(&peer.connect_time.to_le_bytes());
         client.send_to(&disconnect, server_addr).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
-            while handle.test_event_full_count.load(Ordering::Relaxed) < 5 {
+            while handle.hooks.event_full_count.load(Ordering::Relaxed) < 5 {
                 tokio::task::yield_now().await;
             }
         })
@@ -11575,7 +11397,7 @@ mod tests {
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
-            while handle.test_event_full_count.load(Ordering::Relaxed) < 1 {
+            while handle.hooks.event_full_count.load(Ordering::Relaxed) < 1 {
                 tokio::task::yield_now().await;
             }
         })
@@ -11629,7 +11451,7 @@ mod tests {
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
-            while handle.test_ordered_duplicate_count.load(Ordering::Relaxed) == 0 {
+            while handle.hooks.ordered_duplicate_count.load(Ordering::Relaxed) == 0 {
                 tokio::task::yield_now().await;
             }
         })
@@ -11647,7 +11469,7 @@ mod tests {
         packet.push(0x7f);
         client.send_to(&packet, server_addr).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
-            while handle.test_ordered_rejected_count.load(Ordering::Relaxed) < 1 {
+            while handle.hooks.ordered_rejected_count.load(Ordering::Relaxed) < 1 {
                 tokio::task::yield_now().await;
             }
         })
@@ -11753,7 +11575,7 @@ mod tests {
         tx.try_send(ServerEvent::PeerConnected(peer_id)).unwrap();
         client.send_to(&packet(0, 0xa0), server_addr).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
-            while handle.test_event_full_count.load(Ordering::Relaxed) == 0 {
+            while handle.hooks.event_full_count.load(Ordering::Relaxed) == 0 {
                 tokio::task::yield_now().await;
             }
         })
@@ -11918,12 +11740,12 @@ mod tests {
             }
         })));
         let mut stale_count = 0;
-        let stale_counter = handle.test_stale_connection_count.clone();
+        let stale_counter = handle.hooks.clone();
         let wait_for_stale = |expected: usize| {
             let stale_counter = stale_counter.clone();
             async move {
                 tokio::time::timeout(Duration::from_secs(1), async {
-                    while stale_counter.load(Ordering::Relaxed) < expected {
+                    while stale_counter.stale_connection_count.load(Ordering::Relaxed) < expected {
                         tokio::task::yield_now().await;
                     }
                 })
@@ -12370,7 +12192,11 @@ mod tests {
             .cycle()
             .take(34)
             .chain([(&targets[2].1, &packets[..])]);
-        assert_eq!(sender.try_send_unreliable_groups(requests).unwrap(), 34);
+        let (sent, result) = sender.try_send_unreliable_groups_with_failures(requests, |_| {
+            panic!("unexpected send failure")
+        });
+        result.unwrap();
+        assert_eq!(sent, 34);
         for (i, (socket, _)) in targets.iter().take(2).enumerate() {
             for _ in 0..17 {
                 let mut bytes = [0; 1200];
@@ -12521,7 +12347,8 @@ mod tests {
         handle.shutdown();
         let peer = test_peer_state(0);
         handle.peers.insert(peer.id, peer.clone());
-        handle.test_blocked_send_addrs.write().insert(peer.addr);
+        handle.hooks.blocked_send_addrs.write().insert(peer.addr);
+        let session = handle.peer_session(peer.id).unwrap();
 
         // Retained reliable/ACK datagrams and MTU probes use this raw path.
         assert!(!handle.try_send_raw_to(&[1], peer.addr).unwrap());
@@ -12531,7 +12358,7 @@ mod tests {
         let single = [(channels::AVATAR, Bytes::from_static(&[1]))];
         assert_eq!(
             handle
-                .try_send_many_unreliable_bytes(peer.id, &single)
+                .try_send_session_many_unreliable_packets(&session, &single)
                 .unwrap(),
             0
         );
@@ -12540,7 +12367,7 @@ mod tests {
         let merged = [single[0].clone(), single[0].clone()];
         assert_eq!(
             handle
-                .try_send_many_unreliable_bytes(peer.id, &merged)
+                .try_send_session_many_unreliable_packets(&session, &merged)
                 .unwrap(),
             0
         );
@@ -12554,37 +12381,26 @@ mod tests {
         ];
         assert_eq!(
             handle
-                .try_send_many_unreliable_bytes(peer.id, &split)
+                .try_send_session_many_unreliable_packets(&session, &split)
                 .unwrap(),
             0
         );
         assert_eq!(handle.stats_snapshot().non_reliable_dropped_datagrams, 5);
 
-        let mixed = [
-            (
-                channels::AVATAR,
-                DeliveryMethod::Unreliable,
-                Bytes::from_static(&[1]),
-            ),
-            (
-                channels::AVATAR,
-                DeliveryMethod::Sequenced,
-                Bytes::from_static(&[2]),
-            ),
-            (
-                channels::CHAT,
-                DeliveryMethod::ReliableOrdered,
-                Bytes::from_static(&[3]),
-            ),
-        ];
-        assert_eq!(handle.try_send_many_bytes(peer.id, &mixed).unwrap(), 0);
+        assert!(handle.queue_reliable_ordered_session(&session, channels::CHAT, &[3]));
+        assert_eq!(
+            handle
+                .try_send_session_many_unreliable_packets(&session, &merged)
+                .unwrap(),
+            0
+        );
         assert_eq!(handle.stats_snapshot().non_reliable_dropped_datagrams, 6);
         assert_eq!(handle.queued_reliable_count(), 1);
         assert_eq!(handle.stats_snapshot().raw_send_would_block, 7);
 
         handle.set_statistics_enabled(false);
         handle
-            .try_send_many_unreliable_bytes(peer.id, &single)
+            .try_send_session_many_unreliable_packets(&session, &single)
             .unwrap();
         assert_eq!(handle.stats_snapshot().non_reliable_dropped_datagrams, 0);
         assert_eq!(
@@ -12597,13 +12413,13 @@ mod tests {
         handle.set_statistics_enabled(true);
         assert_eq!(handle.stats_snapshot().non_reliable_dropped_datagrams, 0);
         handle
-            .try_send_many_unreliable_bytes(peer.id, &single)
+            .try_send_session_many_unreliable_packets(&session, &single)
             .unwrap();
         assert_eq!(handle.stats_snapshot().non_reliable_dropped_datagrams, 1);
 
         handle.disconnect(peer.id, "test").await.unwrap();
         handle
-            .try_send_many_unreliable_bytes(peer.id, &single)
+            .try_send_session_many_unreliable_packets(&session, &single)
             .unwrap();
         assert_eq!(handle.stats_snapshot().non_reliable_dropped_datagrams, 1);
     }
@@ -12649,7 +12465,7 @@ mod tests {
         let addr = client.local_addr().unwrap();
         let now = Instant::now();
         let mut probe = MtuProbeState::new(now);
-        server.test_blocked_send_addrs.write().insert(addr);
+        server.hooks.blocked_send_addrs.write().insert(addr);
         for interval in 1..=MAX_MTU_PROBE_ATTEMPTS {
             try_send_mtu_probe(
                 &mut probe,
@@ -12663,7 +12479,7 @@ mod tests {
             assert_eq!(probe.next_step, 1);
         }
 
-        server.test_blocked_send_addrs.write().remove(&addr);
+        server.hooks.blocked_send_addrs.write().remove(&addr);
         server.wait_writable().await;
         try_send_mtu_probe(
             &mut probe,
@@ -12682,7 +12498,7 @@ mod tests {
         assert_eq!(probe.attempts, 1);
         let sent_token = probe.pending;
 
-        server.test_blocked_send_addrs.write().insert(addr);
+        server.hooks.blocked_send_addrs.write().insert(addr);
         try_send_mtu_probe(
             &mut probe,
             now + MTU_PROBE_INTERVAL * u32::from(MAX_MTU_PROBE_ATTEMPTS + 2),
@@ -12703,7 +12519,7 @@ mod tests {
 
     #[tokio::test]
     async fn split_singleton_compact_entries_rewrite_to_bare_unreliable() {
-        // Loopback rather than `any_addr(0)`: dual-stack wildcard binds with an ephemeral port
+        // Loopback rather than a wildcard address: dual-stack wildcard binds with an ephemeral port
         // fail on Windows with AddrNotAvailable (10049).
         let (server, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
         let client = UdpSocket::bind(loopback_addr(0)).await.unwrap();
@@ -12731,7 +12547,10 @@ mod tests {
         ];
         assert_eq!(
             server
-                .try_send_many_unreliable_bytes(peer, &packets)
+                .try_send_session_many_unreliable_packets(
+                    &server.peer_session(peer).unwrap(),
+                    &packets
+                )
                 .unwrap(),
             2
         );
@@ -12787,7 +12606,10 @@ mod tests {
         ];
         assert_eq!(
             server
-                .try_send_many_unreliable_bytes(peer, &packets)
+                .try_send_session_many_unreliable_packets(
+                    &server.peer_session(peer).unwrap(),
+                    &packets
+                )
                 .unwrap(),
             1
         );
@@ -13030,7 +12852,10 @@ mod tests {
         ];
         assert_eq!(
             server
-                .try_send_many_unreliable_bytes(peer, &packets)
+                .try_send_session_many_unreliable_packets(
+                    &server.peer_session(peer).unwrap(),
+                    &packets
+                )
                 .unwrap(),
             1
         );
@@ -13167,7 +12992,7 @@ mod tests {
 
     #[tokio::test]
     async fn compact_merged_unreliable_entry_decodes_to_message_event() {
-        // Loopback rather than `any_addr(0)`: dual-stack wildcard binds with an ephemeral port
+        // Loopback rather than a wildcard address: dual-stack wildcard binds with an ephemeral port
         // fail on Windows with AddrNotAvailable (10049).
         let (handle, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
         let remote = UdpSocket::bind(loopback_addr(0)).await.unwrap();
@@ -13543,7 +13368,7 @@ mod tests {
 
     #[tokio::test]
     async fn peer_ids_reuse_only_after_cleanup_release() {
-        let (handle, _events) = TransportHandle::bind(any_addr(0)).await.unwrap();
+        let (handle, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
         let first = handle.allocate_peer_id().unwrap();
         let second = handle.allocate_peer_id().unwrap();
         assert_eq!(first, 0);
@@ -13646,7 +13471,11 @@ mod tests {
             .iter()
             .map(|(_, session)| (session, packets.as_slice()))
             .collect();
-        assert_eq!(sender.try_send_unreliable_groups(groups).unwrap(), 4);
+        let (sent, result) = sender.try_send_unreliable_groups_with_failures(groups, |_| {
+            panic!("unexpected send failure")
+        });
+        result.unwrap();
+        assert_eq!(sent, 4);
         for (socket, _) in &targets {
             let mut buf = [0u8; 1500];
             let n = time::timeout(Duration::from_secs(1), socket.recv(&mut buf))

@@ -43,7 +43,7 @@ impl<'a> DatagramBatch<'a> {
         #[cfg(target_os = "linux")]
         let enabled = packet_count >= 16 && handle.synchronous_sender.is_some();
         #[cfg(all(test, target_os = "linux"))]
-        let enabled = enabled && !handle.test_blocked_send_addrs.read().contains(&addr);
+        let enabled = enabled && !handle.hooks.blocked_send_addrs.read().contains(&addr);
         Self {
             handle,
             addr,
@@ -218,7 +218,7 @@ mod tests {
             assert_eq!(received, *len);
             assert!(buffer[..received].iter().all(|byte| *byte == index as u8));
         }
-        handle.test_blocked_send_addrs.write().insert(target);
+        handle.hooks.blocked_send_addrs.write().insert(target);
         let mut batch = DatagramBatch::new(&handle, target, 32);
         for _ in 0..4 {
             batch.push(&[0; 64]).unwrap();
