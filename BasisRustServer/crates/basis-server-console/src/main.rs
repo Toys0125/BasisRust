@@ -8,7 +8,9 @@ const DIAGNOSTIC_TARGET: &str = "basis_server_console::diagnostics";
 
 use anyhow::{Context, Result};
 use basis_protocol::{
-    avatar::AVATAR_BUNDLE_DICTIONARY_GENERATION, config::ServerConfig, permissions::nodes,
+    avatar::AVATAR_BUNDLE_DICTIONARY_GENERATION,
+    config::{LiveEditPolicy, ServerConfig},
+    permissions::nodes,
 };
 use basis_server_core::memory_reclaim::{IdleMemoryReclaimPolicy, MemoryReclaimEpoch};
 use basis_server_core::{migrate_legacy_resource_dirs, BsrProfilerSnapshot, ServerState};
@@ -113,7 +115,10 @@ impl ConsoleHelper {
                 let value = if ServerConfig::is_secret_field_name(&field) {
                     "<redacted>".to_string()
                 } else {
-                    config.get_field(&field).unwrap_or_default()
+                    config
+                        .get_field(&field)
+                        .map(ToString::to_string)
+                        .unwrap_or_default()
                 };
                 Pair {
                     display: format!("{field}  = {value}"),
@@ -125,7 +130,7 @@ impl ConsoleHelper {
 
     fn config_value_pairs(&self, field: &str, current: &str) -> Vec<Pair> {
         let config = self.server.config.read();
-        let Some(value) = config.get_field(field) else {
+        let Some(value) = config.get_field(field).map(ToString::to_string) else {
             return Vec::new();
         };
 
@@ -1602,12 +1607,15 @@ fn print_config_field(server: &ServerState, field: &str) {
 
 fn display_config_value(config: &ServerConfig, field: &str) -> String {
     if ServerConfig::is_secret_field_name(field) {
-        return match config.get_field(field).as_deref() {
+        return match config.get_field(field).map(ToString::to_string).as_deref() {
             Some("") | None => "<empty>".to_string(),
             Some(_) => "<redacted>".to_string(),
         };
     }
-    config.get_field(field).unwrap_or_default()
+    config
+        .get_field(field)
+        .map(ToString::to_string)
+        .unwrap_or_default()
 }
 
 fn set_config_field_live(
@@ -1633,32 +1641,13 @@ fn set_config_field_live(
     } else {
         value
     };
-    if config_field_requires_restart(field) {
+    if ServerConfig::live_edit_policy(field) == Some(LiveEditPolicy::RestartToApply) {
         println!(
             "Set {field} to {displayed_value} in the live config. This field requires a server restart to fully take effect. Use /config save to persist it."
         );
     } else {
         println!("Set {field} to {displayed_value} live. Use /config save to persist it.");
     }
-}
-
-fn config_field_requires_restart(field: &str) -> bool {
-    [
-        "NetworkStackId",
-        "SetPort",
-        "UseNativeSockets",
-        "IPv6Enabled",
-        "OverrideAutoDiscoveryOfIpv",
-        "IPv4Address",
-        "IPv6Address",
-        "HealthCheckHost",
-        "HealthCheckPort",
-        "HealthPath",
-        "EnableConsole",
-        "HasFileSupport",
-    ]
-    .iter()
-    .any(|candidate| candidate.eq_ignore_ascii_case(field))
 }
 
 fn run_live_status(

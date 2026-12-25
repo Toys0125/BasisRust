@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{env, fs, io::Write, path::Path};
+use std::{env, fmt, fs, io::Write, path::Path};
 
 #[cfg(windows)]
 #[path = "windows_security.rs"]
@@ -38,321 +38,277 @@ impl BasisUserRestrictionMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename = "Configuration", rename_all = "PascalCase", default)]
-pub struct ServerConfig {
-    pub config_version: i32,
-    pub peer_limit: i32,
-    pub network_stack_id: String,
-    pub set_port: u16,
-    pub server_name: String,
-    pub server_motd: String,
+impl fmt::Display for BasisUserRestrictionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+/// A few console settings can be staged for the next start. Fields that would
+/// invalidate a running service or session must be changed in the XML instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveEditPolicy {
+    Live,
+    RestartToApply,
+    StartupOnly,
+}
+
+trait ConfigField: fmt::Display + Sized {
+    fn parse_field(value: &str) -> Result<Self>;
+}
+
+macro_rules! scalar_fields {
+    ($($ty:ty),*) => {$(
+        impl ConfigField for $ty {
+            fn parse_field(value: &str) -> Result<Self> {
+                Ok(value.parse()?)
+            }
+        }
+    )*};
+}
+scalar_fields!(bool, u8, u16, u64, i32, String);
+
+impl ConfigField for f32 {
+    fn parse_field(value: &str) -> Result<Self> {
+        let parsed = value.parse::<Self>()?;
+        anyhow::ensure!(
+            parsed.is_finite(),
+            "floating-point config value must be finite"
+        );
+        Ok(parsed)
+    }
+}
+
+impl ConfigField for BasisUserRestrictionMode {
+    fn parse_field(value: &str) -> Result<Self> {
+        Self::parse(value).context("invalid BasisUserRestrictionMode")
+    }
+}
+
+// The XML spelling, type, default and edit policy belong together. All dynamic
+// lookups use the declared type, even when a signed value happens to be positive.
+macro_rules! define_server_config {
+    ($(
+        $(#[$doc:meta])*
+        $field:ident: $ty:ty = $default:expr => $name:literal $(| $alias:literal)*, $policy:ident;
+    )*) => {
+        #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+        #[serde(rename = "Configuration", default)]
+        pub struct ServerConfig {
+            $(
+                $(#[$doc])*
+                #[serde(rename = $name $(, alias = $alias)*)]
+                pub $field: $ty,
+            )*
+        }
+
+        impl Default for ServerConfig {
+            fn default() -> Self {
+                Self { $($field: $default,)* }
+            }
+        }
+
+        impl ServerConfig {
+            pub const FIELD_NAMES: &'static [&'static str] = &[$($name,)*];
+
+            pub fn field_names(&self) -> Vec<String> {
+                Self::FIELD_NAMES.iter().map(|name| (*name).to_owned()).collect()
+            }
+
+            pub fn live_edit_policy(name: &str) -> Option<LiveEditPolicy> {
+                $(if name.eq_ignore_ascii_case($name) {
+                    return Some(LiveEditPolicy::$policy);
+                })*
+                None
+            }
+
+            /// Borrow the field directly so display and completion never need
+            /// to serialize the entire configuration, including its secrets.
+            pub fn get_field(&self, name: &str) -> Option<&dyn fmt::Display> {
+                $(if name.eq_ignore_ascii_case($name) {
+                    return Some(&self.$field);
+                })*
+                None
+            }
+
+            pub fn set_field(&mut self, name: &str, value: &str) -> Result<()> {
+                $(if name.eq_ignore_ascii_case($name) {
+                    self.$field = <$ty as ConfigField>::parse_field(value)?;
+                    return Ok(());
+                })*
+                anyhow::bail!("unknown config field {name}")
+            }
+
+            fn apply_overrides(&mut self, read_env: &impl Fn(&str) -> Result<String, env::VarError>) {
+                $(
+                    if let Some(value) = field_override($name, read_env) {
+                        if let Ok(parsed) = <$ty as ConfigField>::parse_field(&value) {
+                            self.$field = parsed;
+                        }
+                    }
+                )*
+            }
+        }
+    };
+}
+
+fn field_override(
+    name: &str,
+    read_env: &impl Fn(&str) -> Result<String, env::VarError>,
+) -> Option<String> {
+    match name {
+        // Password has explicit precedence and redacted errors below. The
+        // storage URL is resolved at startup and must never leak into a save.
+        "Password" | "StorageConnectionString" => None,
+        "Ipv6Enabled" => read_env("IPv6Enabled").or_else(|_| read_env(name)).ok(),
+        _ => read_env(name).ok(),
+    }
+}
+
+define_server_config! {
+    config_version: i32 = Self::CURRENT_CONFIG_VERSION => "ConfigVersion", Live;
+    peer_limit: i32 = u16::MAX as i32 => "PeerLimit", Live;
+    network_stack_id: String = String::new() => "NetworkStackId", RestartToApply;
+    set_port: u16 = 4296 => "SetPort", RestartToApply;
+    server_name: String = "Basis Server".to_string() => "ServerName", Live;
+    server_motd: String = String::new() => "ServerMotd", Live;
     /// Signed into the protocol-56 DID login transcript (BasisVR ServerUUID).
-    pub server_uuid: String,
-    pub company_name: String,
-    pub product_name: String,
-    pub use_native_sockets: bool,
-    pub nat_punch_enabled: bool,
-    pub ping_interval: i32,
-    pub disconnect_timeout: i32,
-    pub simulate_packet_loss: bool,
-    pub simulate_latency: bool,
-    pub simulation_packet_loss_chance: i32,
-    pub simulation_min_latency: i32,
-    pub simulation_max_latency: i32,
-    pub reconnect_delay: i32,
-    pub max_connect_attempts: i32,
-    pub reuse_addresss: bool,
-    pub dont_route: bool,
-    pub enable_statistics: bool,
-    pub ipv6_enabled: bool,
-    pub mtu_override: i32,
-    pub mtu_discovery: bool,
+    server_uuid: String = String::new() => "ServerUuid", StartupOnly;
+    company_name: String = crate::application::DEFAULT_COMPANY_NAME.to_string() => "CompanyName", Live;
+    product_name: String = crate::application::DEFAULT_PRODUCT_NAME.to_string() => "ProductName", Live;
+    use_native_sockets: bool = true => "UseNativeSockets", RestartToApply;
+    nat_punch_enabled: bool = true => "NatPunchEnabled", StartupOnly;
+    ping_interval: i32 = 1500 => "PingInterval", StartupOnly;
+    disconnect_timeout: i32 = 30000 => "DisconnectTimeout", StartupOnly;
+    simulate_packet_loss: bool = false => "SimulatePacketLoss", Live;
+    simulate_latency: bool = false => "SimulateLatency", Live;
+    simulation_packet_loss_chance: i32 = 10 => "SimulationPacketLossChance", Live;
+    simulation_min_latency: i32 = 50 => "SimulationMinLatency", Live;
+    simulation_max_latency: i32 = 150 => "SimulationMaxLatency", Live;
+    reconnect_delay: i32 = 500 => "ReconnectDelay", Live;
+    max_connect_attempts: i32 = 10 => "MaxConnectAttempts", Live;
+    reuse_addresss: bool = false => "ReuseAddresss", Live;
+    dont_route: bool = false => "DontRoute", Live;
+    enable_statistics: bool = true => "EnableStatistics", Live;
+    ipv6_enabled: bool = true => "Ipv6Enabled" | "IPv6Enabled", RestartToApply;
+    mtu_override: i32 = 0 => "MtuOverride", StartupOnly;
+    mtu_discovery: bool = true => "MtuDiscovery", StartupOnly;
     /// Send-side CompactMerged toggle, matching BasisVR `LNLTransportConfig`.
     /// Defaults to true; when false the server packs qualifying batches as
     /// classic LiteNetLib Merged datagrams instead.
-    pub compact_merged: bool,
-    pub disconnect_on_unreachable: bool,
-    pub allow_peer_address_change: bool,
-    pub has_file_support: bool,
-    pub health_check_host: String,
-    pub health_check_port: u16,
-    pub health_path: String,
-    #[serde(
-        rename = "HealthIncludeBSRProfiling",
-        alias = "HealthIncludeBsrProfiling"
-    )]
-    pub health_include_bsr_profiling: bool,
-    pub health_include_extended_metrics: bool,
-    pub idle_memory_reclaim_enabled: bool,
-    pub idle_memory_reclaim_settle_seconds: i32,
-    pub idle_memory_reclaim_minimum_peak: i32,
-    #[serde(
-        rename = "BSRSMillisecondDefaultInterval",
-        alias = "BsrsmillisecondDefaultInterval"
-    )]
-    pub bsrsmillisecond_default_interval: i32,
-    #[serde(rename = "BSRBaseMultiplier", alias = "BsrbaseMultiplier")]
-    pub bsrbase_multiplier: i32,
-    #[serde(rename = "BSRSIncreaseRate", alias = "BsrsincreaseRate")]
-    pub bsrsincrease_rate: f32,
-    #[serde(rename = "BSRSlowestSendRate", alias = "BsrslowestSendRate")]
-    pub bsrslowest_send_rate: f32,
-    pub distance_update_interval_ticks: i32,
-    pub enable_compute_offload: bool,
-    pub compute_device: String,
-    pub compute_distance_update_interval_ticks: i32,
-    pub high_quality_distance: f32,
-    pub medium_quality_distance: f32,
-    pub low_quality_distance: f32,
-    pub override_auto_discovery_of_ipv: bool,
-    #[serde(rename = "IPv4Address", alias = "Ipv4Address")]
-    pub ipv4_address: String,
-    #[serde(rename = "IPv6Address", alias = "Ipv6Address")]
-    pub ipv6_address: String,
-    pub password: String,
-    pub use_auth: bool,
-    pub use_auth_identity: bool,
-    pub basis_user_restriction_mode: BasisUserRestrictionMode,
-    pub how_many_duplicate_auth_can_exist: i32,
-    pub auth_validation_time_out_miliseconds: i32,
-    pub enable_console: bool,
-    pub disable_write_unless_admin_persistent_flag: bool,
-    pub disable_read_unless_admin_persistent_flag: bool,
-    pub enable_avatar_bundle_compression: bool,
-    pub avatar_bundle_min_messages: i32,
-    pub avatar_bundle_min_bytes: i32,
-    pub enable_avatar_bundle_zstd: bool,
-    pub avatar_bundle_zstd_delta_bundles: bool,
-    pub avatar_bundle_zstd_level: i32,
-    pub avatar_bundle_zstd_max_shed_tier: i32,
-    pub enable_avatar_delta_compression: bool,
-    pub avatar_delta_keyframe_interval_ms: i32,
-    pub avatar_delta_keyframe_max_interval_ms: i32,
-    pub strip_additional_data_at_low_quality: bool,
-    pub enable_uplink_avatar_delta: bool,
-    pub image_cache_enabled: bool,
-    pub image_cache_max_megabytes: i32,
-    pub image_cache_minimum_per_owner_megabytes: i32,
-    pub image_share_egress_megabits_per_second: i32,
-    pub image_share_download_megabits_per_second: i32,
-    pub image_share_egress_enforcement_percent: i32,
-    pub image_pickup_range_meters: f32,
-    #[serde(rename = "EnableBSRProfiling", alias = "EnableBsrprofiling")]
-    pub enable_bsrprofiling: bool,
-    pub log_connection_handshake: bool,
-    #[serde(
-        rename = "BSRMaxDegreeOfParallelism",
-        alias = "BsrmaxDegreeOfParallelism"
-    )]
-    pub bsrmax_degree_of_parallelism: i32,
-    #[serde(
-        rename = "BSRSendPhaseBudgetPercent",
-        alias = "BsrsendPhaseBudgetPercent"
-    )]
-    pub bsrsend_phase_budget_percent: i32,
-    #[serde(rename = "BSRMaxSliceCount", alias = "BsrmaxSliceCount")]
-    pub bsrmax_slice_count: i32,
-    pub voice_frame_duration_ms: i32,
-    pub disallow_headless: bool,
-    pub avatars_locked: bool,
-    pub props_locked: bool,
-    pub worlds_locked: bool,
-    pub servers_locked: bool,
-    pub third_person_disabled: bool,
-    pub additional_avatar_data_lock: bool,
-    pub camera_metadata_disallow_mask: u8,
-    pub crash_reporting_enabled: bool,
-    pub max_microphone_range_meters: f32,
-    pub max_hearing_range_meters: f32,
-    pub min_avatar_eye_height_meters: f32,
-    pub max_avatar_eye_height_meters: f32,
-    pub max_content_spheres_per_player: i32,
-    pub content_sphere_leave_timeout_seconds: i32,
-    pub content_sphere_deletion_timer_seconds: i32,
-    pub max_network_ids_per_player: i32,
-    pub max_loaded_resources_per_player: i32,
+    compact_merged: bool = true => "CompactMerged", Live;
+    disconnect_on_unreachable: bool = false => "DisconnectOnUnreachable", Live;
+    allow_peer_address_change: bool = true => "AllowPeerAddressChange", Live;
+    has_file_support: bool = true => "HasFileSupport", RestartToApply;
+    health_check_host: String = "localhost".to_string() => "HealthCheckHost", RestartToApply;
+    health_check_port: u16 = 10666 => "HealthCheckPort", RestartToApply;
+    health_path: String = "/health".to_string() => "HealthPath", RestartToApply;
+    health_include_bsr_profiling: bool = false => "HealthIncludeBSRProfiling" | "HealthIncludeBsrProfiling", Live;
+    health_include_extended_metrics: bool = false => "HealthIncludeExtendedMetrics", Live;
+    idle_memory_reclaim_enabled: bool = true => "IdleMemoryReclaimEnabled", Live;
+    idle_memory_reclaim_settle_seconds: i32 = 30 => "IdleMemoryReclaimSettleSeconds", Live;
+    idle_memory_reclaim_minimum_peak: i32 = 8 => "IdleMemoryReclaimMinimumPeak", Live;
+    bsrsmillisecond_default_interval: i32 = 50 => "BSRSMillisecondDefaultInterval" | "BsrsmillisecondDefaultInterval", Live;
+    bsrbase_multiplier: i32 = 1 => "BSRBaseMultiplier" | "BsrbaseMultiplier", Live;
+    bsrsincrease_rate: f32 = 0.005 => "BSRSIncreaseRate" | "BsrsincreaseRate", Live;
+    bsrslowest_send_rate: f32 = 2.55 => "BSRSlowestSendRate" | "BsrslowestSendRate", Live;
+    distance_update_interval_ticks: i32 = 125 => "DistanceUpdateIntervalTicks", Live;
+    enable_compute_offload: bool = false => "EnableComputeOffload", StartupOnly;
+    compute_device: String = String::new() => "ComputeDevice", StartupOnly;
+    compute_distance_update_interval_ticks: i32 = 32 => "ComputeDistanceUpdateIntervalTicks", Live;
+    high_quality_distance: f32 = 10.0 => "HighQualityDistance", Live;
+    medium_quality_distance: f32 = 20.0 => "MediumQualityDistance", Live;
+    low_quality_distance: f32 = 40.0 => "LowQualityDistance", Live;
+    override_auto_discovery_of_ipv: bool = false => "OverrideAutoDiscoveryOfIpv", RestartToApply;
+    ipv4_address: String = "0.0.0.0".to_string() => "IPv4Address" | "Ipv4Address", RestartToApply;
+    ipv6_address: String = "::1".to_string() => "IPv6Address" | "Ipv6Address", RestartToApply;
+    /// Authentication requires an explicitly configured secret or a public server.
+    password: String = String::new() => "Password", Live;
+    use_auth: bool = true => "UseAuth", Live;
+    use_auth_identity: bool = true => "UseAuthIdentity", Live;
+    basis_user_restriction_mode: BasisUserRestrictionMode = BasisUserRestrictionMode::None => "BasisUserRestrictionMode", Live;
+    how_many_duplicate_auth_can_exist: i32 = 2 => "HowManyDuplicateAuthCanExist", Live;
+    auth_validation_time_out_miliseconds: i32 = 9000 => "AuthValidationTimeOutMiliseconds", Live;
+    enable_console: bool = true => "EnableConsole", RestartToApply;
+    disable_write_unless_admin_persistent_flag: bool = true => "DisableWriteUnlessAdminPersistentFlag", Live;
+    disable_read_unless_admin_persistent_flag: bool = false => "DisableReadUnlessAdminPersistentFlag", Live;
+    enable_avatar_bundle_compression: bool = true => "EnableAvatarBundleCompression", Live;
+    avatar_bundle_min_messages: i32 = 2 => "AvatarBundleMinMessages", Live;
+    avatar_bundle_min_bytes: i32 = 128 => "AvatarBundleMinBytes", Live;
+    enable_avatar_bundle_zstd: bool = true => "EnableAvatarBundleZstd", Live;
+    avatar_bundle_zstd_delta_bundles: bool = false => "AvatarBundleZstdDeltaBundles", Live;
+    avatar_bundle_zstd_level: i32 = -5 => "AvatarBundleZstdLevel", Live;
+    avatar_bundle_zstd_max_shed_tier: i32 = 1 => "AvatarBundleZstdMaxShedTier", Live;
+    enable_avatar_delta_compression: bool = true => "EnableAvatarDeltaCompression", Live;
+    avatar_delta_keyframe_interval_ms: i32 = 500 => "AvatarDeltaKeyframeIntervalMs", Live;
+    avatar_delta_keyframe_max_interval_ms: i32 = 2000 => "AvatarDeltaKeyframeMaxIntervalMs", Live;
+    strip_additional_data_at_low_quality: bool = true => "StripAdditionalDataAtLowQuality", Live;
+    enable_uplink_avatar_delta: bool = true => "EnableUplinkAvatarDelta", Live;
+    image_cache_enabled: bool = true => "ImageCacheEnabled", Live;
+    image_cache_max_megabytes: i32 = 512 => "ImageCacheMaxMegabytes", Live;
+    image_cache_minimum_per_owner_megabytes: i32 = 32 => "ImageCacheMinimumPerOwnerMegabytes", Live;
+    image_share_egress_megabits_per_second: i32 = 200 => "ImageShareEgressMegabitsPerSecond", Live;
+    image_share_download_megabits_per_second: i32 = 200 => "ImageShareDownloadMegabitsPerSecond", Live;
+    image_share_egress_enforcement_percent: i32 = 150 => "ImageShareEgressEnforcementPercent", Live;
+    image_pickup_range_meters: f32 = 64.0 => "ImagePickupRangeMeters", Live;
+    enable_bsrprofiling: bool = false => "EnableBSRProfiling" | "EnableBsrprofiling", Live;
+    log_connection_handshake: bool = false => "LogConnectionHandshake", Live;
+    bsrmax_degree_of_parallelism: i32 = 0 => "BSRMaxDegreeOfParallelism" | "BsrmaxDegreeOfParallelism", Live;
+    bsrsend_phase_budget_percent: i32 = 0 => "BSRSendPhaseBudgetPercent" | "BsrsendPhaseBudgetPercent", Live;
+    bsrmax_slice_count: i32 = 0 => "BSRMaxSliceCount" | "BsrmaxSliceCount", Live;
+    voice_frame_duration_ms: i32 = 20 => "VoiceFrameDurationMs", Live;
+    disallow_headless: bool = false => "DisallowHeadless", Live;
+    avatars_locked: bool = false => "AvatarsLocked", Live;
+    props_locked: bool = false => "PropsLocked", Live;
+    worlds_locked: bool = true => "WorldsLocked", Live;
+    servers_locked: bool = false => "ServersLocked", Live;
+    third_person_disabled: bool = false => "ThirdPersonDisabled", Live;
+    additional_avatar_data_lock: bool = false => "AdditionalAvatarDataLock", Live;
+    camera_metadata_disallow_mask: u8 = 0 => "CameraMetadataDisallowMask", Live;
+    crash_reporting_enabled: bool = true => "CrashReportingEnabled", Live;
+    max_microphone_range_meters: f32 = 25.0 => "MaxMicrophoneRangeMeters", Live;
+    max_hearing_range_meters: f32 = 25.0 => "MaxHearingRangeMeters", Live;
+    min_avatar_eye_height_meters: f32 = 0.1 => "MinAvatarEyeHeightMeters", Live;
+    max_avatar_eye_height_meters: f32 = 100.0 => "MaxAvatarEyeHeightMeters", Live;
+    max_content_spheres_per_player: i32 = 32 => "MaxContentSpheresPerPlayer", Live;
+    content_sphere_leave_timeout_seconds: i32 = 60 => "ContentSphereLeaveTimeoutSeconds", Live;
+    content_sphere_deletion_timer_seconds: i32 = 0 => "ContentSphereDeletionTimerSeconds", Live;
+    max_network_ids_per_player: i32 = 32768 => "MaxNetworkIdsPerPlayer", Live;
+    max_loaded_resources_per_player: i32 = 16384 => "MaxLoadedResourcesPerPlayer", Live;
     /// Authenticated application-data uploads before fanout; 0 disables admission.
     /// Images retain their separate client-advertised allowance. Transport/control bytes are excluded.
-    pub max_upload_bytes_per_second_per_player: u64,
-    pub max_scene_relay_megabits_per_second_per_player: i32,
-    pub playspace_mover_locked: bool,
-    pub direct_connect_locked: bool,
-    pub cilbox_locked: bool,
-    pub images_locked: bool,
-    pub gifs_locked: bool,
-    pub locomotion_policy_fields: u8,
-    pub locomotion_policy_jump_height: f32,
-    pub locomotion_policy_walk_speed: f32,
-    pub locomotion_policy_run_speed: f32,
-    pub locomotion_policy_gravity: f32,
-    pub locomotion_policy_mode: u8,
-    #[serde(rename = "EndEffectorIKDisabled", alias = "EndEffectorIkDisabled")]
-    pub end_effector_ik_disabled: bool,
-    pub text_chat_locked: bool,
-    pub voice_chat_locked: bool,
-    pub media_player_locked: bool,
-    pub camera_capture_locked: bool,
-    pub prop_grabbing_locked: bool,
-    pub safe_display_names_forced: bool,
-    pub content_removal_locked: bool,
-    pub external_links_locked: bool,
-    pub storage_enabled: bool,
-    pub storage_backend: String,
-    pub storage_max_bytes_per_player: i32,
-    pub storage_max_total_megabytes: i32,
-    pub storage_connection_string: String,
-    pub storage_sql_table: String,
-    pub api_enabled: bool,
-    pub api_host: String,
-    pub api_port: u16,
-    pub api_key: String,
-}
-
-impl Default for ServerConfig {
-    fn default() -> Self {
-        Self {
-            config_version: 17,
-            peer_limit: u16::MAX as i32,
-            network_stack_id: String::new(),
-            set_port: 4296,
-            server_name: "Basis Server".to_string(),
-            server_motd: String::new(),
-            server_uuid: String::new(),
-            company_name: crate::application::DEFAULT_COMPANY_NAME.to_string(),
-            product_name: crate::application::DEFAULT_PRODUCT_NAME.to_string(),
-            use_native_sockets: true,
-            nat_punch_enabled: true,
-            ping_interval: 1500,
-            disconnect_timeout: 30000,
-            simulate_packet_loss: false,
-            simulate_latency: false,
-            simulation_packet_loss_chance: 10,
-            simulation_min_latency: 50,
-            simulation_max_latency: 150,
-            reconnect_delay: 500,
-            max_connect_attempts: 10,
-            reuse_addresss: false,
-            dont_route: false,
-            enable_statistics: true,
-            ipv6_enabled: true,
-            mtu_override: 0,
-            mtu_discovery: true,
-            compact_merged: true,
-            disconnect_on_unreachable: false,
-            allow_peer_address_change: true,
-            has_file_support: true,
-            health_check_host: "localhost".to_string(),
-            health_check_port: 10666,
-            health_path: "/health".to_string(),
-            health_include_bsr_profiling: false,
-            health_include_extended_metrics: false,
-            idle_memory_reclaim_enabled: true,
-            idle_memory_reclaim_settle_seconds: 30,
-            idle_memory_reclaim_minimum_peak: 8,
-            bsrsmillisecond_default_interval: 50,
-            bsrbase_multiplier: 1,
-            bsrsincrease_rate: 0.005,
-            bsrslowest_send_rate: 2.55,
-            distance_update_interval_ticks: 125,
-            enable_compute_offload: false,
-            compute_device: String::new(),
-            compute_distance_update_interval_ticks: 32,
-            high_quality_distance: 10.0,
-            medium_quality_distance: 20.0,
-            low_quality_distance: 40.0,
-            override_auto_discovery_of_ipv: false,
-            ipv4_address: "0.0.0.0".to_string(),
-            ipv6_address: "::1".to_string(),
-            // Never create a server that silently accepts the published
-            // compatibility credential. Operators must configure a secret or
-            // explicitly disable authentication for a public server.
-            password: String::new(),
-            use_auth: true,
-            use_auth_identity: true,
-            basis_user_restriction_mode: BasisUserRestrictionMode::None,
-            how_many_duplicate_auth_can_exist: 2,
-            auth_validation_time_out_miliseconds: 9000,
-            enable_console: true,
-            disable_write_unless_admin_persistent_flag: true,
-            disable_read_unless_admin_persistent_flag: false,
-            enable_avatar_bundle_compression: true,
-            avatar_bundle_min_messages: 2,
-            avatar_bundle_min_bytes: 128,
-            enable_avatar_bundle_zstd: true,
-            avatar_bundle_zstd_delta_bundles: false,
-            avatar_bundle_zstd_level: -5,
-            avatar_bundle_zstd_max_shed_tier: 1,
-            enable_avatar_delta_compression: true,
-            avatar_delta_keyframe_interval_ms: 500,
-            avatar_delta_keyframe_max_interval_ms: 2000,
-            strip_additional_data_at_low_quality: true,
-            enable_uplink_avatar_delta: true,
-            image_cache_enabled: true,
-            image_cache_max_megabytes: 512,
-            image_cache_minimum_per_owner_megabytes: 32,
-            image_share_egress_megabits_per_second: 200,
-            image_share_download_megabits_per_second: 200,
-            image_share_egress_enforcement_percent: 150,
-            image_pickup_range_meters: 64.0,
-            enable_bsrprofiling: false,
-            log_connection_handshake: false,
-            bsrmax_degree_of_parallelism: 0,
-            bsrsend_phase_budget_percent: 0,
-            bsrmax_slice_count: 0,
-            voice_frame_duration_ms: 20,
-            disallow_headless: false,
-            avatars_locked: false,
-            props_locked: false,
-            worlds_locked: true,
-            servers_locked: false,
-            third_person_disabled: false,
-            additional_avatar_data_lock: false,
-            camera_metadata_disallow_mask: 0,
-            crash_reporting_enabled: true,
-            max_microphone_range_meters: 25.0,
-            max_hearing_range_meters: 25.0,
-            min_avatar_eye_height_meters: 0.1,
-            max_avatar_eye_height_meters: 100.0,
-            max_content_spheres_per_player: 32,
-            content_sphere_leave_timeout_seconds: 60,
-            content_sphere_deletion_timer_seconds: 0,
-            max_network_ids_per_player: 32768,
-            max_loaded_resources_per_player: 16384,
-            max_upload_bytes_per_second_per_player: 128 * 1024,
-            max_scene_relay_megabits_per_second_per_player: 0,
-            playspace_mover_locked: false,
-            direct_connect_locked: false,
-            cilbox_locked: false,
-            images_locked: false,
-            gifs_locked: false,
-            locomotion_policy_fields: 0,
-            locomotion_policy_jump_height: 1.0,
-            locomotion_policy_walk_speed: 2.5,
-            locomotion_policy_run_speed: 4.0,
-            locomotion_policy_gravity: -9.81,
-            locomotion_policy_mode: 0,
-            end_effector_ik_disabled: false,
-            text_chat_locked: false,
-            voice_chat_locked: false,
-            media_player_locked: false,
-            camera_capture_locked: false,
-            prop_grabbing_locked: false,
-            safe_display_names_forced: false,
-            content_removal_locked: false,
-            external_links_locked: false,
-            storage_enabled: true,
-            storage_backend: "file".to_owned(),
-            storage_max_bytes_per_player: 16_384,
-            storage_max_total_megabytes: 256,
-            storage_connection_string: String::new(),
-            storage_sql_table: "basis_storage".to_owned(),
-            api_enabled: false,
-            api_host: "localhost".to_string(),
-            api_port: 10667,
-            api_key: String::new(),
-        }
-    }
+    max_upload_bytes_per_second_per_player: u64 = 128 * 1024 => "MaxUploadBytesPerSecondPerPlayer", Live;
+    max_scene_relay_megabits_per_second_per_player: i32 = 0 => "MaxSceneRelayMegabitsPerSecondPerPlayer", Live;
+    playspace_mover_locked: bool = false => "PlayspaceMoverLocked", Live;
+    direct_connect_locked: bool = false => "DirectConnectLocked", Live;
+    cilbox_locked: bool = false => "CilboxLocked", Live;
+    images_locked: bool = false => "ImagesLocked", Live;
+    gifs_locked: bool = false => "GifsLocked", Live;
+    locomotion_policy_fields: u8 = 0 => "LocomotionPolicyFields", Live;
+    locomotion_policy_jump_height: f32 = 1.0 => "LocomotionPolicyJumpHeight", Live;
+    locomotion_policy_walk_speed: f32 = 2.5 => "LocomotionPolicyWalkSpeed", Live;
+    locomotion_policy_run_speed: f32 = 4.0 => "LocomotionPolicyRunSpeed", Live;
+    locomotion_policy_gravity: f32 = -9.81 => "LocomotionPolicyGravity", Live;
+    locomotion_policy_mode: u8 = 0 => "LocomotionPolicyMode", Live;
+    end_effector_ik_disabled: bool = false => "EndEffectorIKDisabled" | "EndEffectorIkDisabled", Live;
+    text_chat_locked: bool = false => "TextChatLocked", Live;
+    voice_chat_locked: bool = false => "VoiceChatLocked", Live;
+    media_player_locked: bool = false => "MediaPlayerLocked", Live;
+    camera_capture_locked: bool = false => "CameraCaptureLocked", Live;
+    prop_grabbing_locked: bool = false => "PropGrabbingLocked", Live;
+    safe_display_names_forced: bool = false => "SafeDisplayNamesForced", Live;
+    content_removal_locked: bool = false => "ContentRemovalLocked", Live;
+    external_links_locked: bool = false => "ExternalLinksLocked", Live;
+    storage_enabled: bool = true => "StorageEnabled", StartupOnly;
+    storage_backend: String = "file".to_owned() => "StorageBackend", StartupOnly;
+    storage_max_bytes_per_player: i32 = 16_384 => "StorageMaxBytesPerPlayer", Live;
+    storage_max_total_megabytes: i32 = 256 => "StorageMaxTotalMegabytes", Live;
+    storage_connection_string: String = String::new() => "StorageConnectionString", StartupOnly;
+    storage_sql_table: String = "basis_storage".to_owned() => "StorageSqlTable", StartupOnly;
+    api_enabled: bool = false => "ApiEnabled", StartupOnly;
+    api_host: String = "localhost".to_string() => "ApiHost", StartupOnly;
+    api_port: u16 = 10667 => "ApiPort", StartupOnly;
+    api_key: String = String::new() => "ApiKey", StartupOnly;
 }
 
 impl ServerConfig {
@@ -447,326 +403,7 @@ impl ServerConfig {
         &mut self,
         read_env: impl Fn(&str) -> std::result::Result<String, env::VarError>,
     ) -> Result<()> {
-        macro_rules! override_field {
-            ($env_name:literal, $field:ident, $ty:ty) => {
-                if let Ok(value) = read_env($env_name) {
-                    if let Ok(parsed) = value.parse::<$ty>() {
-                        self.$field = parsed;
-                    }
-                }
-            };
-        }
-        macro_rules! override_string {
-            ($env_name:literal, $field:ident) => {
-                if let Ok(value) = read_env($env_name) {
-                    self.$field = value;
-                }
-            };
-        }
-
-        override_field!("ConfigVersion", config_version, i32);
-        override_field!("PeerLimit", peer_limit, i32);
-        override_string!("NetworkStackId", network_stack_id);
-        override_field!("SetPort", set_port, u16);
-        override_string!("ServerName", server_name);
-        override_string!("ServerMotd", server_motd);
-        override_string!("CompanyName", company_name);
-        override_string!("ProductName", product_name);
-        override_field!("UseNativeSockets", use_native_sockets, bool);
-        override_field!("NatPunchEnabled", nat_punch_enabled, bool);
-        override_field!("PingInterval", ping_interval, i32);
-        override_field!("DisconnectTimeout", disconnect_timeout, i32);
-        override_field!("SimulatePacketLoss", simulate_packet_loss, bool);
-        override_field!("SimulateLatency", simulate_latency, bool);
-        override_field!(
-            "SimulationPacketLossChance",
-            simulation_packet_loss_chance,
-            i32
-        );
-        override_field!("SimulationMinLatency", simulation_min_latency, i32);
-        override_field!("SimulationMaxLatency", simulation_max_latency, i32);
-        override_field!("ReconnectDelay", reconnect_delay, i32);
-        override_field!("MaxConnectAttempts", max_connect_attempts, i32);
-        override_field!("ReuseAddresss", reuse_addresss, bool);
-        override_field!("DontRoute", dont_route, bool);
-        override_field!("EnableStatistics", enable_statistics, bool);
-        override_field!("IPv6Enabled", ipv6_enabled, bool);
-        override_field!("MtuOverride", mtu_override, i32);
-        override_field!("MtuDiscovery", mtu_discovery, bool);
-        override_field!("CompactMerged", compact_merged, bool);
-        override_field!("DisconnectOnUnreachable", disconnect_on_unreachable, bool);
-        override_field!("AllowPeerAddressChange", allow_peer_address_change, bool);
-        override_field!("HasFileSupport", has_file_support, bool);
-        override_string!("HealthCheckHost", health_check_host);
-        override_field!("HealthCheckPort", health_check_port, u16);
-        override_string!("HealthPath", health_path);
-        override_field!(
-            "BSRSMillisecondDefaultInterval",
-            bsrsmillisecond_default_interval,
-            i32
-        );
-        override_field!("BSRBaseMultiplier", bsrbase_multiplier, i32);
-        override_field!("BSRSIncreaseRate", bsrsincrease_rate, f32);
-        override_field!("BSRSlowestSendRate", bsrslowest_send_rate, f32);
-        override_field!("HighQualityDistance", high_quality_distance, f32);
-        override_field!("MediumQualityDistance", medium_quality_distance, f32);
-        override_field!("LowQualityDistance", low_quality_distance, f32);
-        override_field!(
-            "OverrideAutoDiscoveryOfIpv",
-            override_auto_discovery_of_ipv,
-            bool
-        );
-        override_string!("IPv4Address", ipv4_address);
-        override_string!("IPv6Address", ipv6_address);
-        override_field!("UseAuth", use_auth, bool);
-        override_field!("UseAuthIdentity", use_auth_identity, bool);
-        override_field!(
-            "HowManyDuplicateAuthCanExist",
-            how_many_duplicate_auth_can_exist,
-            i32
-        );
-        override_field!(
-            "AuthValidationTimeOutMiliseconds",
-            auth_validation_time_out_miliseconds,
-            i32
-        );
-        override_field!("EnableConsole", enable_console, bool);
-        override_field!(
-            "DisableWriteUnlessAdminPersistentFlag",
-            disable_write_unless_admin_persistent_flag,
-            bool
-        );
-        override_field!(
-            "DisableReadUnlessAdminPersistentFlag",
-            disable_read_unless_admin_persistent_flag,
-            bool
-        );
-        override_field!(
-            "EnableAvatarBundleCompression",
-            enable_avatar_bundle_compression,
-            bool
-        );
-        override_field!("AvatarBundleMinMessages", avatar_bundle_min_messages, i32);
-        override_field!("AvatarBundleMinBytes", avatar_bundle_min_bytes, i32);
-        override_field!("EnableBSRProfiling", enable_bsrprofiling, bool);
-        override_field!("DisallowHeadless", disallow_headless, bool);
-        override_field!("AvatarsLocked", avatars_locked, bool);
-        override_field!("PropsLocked", props_locked, bool);
-        override_field!("WorldsLocked", worlds_locked, bool);
-        override_field!("ServersLocked", servers_locked, bool);
-        override_field!("ThirdPersonDisabled", third_person_disabled, bool);
-        override_field!(
-            "AdditionalAvatarDataLock",
-            additional_avatar_data_lock,
-            bool
-        );
-        override_field!(
-            "HealthIncludeBSRProfiling",
-            health_include_bsr_profiling,
-            bool
-        );
-        override_field!(
-            "HealthIncludeExtendedMetrics",
-            health_include_extended_metrics,
-            bool
-        );
-        override_field!(
-            "IdleMemoryReclaimEnabled",
-            idle_memory_reclaim_enabled,
-            bool
-        );
-        override_field!(
-            "IdleMemoryReclaimSettleSeconds",
-            idle_memory_reclaim_settle_seconds,
-            i32
-        );
-        override_field!(
-            "IdleMemoryReclaimMinimumPeak",
-            idle_memory_reclaim_minimum_peak,
-            i32
-        );
-        override_field!(
-            "DistanceUpdateIntervalTicks",
-            distance_update_interval_ticks,
-            i32
-        );
-        override_field!("EnableComputeOffload", enable_compute_offload, bool);
-        override_string!("ComputeDevice", compute_device);
-        override_field!(
-            "ComputeDistanceUpdateIntervalTicks",
-            compute_distance_update_interval_ticks,
-            i32
-        );
-        override_field!("EnableAvatarBundleZstd", enable_avatar_bundle_zstd, bool);
-        override_field!(
-            "AvatarBundleZstdDeltaBundles",
-            avatar_bundle_zstd_delta_bundles,
-            bool
-        );
-        override_field!("AvatarBundleZstdLevel", avatar_bundle_zstd_level, i32);
-        override_field!(
-            "AvatarBundleZstdMaxShedTier",
-            avatar_bundle_zstd_max_shed_tier,
-            i32
-        );
-        override_field!(
-            "EnableAvatarDeltaCompression",
-            enable_avatar_delta_compression,
-            bool
-        );
-        override_field!(
-            "AvatarDeltaKeyframeIntervalMs",
-            avatar_delta_keyframe_interval_ms,
-            i32
-        );
-        override_field!(
-            "AvatarDeltaKeyframeMaxIntervalMs",
-            avatar_delta_keyframe_max_interval_ms,
-            i32
-        );
-        override_field!(
-            "StripAdditionalDataAtLowQuality",
-            strip_additional_data_at_low_quality,
-            bool
-        );
-        override_field!("EnableUplinkAvatarDelta", enable_uplink_avatar_delta, bool);
-        override_field!("ImageCacheEnabled", image_cache_enabled, bool);
-        override_field!("ImageCacheMaxMegabytes", image_cache_max_megabytes, i32);
-        override_field!(
-            "ImageCacheMinimumPerOwnerMegabytes",
-            image_cache_minimum_per_owner_megabytes,
-            i32
-        );
-        override_field!(
-            "ImageShareEgressMegabitsPerSecond",
-            image_share_egress_megabits_per_second,
-            i32
-        );
-        override_field!(
-            "ImageShareDownloadMegabitsPerSecond",
-            image_share_download_megabits_per_second,
-            i32
-        );
-        override_field!(
-            "ImageShareEgressEnforcementPercent",
-            image_share_egress_enforcement_percent,
-            i32
-        );
-        override_field!("ImagePickupRangeMeters", image_pickup_range_meters, f32);
-        override_field!("LogConnectionHandshake", log_connection_handshake, bool);
-        override_field!(
-            "BSRMaxDegreeOfParallelism",
-            bsrmax_degree_of_parallelism,
-            i32
-        );
-        override_field!(
-            "BSRSendPhaseBudgetPercent",
-            bsrsend_phase_budget_percent,
-            i32
-        );
-        override_field!("BSRMaxSliceCount", bsrmax_slice_count, i32);
-        override_field!("VoiceFrameDurationMs", voice_frame_duration_ms, i32);
-        override_field!(
-            "CameraMetadataDisallowMask",
-            camera_metadata_disallow_mask,
-            u8
-        );
-        override_field!("CrashReportingEnabled", crash_reporting_enabled, bool);
-        override_field!("MaxMicrophoneRangeMeters", max_microphone_range_meters, f32);
-        override_field!("MaxHearingRangeMeters", max_hearing_range_meters, f32);
-        override_field!(
-            "MinAvatarEyeHeightMeters",
-            min_avatar_eye_height_meters,
-            f32
-        );
-        override_field!(
-            "MaxAvatarEyeHeightMeters",
-            max_avatar_eye_height_meters,
-            f32
-        );
-        override_field!(
-            "MaxContentSpheresPerPlayer",
-            max_content_spheres_per_player,
-            i32
-        );
-        override_field!("MaxNetworkIdsPerPlayer", max_network_ids_per_player, i32);
-        override_field!(
-            "MaxLoadedResourcesPerPlayer",
-            max_loaded_resources_per_player,
-            i32
-        );
-        override_field!(
-            "MaxUploadBytesPerSecondPerPlayer",
-            max_upload_bytes_per_second_per_player,
-            u64
-        );
-        override_field!(
-            "MaxSceneRelayMegabitsPerSecondPerPlayer",
-            max_scene_relay_megabits_per_second_per_player,
-            i32
-        );
-        override_field!("PlayspaceMoverLocked", playspace_mover_locked, bool);
-        override_field!("DirectConnectLocked", direct_connect_locked, bool);
-        override_field!("CilboxLocked", cilbox_locked, bool);
-        override_field!("ImagesLocked", images_locked, bool);
-        override_field!("GifsLocked", gifs_locked, bool);
-        override_field!("LocomotionPolicyFields", locomotion_policy_fields, u8);
-        override_field!(
-            "LocomotionPolicyJumpHeight",
-            locomotion_policy_jump_height,
-            f32
-        );
-        override_field!(
-            "LocomotionPolicyWalkSpeed",
-            locomotion_policy_walk_speed,
-            f32
-        );
-        override_field!("LocomotionPolicyRunSpeed", locomotion_policy_run_speed, f32);
-        override_field!("LocomotionPolicyGravity", locomotion_policy_gravity, f32);
-        override_field!("LocomotionPolicyMode", locomotion_policy_mode, u8);
-        override_field!("EndEffectorIKDisabled", end_effector_ik_disabled, bool);
-        override_field!("TextChatLocked", text_chat_locked, bool);
-        override_field!("VoiceChatLocked", voice_chat_locked, bool);
-        override_field!("MediaPlayerLocked", media_player_locked, bool);
-        override_field!("CameraCaptureLocked", camera_capture_locked, bool);
-        override_field!("PropGrabbingLocked", prop_grabbing_locked, bool);
-        override_field!("SafeDisplayNamesForced", safe_display_names_forced, bool);
-        override_field!("ContentRemovalLocked", content_removal_locked, bool);
-        override_field!("ExternalLinksLocked", external_links_locked, bool);
-        override_field!("StorageEnabled", storage_enabled, bool);
-        override_string!("StorageBackend", storage_backend);
-        override_field!(
-            "StorageMaxBytesPerPlayer",
-            storage_max_bytes_per_player,
-            i32
-        );
-        override_field!("StorageMaxTotalMegabytes", storage_max_total_megabytes, i32);
-        // StorageConnectionString is read directly from XML; the optional
-        // BASIS_STORAGE_URL environment override is resolved at server startup
-        // rather than written into this serializable configuration object.
-        // This avoids persisting an environment-supplied DB password when an
-        // administrator saves unrelated runtime configuration changes.
-        override_string!("StorageSqlTable", storage_sql_table);
-        override_field!(
-            "ContentSphereLeaveTimeoutSeconds",
-            content_sphere_leave_timeout_seconds,
-            i32
-        );
-        override_field!(
-            "ContentSphereDeletionTimerSeconds",
-            content_sphere_deletion_timer_seconds,
-            i32
-        );
-        override_field!("ApiEnabled", api_enabled, bool);
-        override_string!("ApiHost", api_host);
-        override_field!("ApiPort", api_port, u16);
-        override_string!("ApiKey", api_key);
-
-        if let Ok(value) = read_env("BasisUserRestrictionMode") {
-            if let Some(mode) = BasisUserRestrictionMode::parse(&value) {
-                self.basis_user_restriction_mode = mode;
-            }
-        }
+        self.apply_overrides(&read_env);
         // Prefer the explicit deployment override over the legacy PascalCase name.
         // Never format VarError: NotUnicode contains the supplied secret value.
         let password = match read_env("BASIS_SERVER_PASSWORD") {
@@ -795,98 +432,18 @@ impl ServerConfig {
             || name.contains("connectionstring")
     }
 
-    pub fn field_names(&self) -> Vec<String> {
-        serde_json::to_value(self)
-            .ok()
-            .and_then(|value| value.as_object().cloned())
-            .map(|object| object.keys().cloned().collect())
-            .unwrap_or_default()
-    }
-
-    pub fn get_field(&self, name: &str) -> Option<String> {
-        let value = serde_json::to_value(self).ok()?;
-        let object = value.as_object()?;
-        let (_, field) = object
-            .iter()
-            .find(|(field_name, _)| field_name.eq_ignore_ascii_case(name))?;
-        Some(match field {
-            serde_json::Value::String(value) => value.clone(),
-            serde_json::Value::Bool(value) => value.to_string(),
-            serde_json::Value::Number(value) => value.to_string(),
-            serde_json::Value::Null => String::new(),
-            other => other.to_string(),
-        })
-    }
-
-    /// These settings configure resources created at startup.
     pub fn set_live_field(&mut self, name: &str, value: &str) -> Result<()> {
-        anyhow::ensure!(
-            ![
-                "StorageEnabled",
-                "StorageBackend",
-                "StorageConnectionString",
-                "StorageSqlTable",
-                "PingInterval",
-                "DisconnectTimeout",
-                "MtuOverride",
-                "MtuDiscovery",
-                "ApiEnabled",
-                "ApiHost",
-                "ApiPort",
-                "ApiKey",
-            ]
-            .iter()
-            .any(|field| field.eq_ignore_ascii_case(name)),
-            "{name} requires a server restart; edit the server XML configuration and restart"
-        );
+        match Self::live_edit_policy(name) {
+            None => anyhow::bail!("unknown config field {name}"),
+            Some(LiveEditPolicy::StartupOnly) => anyhow::bail!(
+                "{name} requires a server restart; edit the server XML configuration and restart"
+            ),
+            Some(LiveEditPolicy::Live | LiveEditPolicy::RestartToApply) => {}
+        }
         let mut proposed = self.clone();
         proposed.set_field(name, value)?;
         proposed.validate_startup()?;
         *self = proposed;
-        Ok(())
-    }
-
-    pub fn set_field(&mut self, name: &str, value: &str) -> Result<()> {
-        let mut serialized = serde_json::to_value(&*self)?;
-        let object = serialized
-            .as_object_mut()
-            .context("server configuration did not serialize as an object")?;
-        let field_name = object
-            .keys()
-            .find(|field_name| field_name.eq_ignore_ascii_case(name))
-            .cloned()
-            .with_context(|| format!("unknown config field {name}"))?;
-        let current = object
-            .get(&field_name)
-            .cloned()
-            .context("configuration field disappeared during update")?;
-        let updated = match current {
-            serde_json::Value::Bool(_) => serde_json::Value::Bool(value.parse()?),
-            serde_json::Value::Number(number) if number.is_f64() => {
-                let parsed: f64 = value.parse()?;
-                serde_json::Value::Number(
-                    serde_json::Number::from_f64(parsed)
-                        .context("floating-point config value must be finite")?,
-                )
-            }
-            serde_json::Value::Number(number) if number.is_u64() => {
-                serde_json::Value::Number(serde_json::Number::from(value.parse::<u64>()?))
-            }
-            serde_json::Value::Number(_) => {
-                serde_json::Value::Number(serde_json::Number::from(value.parse::<i64>()?))
-            }
-            serde_json::Value::String(_)
-                if field_name.eq_ignore_ascii_case("BasisUserRestrictionMode") =>
-            {
-                let mode = BasisUserRestrictionMode::parse(value)
-                    .with_context(|| format!("invalid BasisUserRestrictionMode {value}"))?;
-                serde_json::to_value(mode)?
-            }
-            serde_json::Value::String(_) => serde_json::Value::String(value.to_string()),
-            _ => anyhow::bail!("unsupported config field type for {field_name}"),
-        };
-        object.insert(field_name, updated);
-        *self = serde_json::from_value(serialized)?;
         Ok(())
     }
 }
@@ -987,652 +544,4 @@ fn resolve_config_path(path: &Path) -> std::io::Result<std::path::PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn fixed_mtu_supports_maximum_storage_get_reply() {
-        let mut config = super::ServerConfig {
-            mtu_override: 512,
-            ..super::ServerConfig::default()
-        };
-        assert!(config.validate_transport().is_err());
-        config.mtu_override = 522;
-        assert!(config.validate_transport().is_err());
-        config.mtu_override = 523;
-        assert!(config.validate_transport().is_ok());
-        config.storage_enabled = false;
-        config.mtu_override = 21;
-        assert!(config.validate_transport().is_ok());
-    }
-
-    #[test]
-    fn benchmark_fixtures_load_without_rewriting_frozen_config() {
-        let fixtures = [
-            include_str!("../../../../docs/performance/fixtures/avatar-cpu-only-server.xml"),
-            include_str!("../../../../docs/performance/fixtures/avatar-1500-server.xml"),
-        ];
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("basis-benchmark-config-{unique}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.xml");
-        for fixture in fixtures {
-            std::fs::write(&path, fixture).unwrap();
-            super::ServerConfig::load_or_create(&path).unwrap();
-            assert_eq!(
-                std::fs::read_to_string(&path).unwrap(),
-                fixture,
-                "startup must preserve the benchmark's byte-for-byte config provenance"
-            );
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn startup_only_fields_reject_live_edits_without_mutating_config() {
-        let mut config = super::ServerConfig {
-            use_auth: false,
-            ..super::ServerConfig::default()
-        };
-        let before = serde_json::to_value(&config).unwrap();
-        for (field, value) in [
-            ("StorageEnabled", "false"),
-            ("storagebackend", "sql"),
-            ("StorageConnectionString", "postgres://test"),
-            ("StorageSqlTable", "other"),
-            ("PingInterval", "50"),
-            ("DisconnectTimeout", "3000"),
-            ("mtuoverride", "900"),
-            ("MtuDiscovery", "false"),
-        ] {
-            let error = config.set_live_field(field, value).unwrap_err();
-            assert!(error.to_string().contains("restart"));
-            assert_eq!(serde_json::to_value(&config).unwrap(), before);
-        }
-        config
-            .set_live_field("StorageMaxBytesPerPlayer", "4096")
-            .unwrap();
-        assert_eq!(config.storage_max_bytes_per_player, 4096);
-        config
-            .set_live_field("StorageMaxTotalMegabytes", "32")
-            .unwrap();
-        assert_eq!(config.storage_max_total_megabytes, 32);
-        config.set_field("StorageBackend", "sql").unwrap();
-        assert_eq!(
-            config.storage_backend, "sql",
-            "offline/startup edits remain supported"
-        );
-    }
-
-    #[test]
-    fn live_auth_edits_reject_invalid_transitions_without_mutating_saved_settings() {
-        let mut config = ServerConfig {
-            use_auth: false,
-            ..ServerConfig::default()
-        };
-        for password in ["", " \t "] {
-            config.set_live_field("Password", password).unwrap();
-            let before = config.clone();
-            assert!(config.set_live_field("useauth", "true").is_err());
-            assert_eq!(config, before);
-        }
-
-        config
-            .set_live_field("Password", "live-test-password")
-            .unwrap();
-        config.set_live_field("UseAuth", "true").unwrap();
-        for password in ["", " \t "] {
-            let before = config.clone();
-            assert!(config.set_live_field("password", password).is_err());
-            assert_eq!(config, before);
-        }
-
-        let dir = std::env::temp_dir().join(format!("basis-live-auth-{}", uuid::Uuid::new_v4()));
-        let path = dir.join("config.xml");
-        config.save(&path).unwrap();
-        let restored = ServerConfig::load_or_create(&path).unwrap();
-        restored.validate_auth().unwrap();
-        assert!(restored.use_auth);
-        assert_eq!(restored.password, "live-test-password");
-
-        config.set_live_field("UseAuth", "false").unwrap();
-        config.set_live_field("Password", "").unwrap();
-        config.validate_auth().unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn basisvr_restriction_modes_and_new_policy_fields_roundtrip() {
-        use super::*;
-        for (name, mode, number) in [
-            ("Normal", BasisUserRestrictionMode::Normal, 0),
-            ("BanList", BasisUserRestrictionMode::BanList, 1),
-            ("AllowList", BasisUserRestrictionMode::AllowList, 2),
-            ("RejoinOnly", BasisUserRestrictionMode::RejoinOnly, 3),
-        ] {
-            let xml = format!("<Configuration><BasisUserRestrictionMode>{name}</BasisUserRestrictionMode><GifsLocked>true</GifsLocked><LocomotionPolicyFields>31</LocomotionPolicyFields><LocomotionPolicyWalkSpeed>12.5</LocomotionPolicyWalkSpeed></Configuration>");
-            let config: ServerConfig = quick_xml::de::from_str(&xml).unwrap();
-            assert_eq!(config.basis_user_restriction_mode, mode);
-            assert_eq!(mode as u8, number);
-            assert!(config.gifs_locked);
-            assert_eq!(config.locomotion_policy_fields, 31);
-            assert_eq!(config.locomotion_policy_walk_speed, 12.5);
-            assert_eq!(config.locomotion_policy_run_speed, 4.0);
-            let saved = quick_xml::se::to_string(&config).unwrap();
-            assert!(saved.contains(&format!(
-                "<BasisUserRestrictionMode>{name}</BasisUserRestrictionMode>"
-            )));
-            assert_eq!(
-                quick_xml::de::from_str::<ServerConfig>(&saved).unwrap(),
-                config
-            );
-        }
-        for (legacy, canonical) in [
-            ("None", "Normal"),
-            ("WhiteList", "AllowList"),
-            ("BlackList", "BanList"),
-        ] {
-            let xml = format!("<Configuration><BasisUserRestrictionMode>{legacy}</BasisUserRestrictionMode></Configuration>");
-            let config: ServerConfig = quick_xml::de::from_str(&xml).unwrap();
-            assert_eq!(
-                config.get_field("BasisUserRestrictionMode").unwrap(),
-                canonical
-            );
-        }
-    }
-
-    use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    #[test]
-    fn upload_budget_defaults_and_xml_environment_roundtrip() {
-        assert_eq!(
-            ServerConfig::default().max_upload_bytes_per_second_per_player,
-            131072
-        );
-        let mut config: ServerConfig = quick_xml::de::from_str("<Configuration/>").unwrap();
-        assert_eq!(config.max_upload_bytes_per_second_per_player, 131072);
-        config
-            .process_environment_overrides_with(|name| {
-                (name == "MaxUploadBytesPerSecondPerPlayer")
-                    .then_some("0".to_owned())
-                    .ok_or(env::VarError::NotPresent)
-            })
-            .unwrap();
-        assert_eq!(config.max_upload_bytes_per_second_per_player, 0);
-        let xml = quick_xml::se::to_string(&config).unwrap();
-        assert!(
-            xml.contains("<MaxUploadBytesPerSecondPerPlayer>0</MaxUploadBytesPerSecondPerPlayer>")
-        );
-        let restored: ServerConfig = quick_xml::de::from_str(&xml).unwrap();
-        assert_eq!(restored.max_upload_bytes_per_second_per_player, 0);
-        assert_eq!(restored.max_scene_relay_megabits_per_second_per_player, 0);
-    }
-
-    #[test]
-    fn compact_merged_toggle_defaults_true_with_xml_and_env_roundtrip() {
-        // BasisVR parity default: CompactMerged send is on unless disabled.
-        assert!(ServerConfig::default().compact_merged);
-        // Missing element in older config files falls back to the default.
-        let config: ServerConfig =
-            quick_xml::de::from_str("<Configuration><GifsLocked>true</GifsLocked></Configuration>")
-                .unwrap();
-        assert!(config.compact_merged);
-        // Explicit BasisVR-style element disables it.
-        let config: ServerConfig = quick_xml::de::from_str(
-            "<Configuration><CompactMerged>false</CompactMerged></Configuration>",
-        )
-        .unwrap();
-        assert!(!config.compact_merged);
-        let mut config = ServerConfig::default();
-        config
-            .process_environment_overrides_with(|name| {
-                (name == "CompactMerged")
-                    .then_some("false".to_owned())
-                    .ok_or(env::VarError::NotPresent)
-            })
-            .unwrap();
-        assert!(!config.compact_merged);
-        assert_eq!(config.get_field("CompactMerged").unwrap(), "false");
-    }
-
-    #[test]
-    fn password_environment_precedence_and_rejection() {
-        let mut config = ServerConfig {
-            password: "xml-password".to_string(),
-            ..ServerConfig::default()
-        };
-        let apply = |config: &mut ServerConfig, legacy: Option<&str>, explicit: Option<&str>| {
-            config.process_environment_overrides_with(|name| {
-                let value = match name {
-                    "Password" => legacy,
-                    "BASIS_SERVER_PASSWORD" => explicit,
-                    _ => None,
-                };
-                value.map(str::to_owned).ok_or(env::VarError::NotPresent)
-            })
-        };
-        apply(&mut config, None, None).unwrap();
-        assert_eq!(config.password, "xml-password");
-        apply(&mut config, Some("legacy-password"), None).unwrap();
-        assert_eq!(config.password, "legacy-password");
-        apply(
-            &mut config,
-            Some("legacy-password"),
-            Some(" explicit-password "),
-        )
-        .unwrap();
-        assert_eq!(config.password, " explicit-password ");
-        for (legacy, explicit) in [(Some(""), None), (None, Some(""))] {
-            let error = apply(&mut config, legacy, explicit).unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                "server password environment override must not be empty"
-            );
-            assert_eq!(config.password, " explicit-password ");
-        }
-        // A higher-precedence empty override fails rather than falling back.
-        assert!(apply(&mut config, Some("legacy-password"), Some("")).is_err());
-        apply(&mut config, Some(""), Some("explicit-password")).unwrap();
-        assert_eq!(config.password, "explicit-password");
-    }
-
-    #[test]
-    fn auth_configuration_fails_closed_and_requires_an_explicit_choice() {
-        let default = ServerConfig::default();
-        assert!(default.use_auth);
-        assert!(default.password.is_empty());
-        assert!(default.validate_auth().is_err());
-
-        for xml in [
-            "<Configuration><Password/></Configuration>",
-            "<Configuration><Password>   </Password></Configuration>",
-            "<Configuration/>",
-        ] {
-            let config: ServerConfig = quick_xml::de::from_str(xml).unwrap();
-            assert!(config.validate_auth().is_err(), "XML: {xml}");
-        }
-
-        let public: ServerConfig = quick_xml::de::from_str(
-            "<Configuration><UseAuth>false</UseAuth><Password/></Configuration>",
-        )
-        .unwrap();
-        public.validate_auth().unwrap();
-        let saved = quick_xml::se::to_string(&public).unwrap();
-        let restored: ServerConfig = quick_xml::de::from_str(&saved).unwrap();
-        assert!(!restored.use_auth);
-        assert!(restored.password.is_empty());
-        restored.validate_auth().unwrap();
-
-        let explicit_default: ServerConfig = quick_xml::de::from_str(
-            "<Configuration><Password>default_password</Password></Configuration>",
-        )
-        .unwrap();
-        explicit_default.validate_auth().unwrap();
-
-        let mut config = ServerConfig::default();
-        config
-            .process_environment_overrides_with(|name| match name {
-                "BASIS_SERVER_PASSWORD" => Ok("".to_owned()),
-                _ => Err(env::VarError::NotPresent),
-            })
-            .unwrap_err();
-        assert!(config.password.is_empty());
-        assert!(config.use_auth);
-    }
-
-    #[test]
-    fn environment_password_overrides_xml_and_public_mode_is_explicit() {
-        let mut config: ServerConfig = quick_xml::de::from_str(
-            "<Configuration><Password>xml-secret</Password></Configuration>",
-        )
-        .unwrap();
-        config
-            .process_environment_overrides_with(|name| match name {
-                "BASIS_SERVER_PASSWORD" => Ok("environment-secret".to_owned()),
-                _ => Err(env::VarError::NotPresent),
-            })
-            .unwrap();
-        assert_eq!(config.password, "environment-secret");
-        config.validate_auth().unwrap();
-
-        let mut public: ServerConfig = quick_xml::de::from_str(
-            "<Configuration><UseAuth>false</UseAuth><Password/></Configuration>",
-        )
-        .unwrap();
-        public
-            .process_environment_overrides_with(|_| Err(env::VarError::NotPresent))
-            .unwrap();
-        public.validate_auth().unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn non_unicode_password_environment_error_is_redacted() {
-        use std::os::unix::ffi::OsStringExt;
-        for field in ["Password", "BASIS_SERVER_PASSWORD"] {
-            let mut config = ServerConfig::default();
-            let error = config
-                .process_environment_overrides_with(|name| {
-                    if name == field {
-                        Err(env::VarError::NotUnicode(std::ffi::OsString::from_vec(
-                            b"private-value\xff".to_vec(),
-                        )))
-                    } else {
-                        Err(env::VarError::NotPresent)
-                    }
-                })
-                .unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                "server password environment override must be valid Unicode"
-            );
-            assert!(config.password.is_empty());
-        }
-    }
-
-    #[test]
-    fn rust_server_defaults_are_sane() {
-        let config = ServerConfig::default();
-        assert_eq!(config.peer_limit, u16::MAX as i32);
-        assert_eq!(config.set_port, 4296);
-        assert!(config.password.is_empty());
-        assert_eq!(config.config_version, ServerConfig::CURRENT_CONFIG_VERSION);
-        assert_eq!(
-            config.company_name,
-            crate::application::DEFAULT_COMPANY_NAME
-        );
-        assert_eq!(
-            config.product_name,
-            crate::application::DEFAULT_PRODUCT_NAME
-        );
-        assert!(config.use_auth);
-        assert!(config.use_auth_identity);
-        assert!(config.nat_punch_enabled);
-        assert!(config.worlds_locked);
-        assert!(!config.avatars_locked);
-        assert!(!config.health_include_extended_metrics);
-        assert!(config.enable_avatar_bundle_zstd);
-        assert!(!config.avatar_bundle_zstd_delta_bundles);
-        assert_eq!(config.avatar_bundle_zstd_level, -5);
-    }
-
-    #[test]
-    fn nat_punch_defaults_on_for_existing_configs_but_preserves_explicit_opt_out() {
-        let omitted: ServerConfig = quick_xml::de::from_str("<Configuration/>").unwrap();
-        assert!(omitted.nat_punch_enabled);
-        let disabled: ServerConfig = quick_xml::de::from_str(
-            "<Configuration><NatPunchEnabled>false</NatPunchEnabled></Configuration>",
-        )
-        .unwrap();
-        assert!(!disabled.nat_punch_enabled);
-    }
-
-    #[test]
-    fn config_round_trips_xml() {
-        let config = ServerConfig::default();
-        let xml = quick_xml::se::to_string(&config).unwrap();
-        assert!(xml.contains("<SetPort>4296</SetPort>"));
-        assert!(xml.contains("<ServerName>Basis Server</ServerName>"));
-        assert!(xml.contains("<CompanyName>Basis Unity</CompanyName>"));
-        assert!(xml.contains("<ProductName>Basis Unity</ProductName>"));
-        assert!(xml.contains("<BSRSMillisecondDefaultInterval>50</BSRSMillisecondDefaultInterval>"));
-        assert!(xml.contains("<IPv4Address>0.0.0.0</IPv4Address>"));
-        assert!(xml.contains("<EndEffectorIKDisabled>false</EndEffectorIKDisabled>"));
-        assert!(xml.contains("<HealthIncludeExtendedMetrics>false</HealthIncludeExtendedMetrics>"));
-        assert!(xml.contains("<EnableAvatarBundleZstd>true</EnableAvatarBundleZstd>"));
-        assert!(xml.contains("<AvatarBundleZstdLevel>-5</AvatarBundleZstdLevel>"));
-        assert!(xml.contains("<EnableComputeOffload>false</EnableComputeOffload>"));
-        let parsed: ServerConfig = quick_xml::de::from_str(&xml).unwrap();
-        assert_eq!(parsed, config);
-
-        // Saved user choices continue to override the new defaults.
-        let explicit = xml
-            .replace(
-                "<EnableAvatarBundleZstd>true</EnableAvatarBundleZstd>",
-                "<EnableAvatarBundleZstd>false</EnableAvatarBundleZstd>",
-            )
-            .replace(
-                "<AvatarBundleZstdLevel>-5</AvatarBundleZstdLevel>",
-                "<AvatarBundleZstdLevel>-2</AvatarBundleZstdLevel>",
-            )
-            .replace(
-                "<EnableComputeOffload>false</EnableComputeOffload>",
-                "<EnableComputeOffload>true</EnableComputeOffload>",
-            );
-        let explicit: ServerConfig = quick_xml::de::from_str(&explicit).unwrap();
-        assert!(!explicit.enable_avatar_bundle_zstd);
-        assert_eq!(explicit.avatar_bundle_zstd_level, -2);
-        assert!(explicit.enable_compute_offload);
-
-        // Older configs without the fields receive the current defaults.
-        let omitted = xml
-            .replace("<EnableAvatarBundleZstd>true</EnableAvatarBundleZstd>", "")
-            .replace("<AvatarBundleZstdLevel>-5</AvatarBundleZstdLevel>", "")
-            .replace("<EnableComputeOffload>false</EnableComputeOffload>", "");
-        let omitted: ServerConfig = quick_xml::de::from_str(&omitted).unwrap();
-        assert!(omitted.enable_avatar_bundle_zstd);
-        assert_eq!(omitted.avatar_bundle_zstd_level, -5);
-        assert!(!omitted.enable_compute_offload);
-    }
-
-    #[test]
-    fn dynamic_config_access_covers_current_fields() {
-        let mut config = ServerConfig::default();
-        assert!(config
-            .field_names()
-            .iter()
-            .any(|name| name == "AvatarBundleZstdLevel"));
-        assert_eq!(
-            config.get_field("BSRMaxDegreeOfParallelism").as_deref(),
-            Some("0")
-        );
-        config.set_field("AvatarBundleZstdLevel", "-2").unwrap();
-        config.set_field("EnableAvatarBundleZstd", "false").unwrap();
-        config.set_field("ImagePickupRangeMeters", "42.5").unwrap();
-        config.set_field("CompanyName", "Custom Company").unwrap();
-        config.set_field("ProductName", "Custom Product").unwrap();
-        config
-            .set_field("HealthIncludeExtendedMetrics", "true")
-            .unwrap();
-        config
-            .set_field("BasisUserRestrictionMode", "blacklist")
-            .unwrap();
-        assert_eq!(config.avatar_bundle_zstd_level, -2);
-        assert!(!config.enable_avatar_bundle_zstd);
-        assert_eq!(config.image_pickup_range_meters, 42.5);
-        assert_eq!(config.company_name, "Custom Company");
-        assert_eq!(config.product_name, "Custom Product");
-        assert!(config.health_include_extended_metrics);
-        assert_eq!(
-            config.basis_user_restriction_mode,
-            BasisUserRestrictionMode::BlackList
-        );
-        assert!(config.set_field("DefinitelyNotAField", "1").is_err());
-        assert!(ServerConfig::is_secret_field_name("ApiKey"));
-        assert!(ServerConfig::is_secret_field_name(
-            "StorageConnectionString"
-        ));
-        assert!(ServerConfig::is_secret_field_name("Password"));
-    }
-
-    #[test]
-    fn current_config_heals_missing_extended_metrics_field() {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("basis-config-heal-test-{unique}"));
-        let path = dir.join("config.xml");
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let config = ServerConfig::default();
-        config.save(&path).unwrap();
-        let xml = std::fs::read_to_string(&path).unwrap().replace(
-            "  <HealthIncludeExtendedMetrics>false</HealthIncludeExtendedMetrics>\n",
-            "",
-        );
-        std::fs::write(&path, xml).unwrap();
-
-        let loaded = ServerConfig::load_or_create(&path).unwrap();
-        assert!(!loaded.health_include_extended_metrics);
-        let healed = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            healed.contains("<HealthIncludeExtendedMetrics>false</HealthIncludeExtendedMetrics>")
-        );
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn legacy_config_migration_preserves_public_choice_and_requires_auth_password() {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("basis-auth-migration-{unique}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.xml");
-
-        std::fs::write(
-            &path,
-            "<Configuration><ConfigVersion>16</ConfigVersion><Password/><UseAuth>false</UseAuth></Configuration>",
-        )
-        .unwrap();
-        let public = ServerConfig::load_or_create(&path).unwrap();
-        assert_eq!(public.config_version, ServerConfig::CURRENT_CONFIG_VERSION);
-        public.validate_auth().unwrap();
-
-        std::fs::write(
-            &path,
-            "<Configuration><ConfigVersion>16</ConfigVersion></Configuration>",
-        )
-        .unwrap();
-        let protected = ServerConfig::load_or_create(&path).unwrap();
-        assert_eq!(
-            protected.config_version,
-            ServerConfig::CURRENT_CONFIG_VERSION
-        );
-        assert!(protected.validate_auth().is_err());
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn missing_config_is_created() {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("basis-config-test-{unique}"));
-        let path = dir.join("config.xml");
-        let config = ServerConfig::load_or_create(&path).unwrap();
-        assert_eq!(config.set_port, 4296);
-        assert!(path.exists());
-
-        let xml = std::fs::read_to_string(&path).unwrap();
-        assert!(xml.starts_with("<Configuration>\n"));
-        assert!(
-            xml.contains("\n  <ConfigVersion>17</ConfigVersion>\n  <PeerLimit>65535</PeerLimit>\n")
-        );
-        assert!(xml.contains(
-            "\n  <CompanyName>Basis Unity</CompanyName>\n  <ProductName>Basis Unity</ProductName>\n"
-        ));
-        assert!(xml.ends_with("\n</Configuration>\n"));
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn config_save_atomically_replaces_and_reloads_existing_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.xml");
-        let mut config = ServerConfig {
-            use_auth: false,
-            ..ServerConfig::default()
-        };
-        config.save(&path).unwrap();
-        config.server_name = "updated server".into();
-        config.save(&path).unwrap();
-
-        let loaded = ServerConfig::load_or_create(&path).unwrap();
-        assert_eq!(loaded.server_name, "updated server");
-        assert!(!loaded.use_auth);
-    }
-
-    #[test]
-    fn failed_config_write_preserves_previous_valid_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.xml");
-        let previous = b"<Configuration><UseAuth>false</UseAuth></Configuration>\n";
-        std::fs::write(&path, previous).unwrap();
-
-        let error = atomic_write_with(&path, |_file| {
-            Err(std::io::Error::other("injected config write failure"))
-        })
-        .unwrap_err();
-
-        assert!(error.to_string().contains("writing temporary config"));
-        assert_eq!(std::fs::read(&path).unwrap(), previous);
-        assert!(ServerConfig::load_or_create(&path)
-            .unwrap()
-            .validate_auth()
-            .is_ok());
-    }
-
-    #[test]
-    fn directory_sync_failure_reports_uncertain_durability_after_commit() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.xml");
-        std::fs::write(&path, b"previous").unwrap();
-
-        let error = atomic_write_with_directory_sync(
-            &path,
-            |file| file.write_all(b"replacement"),
-            |_| Err(std::io::Error::other("injected directory sync failure")),
-        )
-        .unwrap_err();
-
-        assert!(error.to_string().contains("was replaced"));
-        assert!(error.to_string().contains("crash durability is uncertain"));
-        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
-    }
-
-    #[test]
-    fn startup_accepts_api_auth_and_public_modes_but_api_changes_require_restart() {
-        let protected = ServerConfig {
-            password: "configured password".into(),
-            ..ServerConfig::default()
-        };
-        protected.validate_startup().unwrap();
-
-        let public = ServerConfig {
-            use_auth: false,
-            ..ServerConfig::default()
-        };
-        public.validate_startup().unwrap();
-
-        let enabled_api = ServerConfig {
-            api_enabled: true,
-            use_auth: false,
-            ..ServerConfig::default()
-        };
-        enabled_api.validate_startup().unwrap();
-
-        let mut live = public.clone();
-        assert!(live.set_live_field("ApiEnabled", "true").is_err());
-        assert!(!live.api_enabled);
-        for (name, value) in [
-            ("ApiHost", "0.0.0.0"),
-            ("ApiPort", "10668"),
-            ("ApiKey", "secret"),
-        ] {
-            assert!(live
-                .set_live_field(name, value)
-                .unwrap_err()
-                .to_string()
-                .contains("restart"));
-        }
-    }
-}
+mod tests;

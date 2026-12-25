@@ -53,11 +53,11 @@ class ValidationTests(unittest.TestCase):
 
     def test_override_scrubbing_includes_absent_fields_and_windows_case(self):
         with mock.patch.dict(os.environ, {'Password': 'do-not-print', 'ENABLECOMPUTEOFFLOAD': 'true',
-                                        'LocomotionPolicyGravity': '9', 'BASIS_AVATAR_FLUSH_LANES': '8',
+                                        'LocomotionPolicyGravity': '9', 'BASIS_AVATAR_FLUSH_LANES': '8', 'ServerUuid': 'local-test',
                                         'RAYON_NUM_THREADS': '2', 'TOKIO_WORKER_THREADS': '2', 'PATH': '/unchanged'}, clear=True):
             env, cleared = CLI.clean_environment(CLI.FIXTURES / 'avatar-cpu-only-server.xml', CLI.FIXTURES / 'avatar-1500-client.xml')
             self.assertEqual(env, {'PATH': '/unchanged'})
-            self.assertEqual(len(cleared), 6)
+            self.assertEqual(len(cleared), 7)
             self.assertNotIn('do-not-print', str(cleared))
 
     def test_config_duplicates_rejected(self):
