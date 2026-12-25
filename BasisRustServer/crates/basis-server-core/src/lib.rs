@@ -4,15 +4,7 @@ mod benchmark_validation;
 mod content_share_validation;
 mod departures;
 mod event_diagnostics;
-#[cfg(feature = "gpu")]
 mod gpu_distance;
-#[cfg(not(feature = "gpu"))]
-#[path = "gpu_distance_disabled.rs"]
-mod gpu_distance;
-#[cfg(feature = "gpu")]
-mod gpu_distance_backend;
-mod gpu_distance_types;
-mod gpu_policy;
 mod image_cache;
 mod image_governor;
 #[cfg(test)]

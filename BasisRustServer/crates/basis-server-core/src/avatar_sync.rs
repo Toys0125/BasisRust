@@ -36,9 +36,9 @@ use std::{
 use tracing::warn;
 
 use crate::gpu_distance::{
-    DistanceOffload, DistancePeer, DistanceRow, GpuDistanceStats, OffloadSettings,
+    distance_sq_position, DistanceOffload, DistancePeer, DistanceRow, GpuDistanceStats,
+    OffloadSettings, ReductionDecision, ReductionPolicy,
 };
-use crate::gpu_policy::{ReductionDecision, ReductionPolicy};
 use crate::p2p::pack_pair;
 
 const DISTANCE_UPDATE_INTERVAL_MS: u64 = 500;
@@ -3116,15 +3116,10 @@ impl AvatarSyncSystem {
                 distance_row
                     .and_then(|row| row.get(peer_index))
                     .unwrap_or_else(|| {
-                        let distance =
-                            distance_sq_position(receiver_position, sender_state.position);
-                        let (interval_byte, interval_ms) =
-                            calculate_interval_from_distance_sq(distance, config);
-                        ReductionDecision {
-                            quality: quality_from_distance_sq(distance, config),
-                            interval_byte,
-                            interval_ms,
-                        }
+                        policy.decide(distance_sq_position(
+                            receiver_position,
+                            sender_state.position,
+                        ))
                     })
             };
             let mut entry =
@@ -4839,13 +4834,6 @@ fn set_avatar_thread_priority() {
 
 #[cfg(not(windows))]
 fn set_avatar_thread_priority() {}
-#[inline(always)]
-fn distance_sq_position(receiver: [f32; 3], sender: [f32; 3]) -> f32 {
-    let dx = receiver[0] - sender[0];
-    let dy = receiver[1] - sender[1];
-    let dz = receiver[2] - sender[2];
-    dx * dx + dy * dy + dz * dz
-}
 
 fn reduction_policy(config: &AvatarSyncConfig) -> ReductionPolicy {
     ReductionPolicy {
@@ -4856,29 +4844,6 @@ fn reduction_policy(config: &AvatarSyncConfig) -> ReductionPolicy {
         medium_distance_sq: config.medium_distance_sq,
         low_distance_sq: config.low_distance_sq,
     }
-}
-
-fn quality_from_distance_sq(distance_sq: f32, config: &AvatarSyncConfig) -> u8 {
-    if distance_sq <= config.high_distance_sq {
-        BitQuality::High as u8
-    } else if distance_sq <= config.medium_distance_sq {
-        BitQuality::Medium as u8
-    } else if distance_sq <= config.low_distance_sq {
-        BitQuality::Low as u8
-    } else {
-        BitQuality::VeryLow as u8
-    }
-}
-
-fn calculate_interval_from_distance_sq(distance_sq: f32, config: &AvatarSyncConfig) -> (u8, u64) {
-    let base_interval_ms = config.default_interval_ms.max(1) as i32;
-    let raw_interval = (base_interval_ms as f32
-        * (config.base_multiplier + distance_sq * config.increase_rate))
-        as i32;
-    let interval_byte = channels::encode_avatar_interval_byte(raw_interval, base_interval_ms);
-    let actual_interval =
-        channels::decode_avatar_interval_ms(interval_byte, base_interval_ms).max(1) as u64;
-    (interval_byte, actual_interval)
 }
 
 fn advertised_interval_byte(
@@ -6598,9 +6563,9 @@ mod tests {
             let tracking = row.lock();
             let pair = tracking.senders.get(&3).unwrap();
             assert_eq!(pair.cached_quality_index, quality as u8);
-            let (byte, millis) = calculate_interval_from_distance_sq(distance * distance, &config);
-            assert_eq!(pair.cached_interval_byte, byte);
-            assert_eq!(pair.cached_interval_ms, millis);
+            let decision = reduction_policy(&config).decide(distance * distance);
+            assert_eq!(pair.cached_interval_byte, decision.interval_byte);
+            assert_eq!(pair.cached_interval_ms, decision.interval_ms);
         };
         build(1, &peers, 0);
         build(2, &peers, 0);
@@ -6706,13 +6671,12 @@ mod tests {
                         let tracking = row.lock();
                         let pair = tracking.senders.get(&sender_id).unwrap();
                         assert_eq!(pair.cached_quality_index, quality as u8);
-                        let (byte, millis) =
-                            calculate_interval_from_distance_sq(distance * distance, &config);
-                        assert_eq!(pair.cached_interval_byte, byte);
-                        assert_eq!(pair.cached_interval_ms, millis);
+                        let decision = reduction_policy(&config).decide(distance * distance);
+                        assert_eq!(pair.cached_interval_byte, decision.interval_byte);
+                        assert_eq!(pair.cached_interval_ms, decision.interval_ms);
                         let advertised = advertised_interval_byte(
-                            byte,
-                            millis,
+                            decision.interval_byte,
+                            decision.interval_ms,
                             plan.receiver_cycle,
                             plan.effective_tick_interval_ms,
                             config.default_interval_ms,
@@ -6850,100 +6814,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "gpu")]
-    #[test]
-    fn ambiguous_gpu_decisions_are_corrected_before_publication() {
-        use crate::{gpu_distance::DistanceBucket, gpu_policy::DECISION_CORRECTION_FLAG};
-        let mut config = receiver_build_test_config();
-        config.default_interval_ms = 20;
-        config.high_distance_sq = 100.0;
-        config.medium_distance_sq = 400.0;
-        config.low_distance_sq = 1600.0;
-        for position in [[6.0, 8.0, 0.0, 0.0], [30.0, 0.0, 0.0, 0.0]] {
-            let captured = vec![
-                DistancePeer {
-                    id: 1,
-                    incarnation: 1,
-                    position: [0.0; 4],
-                },
-                DistancePeer {
-                    id: 2,
-                    incarnation: 2,
-                    position,
-                },
-            ];
-            let wrong_gpu_decision = 255 | DECISION_CORRECTION_FLAG;
-            let bucket = DistanceBucket::for_test_packed(
-                1,
-                captured.clone(),
-                vec![0, wrong_gpu_decision, wrong_gpu_decision, 0],
-                reduction_policy(&config),
-            );
-            let mut live = captured;
-            live[1].position[0] = 50.0;
-            let indices = bucket.sender_indices(&live);
-            let decision = bucket.row(&live[0], &indices).unwrap().get(1).unwrap();
-            let expected = distance_sq_position([0.0; 3], [position[0], position[1], position[2]]);
-            let (interval_byte, interval_ms) =
-                calculate_interval_from_distance_sq(expected, &config);
-            assert_eq!(
-                decision.quality,
-                quality_from_distance_sq(expected, &config)
-            );
-            assert_eq!(decision.interval_byte, interval_byte);
-            assert_eq!(decision.interval_ms, interval_ms);
-        }
-    }
-
-    #[test]
-    fn prepared_policy_matches_receiver_cpu_decisions() {
-        let mut config = receiver_build_test_config();
-        config.default_interval_ms = 20;
-        config.high_distance_sq = 100.0;
-        config.medium_distance_sq = 400.0;
-        config.low_distance_sq = 1600.0;
-        for (base, multiplier, rate) in [
-            (1, 1.0, 0.005),
-            (20, 1.0, 0.005),
-            (47, 0.25, 0.017),
-            ((i32::MAX - 2048) as u64, 1.0, 0.0000001),
-        ] {
-            config.default_interval_ms = base;
-            config.base_multiplier = multiplier;
-            config.increase_rate = rate;
-            let policy = reduction_policy(&config);
-            let intervals = policy.interval_table();
-            for distance in [
-                0.0_f32,
-                100.0,
-                400.0,
-                1600.0,
-                1990.0,
-                2000.0,
-                2060.0,
-                2180.0,
-                8540.0,
-                1.0e30,
-                f32::INFINITY,
-            ] {
-                for actual in [
-                    f32::from_bits(distance.to_bits().saturating_sub(1)),
-                    distance,
-                    f32::from_bits(distance.to_bits().saturating_add(1)),
-                ] {
-                    let packed = policy.cpu_decision(actual);
-                    let (byte, milliseconds) = calculate_interval_from_distance_sq(actual, &config);
-                    assert_eq!(
-                        (packed >> 8) as u8,
-                        quality_from_distance_sq(actual, &config)
-                    );
-                    assert_eq!(packed as u8, byte);
-                    assert_eq!(intervals[byte as usize], milliseconds);
-                }
-            }
-        }
-    }
-
     #[test]
     fn cpu_policy_changes_refresh_cached_decisions_immediately() {
         let mut config = receiver_build_test_config();
@@ -6990,100 +6860,6 @@ mod tests {
                     .cached_quality_index,
                 quality as u8
             );
-        }
-    }
-
-    /// Isolate distance consumption from transport, scheduling, and GPU waits.
-    #[cfg(feature = "gpu")]
-    #[test]
-    #[ignore = "manual release-mode performance experiment; requires hardware GPU"]
-    fn profile_gpu_distance_consumption() {
-        use crate::{gpu_distance::DistanceBucket, gpu_distance_backend::GpuDistanceBackend};
-        use std::hint::black_box;
-        const COUNT: usize = 2000;
-        let mut config = receiver_build_test_config();
-        config.default_interval_ms = 20;
-        config.high_distance_sq = 100.0;
-        config.medium_distance_sq = 400.0;
-        config.low_distance_sq = 1600.0;
-        let mut backend = GpuDistanceBackend::new("").unwrap();
-        println!("DISTANCE_PROFILE adapter={}", backend.adapter_name());
-        for phase in [0.0_f32, 0.8, 2.0, 4.0] {
-            let peers = (0..COUNT)
-                .map(|i| {
-                    let group = i / 500;
-                    let motion = if group == 0 { 0.0 } else { 7.0 * phase.sin() };
-                    DistancePeer {
-                        id: i as PeerId,
-                        incarnation: i as u64 + 1,
-                        position: [group as f32 * 15.0 + motion, 0.0, 0.0, 0.0],
-                    }
-                })
-                .collect::<Vec<_>>();
-            let positions = peers.iter().map(|p| p.position).collect::<Vec<_>>();
-            let policy = reduction_policy(&config);
-            let matrix = backend.compute(0, &positions, &policy).unwrap();
-            let bucket = DistanceBucket::for_test_packed(1, peers.clone(), matrix, policy);
-            let indices = bucket.sender_indices(&peers);
-            // All modes share the same captured positions, GPU output, policy,
-            // roster mapping, and decision count. Timing excludes computation,
-            // transfer, allocation, and one-off correctness comparison.
-            let pass = |mode: usize, config: &AvatarSyncConfig| {
-                let mut checksum = 0_u64;
-                for (receiver_index, receiver) in peers.iter().enumerate() {
-                    let row = bucket.row(receiver, &indices).unwrap();
-                    for (sender_index, sender) in peers.iter().enumerate() {
-                        if receiver_index == sender_index {
-                            continue;
-                        }
-                        let decision = if mode == 1 {
-                            row.get(sender_index).unwrap()
-                        } else {
-                            let distance = if mode == 0 {
-                                distance_sq_position(
-                                    receiver.position[..3].try_into().unwrap(),
-                                    sender.position[..3].try_into().unwrap(),
-                                )
-                            } else {
-                                row.exact_snapshot_distance(sender_index).unwrap()
-                            };
-                            let (interval_byte, interval_ms) =
-                                calculate_interval_from_distance_sq(distance, config);
-                            ReductionDecision {
-                                quality: quality_from_distance_sq(distance, config),
-                                interval_byte,
-                                interval_ms,
-                            }
-                        };
-                        let quality = decision.quality;
-                        let byte = decision.interval_byte;
-                        let interval = decision.interval_ms;
-                        checksum = checksum.wrapping_add(
-                            ((quality as u64) << 32) + ((byte as u64) << 24) + interval,
-                        );
-                    }
-                }
-                black_box(checksum)
-            };
-            let expected = pass(0, &config);
-            assert_eq!(pass(2, &config), expected);
-            assert_eq!(pass(1, &config), expected);
-            println!(
-                "DISTANCE_PROFILE phase={phase} raw_checksum_matches={}",
-                pass(1, &config) == expected
-            );
-            for round in 0..8 {
-                let order = if round % 2 == 0 { [0, 1, 2] } else { [2, 1, 0] };
-                for mode in order {
-                    let started = Instant::now();
-                    let checksum = pass(black_box(mode), black_box(&config));
-                    println!(
-                        "DISTANCE_PROFILE phase={phase} round={round} mode={mode} pairs={} elapsed_us={} checksum={checksum}",
-                        COUNT * (COUNT - 1),
-                        started.elapsed().as_micros()
-                    );
-                }
-            }
         }
     }
 
@@ -8273,9 +8049,9 @@ mod tests {
             enable_bsr_profiling: false,
             collect_extended_metrics: false,
         };
-        let (interval_byte, actual_ms) = calculate_interval_from_distance_sq(100.0, &config);
-        assert_eq!(interval_byte, 25);
-        assert_eq!(actual_ms, 75);
+        let decision = reduction_policy(&config).decide(100.0);
+        assert_eq!(decision.interval_byte, 25);
+        assert_eq!(decision.interval_ms, 75);
     }
 
     #[test]

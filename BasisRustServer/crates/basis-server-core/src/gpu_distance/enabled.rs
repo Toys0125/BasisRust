@@ -1,10 +1,10 @@
 //! Two immutable distance buckets; GPU waits are confined to a worker thread.
-use crate::gpu_distance_backend::GpuDistanceBackend;
-pub use crate::gpu_distance_types::GpuDistanceStats;
-pub(crate) use crate::gpu_distance_types::{DistancePeer, OffloadSettings};
-use crate::gpu_policy::{
+use super::backend::GpuDistanceBackend;
+use super::distance_sq_position;
+use super::policy::{
     ReductionDecision, ReductionPolicy, DECISION_CORRECTION_FLAG, DECISION_VALUE_MASK,
 };
+use super::{DistancePeer, GpuDistanceStats, OffloadSettings};
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{mpsc, Arc},
@@ -33,7 +33,7 @@ impl DistanceBucket {
     ) -> Self {
         let decisions = distances
             .into_iter()
-            .map(|distance| policy.cpu_decision(distance))
+            .map(|distance| policy.decide(distance).packed())
             .collect();
         Self::for_test_packed(epoch, peers, decisions, policy)
     }
@@ -75,10 +75,10 @@ impl DistanceBucket {
                 corrected_pairs += 1;
                 let receiver = job.peers[index / count].position;
                 let sender = job.peers[index % count].position;
-                let dx = receiver[0] - sender[0];
-                let dy = receiver[1] - sender[1];
-                let dz = receiver[2] - sender[2];
-                *decision = job.policy.cpu_decision(dx * dx + dy * dy + dz * dz);
+                *decision = job
+                    .policy
+                    .decide(distance_sq_position(receiver, sender))
+                    .packed();
             }
         }
         let mut indices = vec![
@@ -169,10 +169,7 @@ impl DistanceRow<'_> {
     pub fn exact_snapshot_distance(&self, sender_index: usize) -> Option<f32> {
         let index = self.sender_indices.get(sender_index).copied().flatten()?;
         let sender = self.peers.get(index)?.position;
-        let dx = self.receiver_position[0] - sender[0];
-        let dy = self.receiver_position[1] - sender[1];
-        let dz = self.receiver_position[2] - sender[2];
-        Some(dx * dx + dy * dy + dz * dz)
+        Some(distance_sq_position(self.receiver_position, sender))
     }
 }
 
@@ -489,8 +486,8 @@ mod tests {
     }
     fn complete(tx: &mpsc::Sender<WorkerEvent>, job: Job, value: f32) {
         let bucket = job.bucket;
-        let packed = job.policy.cpu_decision(value);
-        let zero = job.policy.cpu_decision(0.0);
+        let packed = job.policy.decide(value).packed();
+        let zero = job.policy.decide(0.0).packed();
         let result = DistanceBucket::new(job, vec![zero, packed, packed, zero]);
         tx.send(WorkerEvent::Completed(bucket, result.map(Arc::new)))
             .unwrap();
@@ -756,5 +753,117 @@ mod tests {
         assert!(!pipeline.stats.enabled);
         drop(release);
         threads.into_iter().next().unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn ambiguous_gpu_decisions_are_corrected_before_publication() {
+        let policy = ReductionPolicy::default();
+        for position in [[6.0, 8.0, 0.0, 0.0], [30.0, 0.0, 0.0, 0.0]] {
+            let captured = vec![
+                DistancePeer {
+                    id: 1,
+                    incarnation: 1,
+                    position: [0.0; 4],
+                },
+                DistancePeer {
+                    id: 2,
+                    incarnation: 2,
+                    position,
+                },
+            ];
+            let wrong_gpu_decision = 255 | DECISION_CORRECTION_FLAG;
+            let bucket = DistanceBucket::for_test_packed(
+                1,
+                captured.clone(),
+                vec![0, wrong_gpu_decision, wrong_gpu_decision, 0],
+                policy,
+            );
+            let mut live = captured;
+            live[1].position[0] = 50.0;
+            let indices = bucket.sender_indices(&live);
+            let decision = bucket.row(&live[0], &indices).unwrap().get(1).unwrap();
+            let expected = distance_sq_position([0.0; 4], position);
+            assert_eq!(decision, policy.decide(expected));
+        }
+    }
+
+    /// Isolate distance consumption from transport, scheduling, and GPU waits.
+    #[test]
+    #[ignore = "manual release-mode performance experiment; requires hardware GPU"]
+    fn profile_gpu_distance_consumption() {
+        use basis_transport::PeerId;
+        use std::hint::black_box;
+        use std::time::Instant;
+        const COUNT: usize = 2000;
+        let policy = ReductionPolicy::default();
+        let mut backend = GpuDistanceBackend::new("").unwrap();
+        println!("DISTANCE_PROFILE adapter={}", backend.adapter_name());
+        for phase in [0.0_f32, 0.8, 2.0, 4.0] {
+            let peers = (0..COUNT)
+                .map(|i| {
+                    let group = i / 500;
+                    let motion = if group == 0 { 0.0 } else { 7.0 * phase.sin() };
+                    DistancePeer {
+                        id: i as PeerId,
+                        incarnation: i as u64 + 1,
+                        position: [group as f32 * 15.0 + motion, 0.0, 0.0, 0.0],
+                    }
+                })
+                .collect::<Vec<_>>();
+            let positions = peers.iter().map(|p| p.position).collect::<Vec<_>>();
+            let matrix = backend.compute(0, &positions, &policy).unwrap();
+            let bucket = DistanceBucket::for_test_packed(1, peers.clone(), matrix, policy);
+            let indices = bucket.sender_indices(&peers);
+            // All modes share the same captured positions, GPU output, policy,
+            // roster mapping, and decision count. Timing excludes computation,
+            // transfer, allocation, and one-off correctness comparison.
+            let pass = |mode: usize, policy: &ReductionPolicy| {
+                let mut checksum = 0_u64;
+                for (receiver_index, receiver) in peers.iter().enumerate() {
+                    let row = bucket.row(receiver, &indices).unwrap();
+                    for (sender_index, sender) in peers.iter().enumerate() {
+                        if receiver_index == sender_index {
+                            continue;
+                        }
+                        let decision = if mode == 1 {
+                            row.get(sender_index).unwrap()
+                        } else {
+                            let distance = if mode == 0 {
+                                distance_sq_position(receiver.position, sender.position)
+                            } else {
+                                row.exact_snapshot_distance(sender_index).unwrap()
+                            };
+                            policy.decide(distance)
+                        };
+                        let quality = decision.quality;
+                        let byte = decision.interval_byte;
+                        let interval = decision.interval_ms;
+                        checksum = checksum.wrapping_add(
+                            ((quality as u64) << 32) + ((byte as u64) << 24) + interval,
+                        );
+                    }
+                }
+                black_box(checksum)
+            };
+            let expected = pass(0, &policy);
+            assert_eq!(pass(2, &policy), expected);
+            assert_eq!(pass(1, &policy), expected);
+            println!(
+                "DISTANCE_PROFILE phase={phase} raw_checksum_matches={}",
+                pass(1, &policy) == expected
+            );
+            for round in 0..8 {
+                let order = if round % 2 == 0 { [0, 1, 2] } else { [2, 1, 0] };
+                for mode in order {
+                    let started = Instant::now();
+                    let checksum = pass(black_box(mode), black_box(&policy));
+                    println!(
+                        "DISTANCE_PROFILE phase={phase} round={round} mode={mode} pairs={} elapsed_us={} checksum={checksum}",
+                        COUNT * (COUNT - 1),
+                        started.elapsed().as_micros()
+                    );
+                }
+            }
+        }
     }
 }

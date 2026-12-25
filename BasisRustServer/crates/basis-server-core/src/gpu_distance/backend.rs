@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use basis_protocol::channels::{AVATAR_INTERVAL_EXTENDED_START, AVATAR_INTERVAL_EXTENDED_STEP_MS};
 use parking_lot::Mutex;
 
-use crate::gpu_policy::{ReductionPolicy, DECISION_INVALID_FLAG};
+use super::policy::{ReductionPolicy, DECISION_INVALID_FLAG};
 
 const WORKGROUP_SIZE: u32 = 64;
 const GPU_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -536,18 +536,7 @@ fn dispatch_dimensions(word_count: u32, maximum_dimension: u32) -> Result<(u32, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu_policy::{DECISION_CORRECTION_FLAG, DECISION_VALUE_MASK};
-
-    fn default_policy() -> ReductionPolicy {
-        ReductionPolicy {
-            base_interval_ms: 20,
-            base_multiplier: 1.0,
-            increase_rate: 0.005,
-            high_distance_sq: 100.0,
-            medium_distance_sq: 400.0,
-            low_distance_sq: 1_600.0,
-        }
-    }
+    use crate::gpu_distance::policy::{DECISION_CORRECTION_FLAG, DECISION_VALUE_MASK};
 
     #[test]
     fn dispatch_spans_two_dimensions_after_device_limit() {
@@ -565,7 +554,7 @@ mod tests {
             medium_distance_sq: 0.0,
             low_distance_sq: 0.0,
             increase_rate: 0.05,
-            ..default_policy()
+            ..ReductionPolicy::default()
         };
         let maximum = basis_protocol::channels::decode_avatar_interval_ms(u8::MAX, 0)
             + AVATAR_INTERVAL_EXTENDED_STEP_MS;
@@ -578,7 +567,7 @@ mod tests {
         for (sender, position) in positions.iter().enumerate().skip(1) {
             assert_eq!(
                 decisions[sender],
-                policy.cpu_decision(position[0] * position[0]),
+                policy.decide(position[0] * position[0]).packed(),
                 "interval sample {} must match without CPU repair",
                 sender - 1
             );
@@ -601,7 +590,7 @@ mod tests {
             let dx = a[0] - b[0];
             let dy = a[1] - b[1];
             let dz = a[2] - b[2];
-            let expected = policy.cpu_decision(dx * dx + dy * dy + dz * dz);
+            let expected = policy.decide(dx * dx + dy * dy + dz * dz).packed();
             let corrected = if decision & DECISION_CORRECTION_FLAG != 0 {
                 corrections += 1;
                 expected
@@ -625,7 +614,7 @@ mod tests {
     fn hardware_gpu_distance_parity() {
         let mut gpu = GpuDistanceBackend::new("").expect("hardware GPU required");
         eprintln!("Hardware reduction test: {}", gpu.adapter_name());
-        let policy = default_policy();
+        let policy = ReductionPolicy::default();
         // Check all directed pairs, including odd rows/halfwords, retained
         // bucket reuse, growth, and shrinking after the 2,000-peer allocation.
         for (bucket, count) in [(0, 4), (1, 2_000), (0, 65), (1, 3), (0, 1)] {
