@@ -312,7 +312,6 @@ dependencies = [
  "basis-protocol",
  "parking_lot",
  "quick-xml",
- "serde",
 ]
 
 [[package]]

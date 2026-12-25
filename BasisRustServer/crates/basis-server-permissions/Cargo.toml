@@ -9,4 +9,3 @@ anyhow.workspace = true
 basis-protocol = { path = "../basis-protocol" }
 parking_lot.workspace = true
 quick-xml.workspace = true
-serde.workspace = true
