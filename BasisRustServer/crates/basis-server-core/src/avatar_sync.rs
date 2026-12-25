@@ -1274,6 +1274,16 @@ pub struct AvatarSyncStats {
     pub receiver_cycle_budget_micros: u64,
 }
 
+impl AvatarSyncStats {
+    pub fn avg_build_us(&self) -> u64 {
+        self.build_micros.checked_div(self.tick_count).unwrap_or(0)
+    }
+
+    pub fn avg_flush_us(&self) -> u64 {
+        self.flush_micros.checked_div(self.tick_count).unwrap_or(0)
+    }
+}
+
 #[derive(Debug, Default)]
 struct AvatarSyncCounters {
     sendmmsg_datagrams: AtomicU64,
@@ -1317,12 +1327,11 @@ struct AvatarSyncDiagnostics {
     output_path: PathBuf,
     global_output_path: PathBuf,
     window_duration: Duration,
-    counters: Arc<AvatarSyncCounters>,
     state: parking_lot::Mutex<AvatarDiagnosticWindow>,
 }
 
 impl AvatarSyncDiagnostics {
-    fn from_env(counters: Arc<AvatarSyncCounters>) -> Option<Arc<Self>> {
+    fn from_env() -> Option<Self> {
         let observer_file = env::var_os("BASIS_AVATAR_DIAGNOSTIC_OBSERVER_FILE").map(PathBuf::from);
         let observer_id = OnceLock::new();
         if observer_file.is_none() {
@@ -1342,33 +1351,32 @@ impl AvatarSyncDiagnostics {
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(60)
             .max(1);
-        Some(Arc::new(Self {
+        Some(Self {
             observer_id,
             observer_file,
             start_marker,
             global_output_path: output_path.with_extension("global.csv"),
             output_path,
             window_duration: Duration::from_secs(window_secs),
-            counters,
             state: parking_lot::Mutex::new(AvatarDiagnosticWindow::default()),
-        }))
+        })
     }
 
-    fn write_global_sample(&self, elapsed_ms: u64) {
+    fn write_global_sample(&self, elapsed_ms: u64, counters: &AvatarSyncCounters) {
         let line = format!(
             "{elapsed_ms},{},{},{},{},{},{},{},{},{},{}\n",
-            self.counters.inbound_updates.load(Ordering::Relaxed),
-            self.counters
+            counters.inbound_updates.load(Ordering::Relaxed),
+            counters
                 .outbound_logical_avatar_sends
                 .load(Ordering::Relaxed),
-            self.counters.tick_count.load(Ordering::Relaxed),
-            self.counters.tick_micros.load(Ordering::Relaxed),
-            self.counters.build_micros.load(Ordering::Relaxed),
-            self.counters.flush_micros.load(Ordering::Relaxed),
-            self.counters.outbound_messages.load(Ordering::Relaxed),
-            self.counters.pending_replacements.load(Ordering::Relaxed),
-            self.counters.sendmmsg_datagrams.load(Ordering::Relaxed),
-            self.counters.pending_buffered.load(Ordering::Relaxed),
+            counters.tick_count.load(Ordering::Relaxed),
+            counters.tick_micros.load(Ordering::Relaxed),
+            counters.build_micros.load(Ordering::Relaxed),
+            counters.flush_micros.load(Ordering::Relaxed),
+            counters.outbound_messages.load(Ordering::Relaxed),
+            counters.pending_replacements.load(Ordering::Relaxed),
+            counters.sendmmsg_datagrams.load(Ordering::Relaxed),
+            counters.pending_buffered.load(Ordering::Relaxed),
         );
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
@@ -1410,6 +1418,7 @@ impl AvatarSyncDiagnostics {
 
     fn maybe_emit(
         &self,
+        counters: &AvatarSyncCounters,
         states: &DashMap<PeerId, Arc<PlayerAvatarState>>,
         tracking: &DashMap<PeerId, Arc<parking_lot::Mutex<ReceiverTrackingState>>>,
     ) {
@@ -1443,7 +1452,7 @@ impl AvatarSyncDiagnostics {
             window.pair_counts.clear();
             window.last_sample_elapsed_ms = 0;
             window.started_at = Some(now);
-            self.write_global_sample(0);
+            self.write_global_sample(0, counters);
         }
         let started_at = window.started_at.expect("checked above");
         let elapsed = now.saturating_duration_since(started_at);
@@ -1470,7 +1479,7 @@ impl AvatarSyncDiagnostics {
             return;
         }
         window.last_sample_elapsed_ms = elapsed_ms;
-        self.write_global_sample(elapsed_ms);
+        self.write_global_sample(elapsed_ms, counters);
         let counts = std::mem::take(&mut window.pair_counts);
         let Some(observer_id) = self.observer_id.get() else {
             return;
@@ -1863,62 +1872,73 @@ impl BytePool {
 
 #[derive(Debug, Clone)]
 pub struct AvatarSyncSystem {
-    memory_reclaim: Arc<parking_lot::RwLock<Option<crate::memory_reclaim::MemoryReclaimEpoch>>>,
-    distance_offload: Arc<parking_lot::Mutex<DistanceOffload>>,
-    config: Arc<parking_lot::RwLock<AvatarRuntimeConfig>>,
+    inner: Arc<AvatarSyncInner>,
+}
+
+#[derive(Debug)]
+pub struct AvatarSyncInner {
+    memory_reclaim: parking_lot::RwLock<Option<crate::memory_reclaim::MemoryReclaimEpoch>>,
+    distance_offload: parking_lot::Mutex<DistanceOffload>,
+    config: parking_lot::RwLock<Arc<AvatarRuntimeConfig>>,
     // Read guards cover admission/state commits and tracking row attachment.
     // Receiver locks serialize sender teardown without holding this gate.
     // Tokens reject work drained or snapshotted before a peer ID is reused.
-    live_players: Arc<parking_lot::RwLock<PeerIdMap<u64>>>,
-    membership_generation: Arc<AtomicU64>,
-    states: Arc<DashMap<PeerId, Arc<PlayerAvatarState>>>,
-    pending: Arc<DashMap<PeerId, PendingPoses>>,
-    tracking: Arc<DashMap<PeerId, Arc<parking_lot::Mutex<ReceiverTrackingState>>>>,
-    bundle_ratios: Arc<DashMap<PeerId, f32>>,
-    generation: Arc<AtomicU64>,
+    live_players: parking_lot::RwLock<PeerIdMap<u64>>,
+    membership_generation: AtomicU64,
+    states: DashMap<PeerId, Arc<PlayerAvatarState>>,
+    pending: DashMap<PeerId, PendingPoses>,
+    tracking: DashMap<PeerId, Arc<parking_lot::Mutex<ReceiverTrackingState>>>,
+    bundle_ratios: DashMap<PeerId, f32>,
+    generation: AtomicU64,
     monotonic_origin: Instant,
-    slice_state: Arc<parking_lot::Mutex<SliceState>>,
-    payload_pool: Arc<BytePool>,
-    counters: Arc<AvatarSyncCounters>,
-    profiler: Arc<BsrProfiler>,
-    collect_extended_metrics: Arc<AtomicBool>,
-    offloaded_pairs: Arc<DashMap<u64, ()>>,
-    bypass_reduction_ids: Arc<DashMap<PeerId, ()>>,
-    diagnostics: Option<Arc<AvatarSyncDiagnostics>>,
+    slice_state: parking_lot::Mutex<SliceState>,
+    payload_pool: BytePool,
+    counters: AvatarSyncCounters,
+    profiler: BsrProfiler,
+    collect_extended_metrics: AtomicBool,
+    bypass_reduction_ids: DashMap<PeerId, ()>,
+    diagnostics: Option<AvatarSyncDiagnostics>,
+}
+
+impl std::ops::Deref for AvatarSyncSystem {
+    type Target = AvatarSyncInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 impl AvatarSyncSystem {
     pub fn new(config: AvatarSyncConfig) -> Self {
         let profiler_enabled = config.enable_bsr_profiling;
         let collect_extended_metrics = config.collect_extended_metrics;
-        let counters = Arc::new(AvatarSyncCounters::default());
-        let diagnostics = AvatarSyncDiagnostics::from_env(Arc::clone(&counters));
         Self {
-            memory_reclaim: Arc::new(parking_lot::RwLock::new(None)),
-            distance_offload: Arc::new(parking_lot::Mutex::new(DistanceOffload::default())),
-            config: Arc::new(parking_lot::RwLock::new(AvatarRuntimeConfig::new(config))),
-            live_players: Arc::new(parking_lot::RwLock::new(PeerIdMap::default())),
-            membership_generation: Arc::new(AtomicU64::new(0)),
-            states: Arc::new(DashMap::new()),
-            pending: Arc::new(DashMap::new()),
-            tracking: Arc::new(DashMap::new()),
-            bundle_ratios: Arc::new(DashMap::new()),
-            generation: Arc::new(AtomicU64::new(1)),
-            monotonic_origin: Instant::now(),
-            slice_state: Arc::new(parking_lot::Mutex::new(SliceState {
-                slice_count: 1,
-                cycle: None,
-                tick_period_ms: AVATAR_TICK_INTERVAL_MS,
-                smoothed_tick_micros: 0,
-                last_completed_cycle_micros: 0,
-            })),
-            payload_pool: Arc::new(BytePool::new()),
-            counters,
-            profiler: Arc::new(BsrProfiler::new(profiler_enabled)),
-            collect_extended_metrics: Arc::new(AtomicBool::new(collect_extended_metrics)),
-            offloaded_pairs: Arc::new(DashMap::new()),
-            bypass_reduction_ids: Arc::new(DashMap::new()),
-            diagnostics,
+            inner: Arc::new(AvatarSyncInner {
+                memory_reclaim: parking_lot::RwLock::new(None),
+                distance_offload: parking_lot::Mutex::new(DistanceOffload::default()),
+                config: parking_lot::RwLock::new(Arc::new(AvatarRuntimeConfig::new(config))),
+                live_players: parking_lot::RwLock::new(PeerIdMap::default()),
+                membership_generation: AtomicU64::new(0),
+                states: DashMap::new(),
+                pending: DashMap::new(),
+                tracking: DashMap::new(),
+                bundle_ratios: DashMap::new(),
+                generation: AtomicU64::new(1),
+                monotonic_origin: Instant::now(),
+                slice_state: parking_lot::Mutex::new(SliceState {
+                    slice_count: 1,
+                    cycle: None,
+                    tick_period_ms: AVATAR_TICK_INTERVAL_MS,
+                    smoothed_tick_micros: 0,
+                    last_completed_cycle_micros: 0,
+                }),
+                payload_pool: BytePool::new(),
+                counters: AvatarSyncCounters::default(),
+                profiler: BsrProfiler::new(profiler_enabled),
+                collect_extended_metrics: AtomicBool::new(collect_extended_metrics),
+                bypass_reduction_ids: DashMap::new(),
+                diagnostics: AvatarSyncDiagnostics::from_env(),
+            }),
         }
     }
 
@@ -1933,7 +1953,7 @@ impl AvatarSyncSystem {
     }
 
     pub fn set_offloaded_pairs(&mut self, offloaded_pairs: Arc<DashMap<u64, ()>>) {
-        self.offloaded_pairs = offloaded_pairs;
+        Arc::make_mut(&mut *self.config.write()).offloaded_pairs = offloaded_pairs;
     }
 
     pub async fn stop_compute_offload(&self) {
@@ -1958,7 +1978,7 @@ impl AvatarSyncSystem {
         self.profiler.set_enabled(config.enable_bsr_profiling);
         self.collect_extended_metrics
             .store(config.collect_extended_metrics, Ordering::Relaxed);
-        self.config.write().replace(config);
+        Arc::make_mut(&mut *self.config.write()).replace(config);
     }
 
     fn extended_metrics_enabled(&self) -> bool {
@@ -2263,9 +2283,7 @@ impl AvatarSyncSystem {
                 set_avatar_thread_priority();
                 let spin_reserve = Duration::from_micros(TICK_SPIN_RESERVE_MICROS);
                 while !shutdown.load(Ordering::Relaxed) {
-                    if let Some(epoch) = system.memory_reclaim.read().as_ref() {
-                        epoch.poll_current_thread();
-                    }
+                    system.poll_memory_reclaim();
                     let started = Instant::now();
                     if let Err(err) = system.flush_tick(&transport, &peer_snapshot) {
                         warn!("avatar sync tick failed: {err:#}");
@@ -2290,9 +2308,9 @@ impl AvatarSyncSystem {
         F: Fn() -> Vec<PeerId>,
     {
         if let Some(diagnostics) = self.diagnostics.as_ref() {
-            diagnostics.maybe_emit(&self.states, &self.tracking);
+            diagnostics.maybe_emit(&self.counters, &self.states, &self.tracking);
         }
-        let runtime_config = self.config.read().clone();
+        let runtime_config = Arc::clone(&self.config.read());
         let config = &runtime_config.settings;
         let collect_extended_metrics = self.extended_metrics_enabled();
         let tick_start = Instant::now();
@@ -2379,7 +2397,8 @@ impl AvatarSyncSystem {
         };
         // Avoid cloning states for receiver_states: par_iter over slice directly.
         // build_sends_for_receiver only needs position from receiver state.
-        let offloaded_empty = self.offloaded_pairs.is_empty();
+        let offloaded_pairs = (!runtime_config.offloaded_pairs.is_empty())
+            .then_some(runtime_config.offloaded_pairs.as_ref());
         let bypass_empty = receiver_plan.bypass_empty;
         let templates = use_cohorts.then(|| {
             peer_states
@@ -2438,7 +2457,7 @@ impl AvatarSyncSystem {
                             now_ms,
                             receiver_plan.receiver_cycle,
                             receiver_plan.effective_tick_interval_ms,
-                            offloaded_empty,
+                            offloaded_pairs,
                             bypass_empty,
                             &bundle_cache,
                             scratch,
@@ -2494,7 +2513,7 @@ impl AvatarSyncSystem {
                             now_ms,
                             receiver_plan.receiver_cycle,
                             receiver_plan.effective_tick_interval_ms,
-                            offloaded_empty,
+                            offloaded_pairs,
                             bypass_empty,
                             &bundle_cache,
                             scratch,
@@ -2819,6 +2838,7 @@ impl AvatarSyncSystem {
             .find(|(id, _)| *id == receiver_id)?
             .1
             .incarnation;
+        let runtime = Arc::clone(&self.config.read());
         self.build_sends_for_receiver_with_incarnation(
             receiver_id,
             receiver_incarnation,
@@ -2831,7 +2851,7 @@ impl AvatarSyncSystem {
             now_ms,
             receiver_cycle,
             effective_tick_interval_ms,
-            offloaded_empty,
+            (!offloaded_empty).then_some(&runtime.offloaded_pairs),
             bypass_empty,
             bundle_cache,
             scratch,
@@ -2854,7 +2874,7 @@ impl AvatarSyncSystem {
         now_ms: u64,
         receiver_cycle: usize,
         effective_tick_interval_ms: u64,
-        offloaded_empty: bool,
+        offloaded_pairs: Option<&DashMap<u64, ()>>,
         bypass_empty: bool,
         bundle_cache: &AvatarBundleCache,
         scratch: &mut ReceiverBuildScratch<'a>,
@@ -2976,10 +2996,8 @@ impl AvatarSyncSystem {
             if sender_id == receiver_id || !live_senders[peer_index] {
                 continue;
             }
-            if !offloaded_empty
-                && self
-                    .offloaded_pairs
-                    .contains_key(&pack_pair(receiver_id, sender_id))
+            if offloaded_pairs
+                .is_some_and(|pairs| pairs.contains_key(&pack_pair(receiver_id, sender_id)))
             {
                 continue;
             }
@@ -3700,7 +3718,7 @@ fn flush_receiver_groups_parallel<'a>(
     flush_lanes: usize,
     #[cfg(target_os = "linux")] sendmmsg: bool,
 ) -> Result<()> {
-    let diagnostics = system.diagnostics.as_deref();
+    let diagnostics = system.diagnostics.as_ref();
     let invalidate = |session: &basis_transport::PeerSession| {
         let Some(row) = system
             .tracking
@@ -3740,7 +3758,7 @@ fn flush_receiver_groups_parallel<'a>(
                 },
             );
             if let Some(diagnostics) = diagnostics {
-                diagnostics
+                system
                     .counters
                     .sendmmsg_datagrams
                     .fetch_add(batched as u64, Ordering::Relaxed);
@@ -4791,6 +4809,43 @@ mod tests {
     }
 
     #[test]
+    fn cloned_sync_shares_state_and_reconfiguration_preserves_in_flight_ticks() {
+        let mut system = AvatarSyncSystem::new(receiver_build_test_config());
+        let handle = system.clone();
+        assert!(Arc::ptr_eq(&system.inner, &handle.inner));
+        let old_tick = Arc::clone(&handle.config.read());
+        let pairs = Arc::new(DashMap::new());
+        system.set_offloaded_pairs(Arc::clone(&pairs));
+        let mut config = receiver_build_test_config();
+        config.send_phase_budget_percent = 63;
+        system.update_config(config);
+        let new_tick = Arc::clone(&handle.config.read());
+        assert!(!Arc::ptr_eq(&old_tick.offloaded_pairs, &pairs));
+        assert!(Arc::ptr_eq(&new_tick.offloaded_pairs, &pairs));
+        assert_eq!(old_tick.settings.send_phase_budget_percent, 0);
+        assert_eq!(new_tick.settings.send_phase_budget_percent, 63);
+        assert!(!Arc::ptr_eq(&old_tick.workers, &new_tick.workers));
+        assert!(Arc::ptr_eq(&old_tick.advisor, &new_tick.advisor));
+
+        system.register_player(7);
+        assert!(handle.is_player_registered(7));
+        handle.remove_player(7);
+        assert!(!system.is_player_registered(7));
+    }
+
+    #[test]
+    fn average_phase_durations_handle_empty_and_partial_ticks() {
+        let mut stats = AvatarSyncStats {
+            build_micros: 71,
+            flush_micros: 11,
+            ..Default::default()
+        };
+        assert_eq!((stats.avg_build_us(), stats.avg_flush_us()), (0, 0));
+        stats.tick_count = 3;
+        assert_eq!((stats.avg_build_us(), stats.avg_flush_us()), (23, 3));
+    }
+
+    #[test]
     fn send_settings_refresh_isolated_from_old_ticks_and_unrelated_edits() {
         let mut settings = receiver_build_test_config();
         let system = AvatarSyncSystem::new(settings.clone());
@@ -5379,10 +5434,11 @@ mod tests {
         let reference = AvatarSyncSystem::new(config.clone());
         let cohort = AvatarSyncSystem::new(config.clone());
         let mut peers = receiver_build_test_peers(&[]);
+        let offloaded_pairs = DashMap::new();
+        offloaded_pairs.insert(pack_pair(1, 2), ());
         for system in [&reference, &cohort] {
             register_test_peers(system, &peers);
             system.set_bypass_reduction(6, true);
-            system.offloaded_pairs.insert(pack_pair(1, 2), ());
         }
         for step in 1..=3u8 {
             for (id, state) in &mut peers {
@@ -5429,7 +5485,7 @@ mod tests {
                     u64::from(step) * 1000,
                     2,
                     4,
-                    false,
+                    Some(&offloaded_pairs),
                     false,
                     &reference_cache,
                     &mut ReceiverBuildScratch::default(),
@@ -5451,7 +5507,7 @@ mod tests {
                     u64::from(step) * 1000,
                     2,
                     4,
-                    false,
+                    Some(&offloaded_pairs),
                     false,
                     &cohort_cache,
                     &mut ReceiverBuildScratch::default(),
@@ -8196,7 +8252,6 @@ mod tests {
             output_path: dir.join("pairs.csv"),
             global_output_path: dir.join("pairs.global.csv"),
             window_duration: Duration::from_secs(60),
-            counters: Arc::default(),
             state: parking_lot::Mutex::default(),
         }
     }
@@ -8204,20 +8259,21 @@ mod tests {
     #[test]
     fn late_observer_does_not_shift_the_server_capture() {
         let diagnostics = test_diagnostics();
+        let counters = AvatarSyncCounters::default();
         let dir = diagnostics.start_marker.parent().unwrap();
         std::fs::create_dir(dir).unwrap();
         let states = DashMap::new();
         let tracking = DashMap::new();
-        diagnostics.maybe_emit(&states, &tracking);
+        diagnostics.maybe_emit(&counters, &states, &tracking);
         assert!(!diagnostics.global_output_path.exists());
         std::fs::write(&diagnostics.start_marker, "").unwrap();
-        diagnostics.maybe_emit(&states, &tracking);
+        diagnostics.maybe_emit(&counters, &states, &tracking);
         let start = diagnostics.state.lock().started_at.unwrap();
         assert!(diagnostics.observer_id.get().is_none());
         let samples = std::fs::read_to_string(&diagnostics.global_output_path).unwrap();
         assert!(samples.lines().nth(1).unwrap().starts_with("0,"));
         std::fs::write(diagnostics.observer_file.as_ref().unwrap(), "42").unwrap();
-        diagnostics.maybe_emit(&states, &tracking);
+        diagnostics.maybe_emit(&counters, &states, &tracking);
         assert_eq!(diagnostics.observer_id.get(), Some(&42));
         assert_eq!(diagnostics.state.lock().started_at, Some(start));
         std::fs::remove_dir_all(dir).unwrap();
@@ -8281,18 +8337,16 @@ mod tests {
         };
         for (observer, expected) in [(&first, 1), (&failed, 0), (&last, 1)] {
             let mut system = AvatarSyncSystem::new(receiver_build_test_config());
-            let diagnostics = Arc::new(test_diagnostics());
+            let diagnostics = test_diagnostics();
             diagnostics.observer_id.set(observer.peer_id()).unwrap();
-            system.diagnostics = Some(diagnostics.clone());
+            Arc::get_mut(&mut system.inner).unwrap().diagnostics = Some(diagnostics);
+            let diagnostics = system.diagnostics.as_ref().unwrap();
             let groups = vec![batch(&first, 20), batch(&failed, 65_536), batch(&last, 20)];
             assert!(
                 flush_receiver_groups_parallel(sender.clone(), groups, &system, 1, true).is_err()
             );
             assert_eq!(
-                diagnostics
-                    .counters
-                    .sendmmsg_datagrams
-                    .load(Ordering::Relaxed),
+                system.counters.sendmmsg_datagrams.load(Ordering::Relaxed),
                 1
             );
             let counts = diagnostics.state.lock().pair_counts[&7];

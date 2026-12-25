@@ -4,6 +4,7 @@ use super::{
     send_workers::{SendWorkers, WORKERS_PER_SOCKET},
     MAX_SLICE_COUNT,
 };
+use dashmap::DashMap;
 use std::sync::Arc;
 
 pub(crate) const DEFAULT_RECEIVER_FLUSH_LANES: usize = if cfg!(windows) {
@@ -95,6 +96,9 @@ pub(super) struct AvatarRuntimeConfig {
     pub(super) settings: AvatarSyncConfig,
     pub(super) workers: Arc<parking_lot::Mutex<SendWorkers>>,
     pub(super) advisor: Arc<AdaptiveBundleCodec>,
+    // The broker owns the live map. Snapshot its identity once so the
+    // sender/receiver loop never needs a configuration lock.
+    pub(super) offloaded_pairs: Arc<DashMap<u64, ()>>,
 }
 
 impl AvatarRuntimeConfig {
@@ -110,6 +114,7 @@ impl AvatarRuntimeConfig {
             workers: Self::workers(&settings),
             settings,
             advisor: Arc::default(),
+            offloaded_pairs: Arc::default(),
         }
     }
 

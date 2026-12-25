@@ -86,7 +86,7 @@ use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tracing::{error, info, warn};
 use x25519_dalek::{EphemeralSecret, PublicKey};
 
-pub use avatar_sync::{AvatarSyncConfig, AvatarSyncSystem, WORKERS_PER_SOCKET};
+pub use avatar_sync::{AvatarSyncConfig, AvatarSyncStats, AvatarSyncSystem, WORKERS_PER_SOCKET};
 
 #[derive(Debug, Clone)]
 pub struct ConnectedPeer {
