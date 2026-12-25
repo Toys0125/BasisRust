@@ -1,0 +1,86 @@
+name: Run server PGO
+description: Train and qualify a native server and retain the qualification diagnostics.
+
+inputs:
+  target:
+    description: Native Rust server target
+    required: true
+  output:
+    description: Fresh PGO output directory for this target and attempt
+    required: true
+  clients:
+    description: Initial qualification population
+    default: '300'
+  minimum-clients:
+    description: Lowest fallback population
+    default: '100'
+  release-package:
+    description: Optional fresh directory for the standard platform package
+    default: ''
+  summary-name:
+    description: Artifact name for the validation report
+    required: true
+  failure-logs-name:
+    description: Artifact name for build and process logs on failure
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        toolchain: '1.99.0'
+        targets: ${{ inputs.target }}
+        components: llvm-tools-preview
+
+    - name: Install musl toolchain
+      if: endsWith(inputs.target, '-musl')
+      shell: bash
+      # musl-tools supplies the native musl-gcc on both x64 and ARM64 runners.
+      run: |
+        sudo apt-get update
+        sudo apt-get install --yes musl-tools
+
+    - name: Install Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+
+    - name: Train and qualify target-native PGO server
+      shell: bash
+      env:
+        PGO_OUTPUT: ${{ inputs.output }}
+        PGO_TARGET: ${{ inputs.target }}
+        PGO_CLIENTS: ${{ inputs.clients }}
+        PGO_MINIMUM_CLIENTS: ${{ inputs.minimum-clients }}
+        RELEASE_PACKAGE: ${{ inputs.release-package }}
+      run: |
+        package_args=()
+        if [[ -n "$RELEASE_PACKAGE" ]]; then
+          package_args=(--release-package "$RELEASE_PACKAGE")
+        fi
+        python -B scripts/perf/server_pgo.py \
+          --output "$PGO_OUTPUT" --target "$PGO_TARGET" \
+          --clients "$PGO_CLIENTS" --minimum-clients "$PGO_MINIMUM_CLIENTS" \
+          "${package_args[@]}"
+
+    - name: Retain qualification summary, including failures
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.summary-name }}
+        path: ${{ inputs.output }}/PGO-VALIDATION.md
+        if-no-files-found: warn
+
+    - name: Retain failed-build and process logs
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.failure-logs-name }}
+        path: |
+          ${{ inputs.output }}/build-*.log
+          ${{ inputs.output }}/profile-*.log
+          ${{ inputs.output }}/clients-*/**/server.log
+          ${{ inputs.output }}/clients-*/**/client.log
+        if-no-files-found: warn
