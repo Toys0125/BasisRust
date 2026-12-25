@@ -549,6 +549,49 @@ struct ReceiverTracking {
     baseline_quality: u8,
 }
 
+impl ReceiverTracking {
+    fn new(incarnation: u64, decision: ReductionDecision) -> Self {
+        Self {
+            incarnation,
+            last_seen_generation: 0,
+            last_sent_ms: 0,
+            late_ms: 0,
+            cached_quality_index: decision.quality,
+            cached_interval_byte: decision.interval_byte,
+            cached_interval_ms: decision.interval_ms,
+            baseline_keyframe_generation: 0,
+            baseline_quality: u8::MAX,
+        }
+    }
+}
+
+/// Borrow the row and its fast-skip slot together. Sparse senders have no slot
+/// until growth migrates their full tracking state into the dense table.
+struct SenderEntry<'a> {
+    tracking: &'a mut ReceiverTracking,
+    seen: Option<&'a mut u64>,
+}
+
+impl SenderEntry<'_> {
+    #[inline]
+    fn record_send(&mut self, generation: u64, now_ms: u64, late_ms: u8) {
+        self.tracking.last_seen_generation = generation;
+        self.tracking.last_sent_ms = now_ms;
+        self.tracking.late_ms = late_ms;
+        if let Some(seen) = &mut self.seen {
+            **seen = generation;
+        }
+    }
+
+    fn reset_incarnation(&mut self, incarnation: u64, decision: ReductionDecision) {
+        *self.tracking = ReceiverTracking::new(incarnation, decision);
+        // No packet may be available at the requested quality on the first visit.
+        if let Some(seen) = &mut self.seen {
+            **seen = 0;
+        }
+    }
+}
+
 /// Transport normally assigns IDs from zero upward. Index those senders directly;
 /// keep isolated high IDs in the map so one such ID cannot allocate a 64K row.
 #[derive(Debug, Default)]
@@ -566,13 +609,6 @@ impl SenderTracking {
         self.last_seen_dense
             .get(usize::from(id))
             .is_some_and(|&seen| seen != 0 && generation <= seen)
-    }
-
-    #[inline]
-    fn set_last_seen(&mut self, id: PeerId, generation: u64) {
-        if let Some(slot) = self.last_seen_dense.get_mut(usize::from(id)) {
-            *slot = generation;
-        }
     }
 
     fn reset_sender_baseline(&mut self, id: PeerId, incarnation: u64) {
@@ -628,15 +664,27 @@ impl SenderTracking {
         id: PeerId,
         population: usize,
         init: impl FnOnce() -> ReceiverTracking,
-    ) -> &mut ReceiverTracking {
+    ) -> SenderEntry<'_> {
         let index = usize::from(id);
         if index >= self.dense.len() {
             if index >= population.saturating_mul(2) {
-                return self.sparse.entry(id).or_insert_with(init);
+                return SenderEntry {
+                    tracking: self.sparse.entry(id).or_insert_with(init),
+                    seen: None,
+                };
             }
             self.grow_dense((index + 1).next_power_of_two());
         }
-        self.dense[index].get_or_insert_with(init)
+        let seen = &mut self.last_seen_dense[index];
+        let tracking = self.dense[index].get_or_insert_with(|| {
+            let tracking = init();
+            *seen = tracking.last_seen_generation;
+            tracking
+        });
+        SenderEntry {
+            tracking,
+            seen: Some(seen),
+        }
     }
 
     #[cold]
@@ -3222,37 +3270,16 @@ impl AvatarSyncSystem {
                         }
                     })
             };
-            let tracking =
+            let mut entry =
                 receiver_tracking
                     .senders
                     .get_or_insert_with(sender_id, peer_count, || {
-                        let decision = pair_decision();
-                        ReceiverTracking {
-                            incarnation: sender_state.incarnation,
-                            last_seen_generation: 0,
-                            last_sent_ms: 0,
-                            late_ms: 0,
-                            cached_quality_index: decision.quality,
-                            cached_interval_byte: decision.interval_byte,
-                            cached_interval_ms: decision.interval_ms,
-                            baseline_keyframe_generation: 0,
-                            baseline_quality: u8::MAX,
-                        }
+                        ReceiverTracking::new(sender_state.incarnation, pair_decision())
                     });
-            if tracking.incarnation != sender_state.incarnation {
-                let decision = pair_decision();
-                *tracking = ReceiverTracking {
-                    incarnation: sender_state.incarnation,
-                    last_seen_generation: 0,
-                    last_sent_ms: 0,
-                    late_ms: 0,
-                    cached_quality_index: decision.quality,
-                    cached_interval_byte: decision.interval_byte,
-                    cached_interval_ms: decision.interval_ms,
-                    baseline_keyframe_generation: 0,
-                    baseline_quality: u8::MAX,
-                };
+            if entry.tracking.incarnation != sender_state.incarnation {
+                entry.reset_incarnation(sender_state.incarnation, pair_decision());
             }
+            let tracking = &mut *entry.tracking;
             if update_distances {
                 let decision = pair_decision();
                 if tracking.cached_interval_ms != decision.interval_ms {
@@ -3324,18 +3351,12 @@ impl AvatarSyncSystem {
                     },
                 );
                 if choice.valid_current {
-                    tracking.last_seen_generation = sender_state.generation;
-                    tracking.last_sent_ms = now_ms;
-                    tracking.late_ms = late_ms;
+                    entry.record_send(sender_state.generation, now_ms, late_ms);
                 }
                 let Some(template) = choice.template else {
-                    if choice.valid_current {
-                        receiver_tracking
-                            .senders
-                            .set_last_seen(sender_id, sender_state.generation);
-                    }
                     continue;
                 };
+                let tracking = entry.tracking;
                 if let Some(baseline) = choice.baseline_after {
                     tracking.baseline_keyframe_generation = baseline;
                     tracking.baseline_quality = quality_index;
@@ -3351,11 +3372,6 @@ impl AvatarSyncSystem {
                         config.default_interval_ms,
                     )
                 };
-                if choice.valid_current {
-                    receiver_tracking
-                        .senders
-                        .set_last_seen(sender_id, sender_state.generation);
-                }
                 entries[peer_index] = PacketToken::new(template, interval);
                 if track_cohort_active
                     && scratch.cohort_seen_sender[peer_index] != scratch.cohort_epoch
@@ -3374,9 +3390,8 @@ impl AvatarSyncSystem {
             else {
                 continue;
             };
-            tracking.last_seen_generation = sender_state.generation;
-            tracking.last_sent_ms = now_ms;
-            tracking.late_ms = late_ms;
+            entry.record_send(sender_state.generation, now_ms, late_ms);
+            let tracking = entry.tracking;
             let cached_interval_byte = tracking.cached_interval_byte;
             let cached_interval_ms = tracking.cached_interval_ms;
             let baseline_keyframe_generation = tracking.baseline_keyframe_generation;
@@ -3443,9 +3458,6 @@ impl AvatarSyncSystem {
                             &self.payload_pool,
                             &self.profiler,
                         ) else {
-                            receiver_tracking
-                                .senders
-                                .set_last_seen(sender_id, sender_state.generation);
                             continue;
                         };
                         keyframe
@@ -3467,9 +3479,6 @@ impl AvatarSyncSystem {
                     (packet.channel_large, &packet.bytes_large, 2)
                 }
             };
-            receiver_tracking
-                .senders
-                .set_last_seen(sender_id, sender_state.generation);
             logical_sends += 1;
             scratch
                 .sent_senders
@@ -5104,6 +5113,7 @@ mod tests {
         row.get_or_insert_with(101, 100, baseline);
         assert_eq!(
             row.get_or_insert_with(100, 100, || unreachable!())
+                .tracking
                 .last_seen_generation,
             42
         );
@@ -6573,6 +6583,42 @@ mod tests {
     }
 
     #[test]
+    fn reused_sender_without_requested_quality_clears_dense_generation() {
+        let config = receiver_build_test_config();
+        let system = AvatarSyncSystem::new(config.clone());
+        let mut peers = receiver_build_test_peers_from_ids([1, 2], &[(2, 41)]);
+        register_test_peers(&system, &peers);
+        assert!(membership_test_batch(&system, &peers, None).is_some());
+        let row = Arc::clone(system.tracking.get(&1).unwrap().value());
+        assert!(row.lock().senders.fast_seen_up_to(2, 41));
+
+        // A replacement can be admitted while old teardown waits for this row.
+        // It only has a low-quality pose, so no send will repair the mirror.
+        let replacement = Arc::make_mut(&mut peers[1].1);
+        replacement.incarnation += 1;
+        replacement.generation += 1;
+        replacement.lazy_current = Some(
+            LazyQualityFrame::new(
+                &system.profiler,
+                2,
+                0,
+                BitQuality::Low,
+                &vec![0; BitQuality::Low.payload_len()],
+                &[],
+                true,
+            )
+            .unwrap(),
+        );
+        register_test_peers(&system, &peers);
+        assert!(membership_test_batch(&system, &peers, None).is_none());
+        let row = row.lock();
+        let sender = row.senders.get(&2).unwrap();
+        assert_eq!(sender.incarnation, peers[1].1.incarnation);
+        assert_eq!(sender.last_seen_generation, 0);
+        assert!(!row.senders.fast_seen_up_to(2, 41));
+    }
+
+    #[test]
     fn delayed_sender_teardown_preserves_reused_incarnation_tracking() {
         use std::time::Duration;
         let config = receiver_build_test_config();
@@ -6616,7 +6662,16 @@ mod tests {
         };
         if closed {
             system.register_player(2);
-            held.senders.get_mut(&2).unwrap().incarnation = system.live_players.read()[&2];
+            held.senders
+                .get_or_insert_with(2, 2, || unreachable!())
+                .reset_incarnation(
+                    system.live_players.read()[&2],
+                    ReductionDecision {
+                        quality: 3,
+                        interval_byte: 0,
+                        interval_ms: 1,
+                    },
+                );
         }
         drop(held);
         disconnect.join().unwrap();
@@ -9309,7 +9364,6 @@ mod tests {
         };
         // Dense path
         senders.get_or_insert_with(2, 8, || init(1, 10));
-        senders.set_last_seen(2, 10);
         assert!(senders.fast_seen_up_to(2, 10));
         assert!(!senders.fast_seen_up_to(2, 11));
 
@@ -9332,13 +9386,15 @@ mod tests {
         assert!(!senders.fast_seen_up_to(100, 1));
 
         // Global reset clears all mirrors
-        senders.set_last_seen(101, 55);
         assert!(senders.fast_seen_up_to(101, 55));
         senders.reset_all_baselines();
         assert!(!senders.fast_seen_up_to(101, 1));
 
         // Shrink preserves remaining live entries
-        senders.set_last_seen(2, 77);
+        senders
+            .get_or_insert_with(2, 8, || unreachable!())
+            .record_send(77, 1234, 2);
+        assert_eq!(senders.get(&2).unwrap().last_seen_generation, 77);
         senders.shrink_to_fit();
         assert!(senders.fast_seen_up_to(2, 77));
     }
