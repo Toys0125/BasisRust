@@ -98,11 +98,38 @@ impl CachedImage {
     fn animation_complete(&self) -> bool {
         self.animation_spawn.is_some() && self.animation_chunks_held == self.animation_chunks.len()
     }
+
+    fn wrap_replays(&mut self, recipient: u16, payloads: Vec<Bytes>) -> Vec<CacheSend> {
+        self.replay_payloads
+            .retain(|handle| handle.strong_count() > 0);
+        self.replay_payloads.reserve(payloads.len());
+        payloads
+            .into_iter()
+            .map(|bytes| {
+                let payload = ReplayPayload::new(bytes);
+                self.replay_payloads.push(Arc::downgrade(&payload.0));
+                CacheSend {
+                    recipient,
+                    owner: self.owner,
+                    payload,
+                    paced: true,
+                }
+            })
+            .collect()
+    }
+
+    fn cancel_replays(&self) {
+        for payload in self.replay_payloads.iter().filter_map(Weak::upgrade) {
+            payload.write().take();
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct ImageCache {
     images: HashMap<[u8; 16], CachedImage>,
+    // Only owners with retained bytes participate in the fair-share calculation.
+    owner_bytes: HashMap<u16, u64>,
     total_bytes: u64,
     sequence: u64,
 }
@@ -123,18 +150,16 @@ impl ImageCache {
             .count()
     }
 
-    #[cfg(test)]
     fn bytes_held_for(&self, owner: u16) -> u64 {
-        self.owner_bytes(owner)
+        self.owner_bytes.get(&owner).copied().unwrap_or(0)
     }
 
     pub(crate) fn reset(&mut self) {
         for image in self.images.values() {
-            for payload in image.replay_payloads.iter().filter_map(Weak::upgrade) {
-                payload.write().take();
-            }
+            image.cancel_replays();
         }
         self.images.clear();
+        self.owner_bytes.clear();
         self.total_bytes = 0;
         self.sequence = 0;
     }
@@ -185,7 +210,13 @@ impl ImageCache {
             }
             OP_DESPAWN => {
                 if let Some(id) = read_id(payload) {
-                    self.remove_image(id, owner, true, &mut effects);
+                    if self
+                        .images
+                        .get(&id)
+                        .is_some_and(|image| image.owner == owner)
+                    {
+                        self.drop_image(id, &mut effects);
+                    }
                 }
             }
             _ => {}
@@ -245,7 +276,6 @@ impl ImageCache {
         } else {
             seed_already_held(&mut image, recipients);
         }
-        self.total_bytes += cost;
         self.images.insert(id, image);
     }
 
@@ -290,7 +320,6 @@ impl ImageCache {
         image.animation_spawn = Some(Bytes::copy_from_slice(payload));
         image.animation_chunks = vec![None; count as usize];
         image.bytes += cost;
-        self.total_bytes += cost;
     }
 
     fn observe_chunk(
@@ -355,7 +384,6 @@ impl ImageCache {
                 image.animation_complete() && image.still_complete(),
             )
         };
-        self.total_bytes += cost;
 
         if !animation && still_complete {
             effects.sends.push(cache_state_send(owner, id, true));
@@ -418,7 +446,6 @@ impl ImageCache {
             .expect("entry remains after reservation");
         if first {
             image.bytes += TRANSFORM_BYTES as u64;
-            self.total_bytes += TRANSFORM_BYTES as u64;
         }
         image.transform = Some(Bytes::copy_from_slice(payload));
     }
@@ -443,8 +470,8 @@ impl ImageCache {
         if cost > share {
             return false;
         }
-        while self.owner_bytes(owner).saturating_add(cost) > share {
-            let Some(id) = self.oldest_owned(owner, Some(exclude)) else {
+        while self.bytes_held_for(owner).saturating_add(cost) > share {
+            let Some(id) = self.oldest_owned(owner, exclude) else {
                 return false;
             };
             self.drop_image(id, effects);
@@ -455,13 +482,16 @@ impl ImageCache {
             };
             self.drop_image(id, effects);
         }
+        // Every successful reservation is committed to the protected image.
+        // Failed reservations may evict old images, but never charge the new bytes.
+        self.total_bytes += cost;
+        *self.owner_bytes.entry(owner).or_default() += cost;
         true
     }
 
     fn owner_share(&self, owner: u16, cap: u64, config: &ServerConfig) -> u64 {
-        let mut owners: HashSet<u16> = self.images.values().map(|image| image.owner).collect();
-        owners.insert(owner);
-        let fair = cap / owners.len().max(1) as u64;
+        let owners = self.owner_bytes.len() + usize::from(!self.owner_bytes.contains_key(&owner));
+        let fair = cap / owners as u64;
         let floor = if config.image_cache_minimum_per_owner_megabytes > 0 {
             (config.image_cache_minimum_per_owner_megabytes as u64)
                 .saturating_mul(BYTES_PER_MEGABYTE)
@@ -472,61 +502,35 @@ impl ImageCache {
         fair.max(floor)
     }
 
-    fn owner_bytes(&self, owner: u16) -> u64 {
-        self.images
-            .values()
-            .filter(|image| image.owner == owner)
-            .map(|image| image.bytes)
-            .sum()
-    }
-
-    fn oldest_owned(&self, owner: u16, exclude: Option<[u8; 16]>) -> Option<[u8; 16]> {
+    fn oldest_owned(&self, owner: u16, exclude: [u8; 16]) -> Option<[u8; 16]> {
         self.images
             .iter()
-            .filter(|(id, image)| image.owner == owner && Some(**id) != exclude)
+            .filter(|(id, image)| image.owner == owner && **id != exclude)
             .min_by_key(|(_, image)| image.sequence)
             .map(|(id, _)| *id)
     }
 
     fn oldest_of_heaviest_owner(&self, exclude: [u8; 16]) -> Option<[u8; 16]> {
-        let mut held: HashMap<u16, u64> = HashMap::new();
-        for image in self.images.values() {
-            *held.entry(image.owner).or_default() += image.bytes;
-        }
-        let heaviest = held.into_iter().max_by_key(|(_, bytes)| *bytes)?.0;
-        self.oldest_owned(heaviest, Some(exclude))
+        let (&heaviest, _) = self.owner_bytes.iter().max_by_key(|(_, bytes)| *bytes)?;
+        self.oldest_owned(heaviest, exclude)
     }
 
-    fn drop_image(&mut self, id: [u8; 16], effects: &mut CacheEffects) -> bool {
+    fn drop_image(&mut self, id: [u8; 16], effects: &mut CacheEffects) {
         let Some(image) = self.images.remove(&id) else {
-            return false;
+            return;
         };
-        let still_complete = image.still_complete();
-        for payload in image.replay_payloads.iter().filter_map(Weak::upgrade) {
-            payload.write().take();
+        image.cancel_replays();
+        self.total_bytes -= image.bytes;
+        let held = self
+            .owner_bytes
+            .get_mut(&image.owner)
+            .expect("cached owner");
+        *held -= image.bytes;
+        if *held == 0 {
+            self.owner_bytes.remove(&image.owner);
         }
-        self.total_bytes = self.total_bytes.saturating_sub(image.bytes);
-        if still_complete {
+        if image.still_complete() {
             effects.sends.push(cache_state_send(image.owner, id, false));
-        }
-        true
-    }
-
-    fn remove_image(
-        &mut self,
-        id: [u8; 16],
-        requester: u16,
-        owner_only: bool,
-        effects: &mut CacheEffects,
-    ) -> bool {
-        if self
-            .images
-            .get(&id)
-            .is_some_and(|image| !owner_only || image.owner == requester)
-        {
-            self.drop_image(id, effects)
-        } else {
-            false
         }
     }
 
@@ -610,7 +614,6 @@ impl ImageCache {
             return Vec::new();
         }
         image.offered.insert(peer);
-        let owner = image.owner;
         let mut payloads = vec![Bytes::from(build_spawn(image))];
         if let Some(transform) = &image.transform {
             payloads.push(transform.clone());
@@ -619,23 +622,7 @@ impl ImageCache {
         if allow_animation && image.animation_complete() && image.animation_delivered.insert(peer) {
             append_animation(image, &mut payloads);
         }
-        let sends = payloads
-            .into_iter()
-            .map(|payload| {
-                let replay = ReplayPayload::new(payload);
-                image.replay_payloads.push(Arc::downgrade(&replay.0));
-                CacheSend {
-                    recipient: peer,
-                    owner,
-                    payload: replay,
-                    paced: true,
-                }
-            })
-            .collect();
-        image
-            .replay_payloads
-            .retain(|payload| payload.strong_count() > 0);
-        sends
+        image.wrap_replays(peer, payloads)
     }
 
     pub(crate) fn resume_animations(
@@ -685,26 +672,9 @@ impl ImageCache {
         {
             return None;
         }
-        let owner = image.owner;
         let mut payloads = Vec::new();
         append_animation(image, &mut payloads);
-        let sends = payloads
-            .into_iter()
-            .map(|payload| {
-                let replay = ReplayPayload::new(payload);
-                image.replay_payloads.push(Arc::downgrade(&replay.0));
-                CacheSend {
-                    recipient: peer,
-                    owner,
-                    payload: replay,
-                    paced: true,
-                }
-            })
-            .collect();
-        image
-            .replay_payloads
-            .retain(|payload| payload.strong_count() > 0);
-        Some(sends)
+        Some(image.wrap_replays(peer, payloads))
     }
 }
 
@@ -976,6 +946,28 @@ mod tests {
         }
     }
 
+    fn assert_accounting(cache: &ImageCache) {
+        let mut by_owner = HashMap::<u16, u64>::new();
+        for image in cache.images.values() {
+            let slots = image.chunks.len() + image.animation_chunks.len();
+            let bytes = image.spawn.len()
+                + image.transform.as_ref().map_or(0, Bytes::len)
+                + image.animation_spawn.as_ref().map_or(0, Bytes::len)
+                + slots * size_of::<Option<Bytes>>()
+                + image
+                    .chunks
+                    .iter()
+                    .chain(&image.animation_chunks)
+                    .flatten()
+                    .map(Bytes::len)
+                    .sum::<usize>();
+            assert_eq!(image.bytes, bytes as u64);
+            *by_owner.entry(image.owner).or_default() += bytes as u64;
+        }
+        assert_eq!(cache.total_bytes(), by_owner.values().sum::<u64>());
+        assert_eq!(cache.owner_bytes, by_owner);
+    }
+
     fn observe(
         cache: &mut ImageCache,
         owner: u16,
@@ -983,7 +975,7 @@ mod tests {
         connected: &[u16],
         config: &ServerConfig,
     ) -> CacheEffects {
-        cache.observe(
+        let effects = cache.observe(
             owner,
             payload,
             &[],
@@ -993,7 +985,9 @@ mod tests {
             },
             true,
             config,
-        )
+        );
+        assert_accounting(cache);
+        effects
     }
 
     #[test]
@@ -1087,6 +1081,7 @@ mod tests {
                     cache.remove_player(7);
                 }
             }
+            assert_accounting(&cache);
             assert_eq!(retained.len(), 0);
             assert!(retained.read().is_none());
             assert!(queued.iter().all(|send| send.payload.read().is_none()));
@@ -1380,6 +1375,67 @@ mod tests {
             send.payload.snapshot()[0] == OP_SERVER_CACHE_STATE
                 && send.payload.snapshot().last() == Some(&0)
         }));
+    }
+
+    #[test]
+    fn global_cap_evicts_the_oldest_image_of_the_heaviest_owner() {
+        let config = ServerConfig {
+            image_cache_max_megabytes: 1,
+            image_cache_minimum_per_owner_megabytes: 1,
+            ..config()
+        };
+        let mut cache = ImageCache::default();
+        for (id, owner, bytes) in [
+            (1, 9, 300_000),
+            (2, 7, 200_000),
+            (3, 7, 400_000),
+            (4, 8, 250_000),
+        ] {
+            observe(&mut cache, owner, &spawn(id, owner, 1, 0.0), &[], &config);
+            observe(
+                &mut cache,
+                owner,
+                &chunk(id, 0, bytes, OP_CHUNK),
+                &[],
+                &config,
+            );
+        }
+        assert_eq!(cache.servable_count(), 3);
+        assert!(!cache.images.contains_key(&[2; 16]));
+        assert_eq!(cache.owner_bytes.len(), 3);
+    }
+
+    #[test]
+    fn owner_totals_track_replacements_failed_reservations_and_last_image_removal() {
+        let config = ServerConfig {
+            image_cache_max_megabytes: 1,
+            image_cache_minimum_per_owner_megabytes: 0,
+            ..config()
+        };
+        let mut cache = ImageCache::default();
+        completed_image(&mut cache, 1, &config);
+        observe(&mut cache, 7, &spawn(2, 7, 2, 0.0), &[], &config);
+        observe(&mut cache, 9, &spawn(3, 9, 1, 0.0), &[], &config);
+        observe(&mut cache, 9, &transform(2, 1.0), &[], &config);
+        let before = cache.total_bytes();
+        observe(&mut cache, 9, &transform(2, 2.0), &[], &config);
+        observe(&mut cache, 7, &chunk(2, 0, 600_000, OP_CHUNK), &[], &config);
+        assert_eq!(cache.total_bytes(), before);
+
+        // The last chunk cannot fit even after evicting the other image of owner 7.
+        observe(&mut cache, 7, &chunk(2, 0, 400_000, OP_CHUNK), &[], &config);
+        observe(&mut cache, 7, &chunk(2, 1, 200_000, OP_CHUNK), &[], &config);
+        assert!(!cache.images.contains_key(&[1; 16]));
+        assert_eq!(cache.images[&[2; 16]].chunks_held, 1);
+        cache.remove_player(9);
+        assert_accounting(&cache);
+        assert_eq!(cache.owner_bytes.len(), 1);
+
+        // The remaining owner can now use the full cap.
+        observe(&mut cache, 7, &chunk(2, 1, 200_000, OP_CHUNK), &[], &config);
+        assert_eq!(cache.servable_count(), 1);
+        cache.reset();
+        assert_accounting(&cache);
     }
 
     #[test]
