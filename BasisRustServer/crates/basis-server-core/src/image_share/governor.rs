@@ -1,5 +1,5 @@
 //! Image relay enforcement and paced cache downloads, matching the C# governor.
-use crate::image_cache::ReplayPayload;
+use super::cache::ReplayPayload;
 use crate::rate_limit::{RateLimit, TokenBucket};
 use basis_protocol::config::ServerConfig;
 use basis_transport::{PeerId, PeerSession};

@@ -13,8 +13,10 @@ mod gpu_distance;
 mod gpu_distance_backend;
 mod gpu_distance_types;
 mod gpu_policy;
-mod image_cache;
-mod image_governor;
+mod image_share;
+#[cfg(test)]
+use image_share as image_cache;
+use image_share::is_image_scene_upload;
 #[cfg(test)]
 mod image_tests;
 pub mod memory_reclaim;
@@ -498,8 +500,8 @@ pub struct ServerState {
     scene_egress: Arc<DashMap<PeerId, TokenBucket>>,
     upload_budget: Arc<upload_budget::UploadBudget>,
     scene_relay: Option<Arc<scene_relay::SceneRelay>>,
-    image_governor: Arc<image_governor::ImageBandwidthGovernor<PeerSession>>,
-    image_cache: Arc<Mutex<image_cache::ImageCache>>,
+    image_governor: Arc<image_share::ImageBandwidthGovernor<PeerSession>>,
+    image_cache: Arc<Mutex<image_share::ImageCache>>,
     jiggle_buckets: Arc<Mutex<HashMap<PeerId, TokenBucket>>>,
     error_report_hashes: Arc<DashMap<String, HashSet<u64>>>,
     pub avatar_sync: AvatarSyncSystem,
@@ -715,7 +717,7 @@ impl ServerState {
             database,
             player_storage,
             resources: ResourceState::default(),
-            net_ids: NetIdState::with_reserved_name(image_cache::IMAGE_MANAGER_IDENTIFIER),
+            net_ids: NetIdState::with_reserved_name(image_share::IMAGE_MANAGER_IDENTIFIER),
             ownership: OwnershipState::default(),
             content_share: ContentShareState::default(),
             pip: PipState::default(),
@@ -729,8 +731,8 @@ impl ServerState {
                 config.max_upload_bytes_per_second_per_player,
             )),
             scene_relay: None,
-            image_governor: Arc::new(image_governor::ImageBandwidthGovernor::default()),
-            image_cache: Arc::new(Mutex::new(image_cache::ImageCache::default())),
+            image_governor: Arc::new(image_share::ImageBandwidthGovernor::default()),
+            image_cache: Arc::new(Mutex::new(image_share::ImageCache::default())),
             jiggle_buckets: Arc::new(Mutex::new(HashMap::new())),
             error_report_hashes: Arc::new(DashMap::new()),
             avatar_sync,
@@ -783,7 +785,7 @@ impl ServerState {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         state.workers.lock().extend([
             departures::spawn_leave_broadcast_loop(state.clone()),
-            spawn_image_replay_loop(state.clone()),
+            image_share::spawn_image_replay_loop(state.clone()),
             spawn_content_expiry_loop(state.clone()),
             admin_runtime::spawn_permission_updates(state.clone()),
             tokio::spawn(event_loop(
@@ -1269,150 +1271,6 @@ fn is_p2p_offload_channel(channel: u8) -> bool {
         channel,
         channels::VOICE | channels::VOICE_LARGE | channels::SHOUT_VOICE | channels::AVATAR
     )
-}
-
-fn image_animation_allowed(state: &ServerState, peer: PeerId) -> bool {
-    !state.global_state.read().gifs_locked
-        || peer_has_permission(
-            state,
-            peer,
-            basis_server_permissions::nodes::MODERATION_GLOBAL_LOCK,
-        )
-}
-
-fn send_image_payload(
-    state: &ServerState,
-    session: &PeerSession,
-    pending: image_governor::PendingPayload,
-) -> Option<image_governor::PendingPayload> {
-    let message_index = state.net_ids.find(image_cache::IMAGE_MANAGER_IDENTIFIER)?;
-    // An owner may leave while another peer's replay is queued. Clients already
-    // removed that owner's cards; do not recreate them after the disconnect.
-    if !state.authenticated_peers.contains_key(&pending.owner) {
-        return None;
-    }
-    // Removal cancels the original image's payload handles before relaying its
-    // despawn or recycling its owner ID. Hold the read guard through transport
-    // admission so a previously drained pump batch cannot resurrect that image.
-    let guard = pending.payload.read();
-    let payload = guard.as_ref()?;
-    let message = ServerSceneDataMessage {
-        player_id: pending.owner,
-        scene_data_message: RemoteSceneDataMessage {
-            message_index,
-            payload: payload.to_vec(),
-        },
-    };
-    let mut writer = NetWriter::new();
-    if let Err(err) = message.serialize(&mut writer) {
-        warn!("failed to serialize image cache replay: {err}");
-        return None;
-    }
-    if state
-        .transport
-        .queue_reliable_ordered_session(session, channels::SCENE, writer.as_slice())
-    {
-        state
-            .statistics
-            .outbound_packets
-            .fetch_add(1, Ordering::Relaxed);
-        None
-    } else if state.transport.is_current_session(session) {
-        drop(guard);
-        Some(pending)
-    } else {
-        None
-    }
-}
-
-fn send_image_payloads(
-    state: &ServerState,
-    session: &PeerSession,
-    payloads: Vec<image_governor::PendingPayload>,
-) {
-    let mut pending = payloads.into_iter();
-    let mut rejected = Vec::new();
-    while let Some(payload) = pending.next() {
-        if let Some(retry) = send_image_payload(state, session, payload) {
-            rejected.push(retry);
-            rejected.extend(pending);
-            break;
-        }
-    }
-    state
-        .image_governor
-        .finish_replay_batch(session.peer_id(), session, rejected);
-}
-
-async fn deliver_image_cache_sends(state: &ServerState, sends: Vec<image_cache::CacheSend>) {
-    // Cache observations commonly produce a run of spawn/chunk payloads for the
-    // same recipient. Enqueue them together so the governor takes one lock and
-    // reads config once per recipient instead of once per payload.
-    let mut sends = sends.into_iter().peekable();
-    while let Some(first) = sends.next() {
-        let recipient = first.recipient;
-        let paced = first.paced;
-        let session = state
-            .authenticated_peers
-            .get(&recipient)
-            .and_then(|peer| peer.session.clone());
-        let mut payloads = vec![image_governor::PendingPayload {
-            owner: first.owner,
-            payload: first.payload,
-        }];
-        while let Some(next) =
-            sends.next_if(|send| send.recipient == recipient && send.paced == paced)
-        {
-            payloads.push(image_governor::PendingPayload {
-                owner: next.owner,
-                payload: next.payload,
-            });
-        }
-        let Some(session) = session else {
-            continue;
-        };
-        let Some(_lease) = session.try_read_lease() else {
-            continue;
-        };
-        if !state.transport.is_current_session(&session) {
-            continue;
-        }
-        let config = state.config.read();
-        let now = Instant::now();
-        let ready = if paced {
-            state
-                .image_governor
-                .enqueue_replay(recipient, session.clone(), payloads, &config, now)
-        } else {
-            state
-                .image_governor
-                .enqueue_inline(recipient, session.clone(), payloads, &config, now)
-        };
-        drop(config);
-        drop(_lease);
-        if !ready.is_empty() {
-            send_image_payloads(state, &session, ready);
-        }
-    }
-}
-
-fn spawn_image_replay_loop(state: ServerState) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(25));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            if state.shutdown.load(Ordering::Relaxed) {
-                break;
-            }
-            let batches = state
-                .image_governor
-                .pump(&state.config.read(), Instant::now());
-            for (session, payloads) in batches {
-                send_image_payloads(&state, &session, payloads);
-            }
-        }
-    })
 }
 
 fn spawn_p2p_lifecycle_loop(state: ServerState) -> tokio::task::JoinHandle<()> {
@@ -3048,11 +2906,7 @@ async fn replay_late_join_state(state: &ServerState, peer_id: PeerId) {
     if let Err(err) = admin_runtime::send_join_state(state, peer_id).await {
         warn!("failed to replay moderation state to peer {peer_id}: {err:#}");
     }
-    let offers = state
-        .image_cache
-        .lock()
-        .offer_peer(peer_id, &state.config.read());
-    deliver_image_cache_sends(state, offers).await;
+    image_share::offer_peer(state, peer_id);
 }
 
 async fn handle_disconnect(state: &ServerState, session: &PeerSession, reason: DisconnectReason) {
@@ -4273,27 +4127,6 @@ async fn relay_avatar_generic(
     .await
 }
 
-// Match a fully valid Scene envelope before granting the image exemption. Image
-// uploads use the separate image fanout governor and cached replay allowance.
-fn is_image_scene_upload(state: &ServerState, payload: &[u8]) -> bool {
-    let Some(image_index) = state.net_ids.find(image_cache::IMAGE_MANAGER_IDENTIFIER) else {
-        return false;
-    };
-    let mut reader = NetReader::new(payload);
-    if reader.get_u16().ok() != Some(image_index) {
-        return false;
-    }
-    let Ok(count) = reader.get_u16() else {
-        return false;
-    };
-    for _ in 0..count {
-        if reader.get_u16().is_err() {
-            return false;
-        }
-    }
-    image_cache::is_valid_image_upload(reader.remaining_slice())
-}
-
 async fn relay_scene_generic(
     state: &ServerState,
     peer: PeerId,
@@ -4303,57 +4136,18 @@ async fn relay_scene_generic(
 ) -> Result<()> {
     let mut reader = NetReader::new(payload);
     let scene = SceneDataMessage::deserialize(&mut reader)?;
-    let is_image_traffic =
-        state.net_ids.find(image_cache::IMAGE_MANAGER_IDENTIFIER) == Some(scene.message_index);
-    let allow_animation = !is_image_traffic
-        || !matches!(scene.payload.first(), Some(6 | 7 | 10))
-        || image_animation_allowed(state, peer);
-    if is_image_traffic && matches!(scene.payload.first(), Some(6 | 7)) && !allow_animation {
-        return Ok(());
-    }
     let fan_out = if scene.recipients.is_empty() {
         state.authenticated_peers.len().saturating_sub(1)
     } else {
         scene.recipients.len()
     };
     let egress_bytes = scene.payload.len().saturating_mul(fan_out.max(1)) as u64;
-    let (allowed, cache_enabled) = if is_image_traffic {
-        let config = state.config.read();
-        (
-            state
-                .image_governor
-                .try_consume_egress(peer, egress_bytes, &config, Instant::now()),
-            config.image_cache_enabled,
-        )
-    } else {
-        (state.scene_egress_allowed(peer, egress_bytes), false)
-    };
-    // Only admitted data may populate the cache. A rejected spawn must not mark
-    // recipients as delivered, and a refused chunk must not bypass upload limits
-    // through a later cached replay. Requests and despawns still update the cache.
-    if cache_enabled && (allowed || matches!(scene.payload.first(), Some(4 | 10))) {
-        let effects = state.image_cache.lock().observe(
-            peer,
-            &scene.payload,
-            &scene.recipients,
-            image_cache::CachePeers {
-                connected: &|| {
-                    state
-                        .authenticated_peers
-                        .iter()
-                        .map(|entry| *entry.key())
-                        .collect()
-                },
-                animation_allowed: &|candidate| {
-                    state.authenticated_peers.contains_key(&candidate)
-                        && image_animation_allowed(state, candidate)
-                },
-            },
-            allow_animation,
-            &state.config.read(),
-        );
-        deliver_image_cache_sends(state, effects.sends).await;
-    }
+    let allowed =
+        if state.net_ids.find(image_share::IMAGE_MANAGER_IDENTIFIER) == Some(scene.message_index) {
+            image_share::admit_relay(state, peer, &scene, egress_bytes)
+        } else {
+            state.scene_egress_allowed(peer, egress_bytes)
+        };
     if !allowed {
         return Ok(());
     }
