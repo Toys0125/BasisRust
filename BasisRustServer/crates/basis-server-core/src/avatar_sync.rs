@@ -1600,15 +1600,6 @@ impl AvatarSyncDiagnostics {
             if !self.start_marker.exists() {
                 return;
             }
-            if let Some(path) = &self.observer_file {
-                let Some(id) = std::fs::read_to_string(path)
-                    .ok()
-                    .and_then(|s| s.trim().parse().ok())
-                else {
-                    return;
-                };
-                let _ = self.observer_id.set(id);
-            }
             if let Some(parent) = self.output_path.parent() {
                 if std::fs::create_dir_all(parent).is_err() {
                     return;
@@ -1634,13 +1625,24 @@ impl AvatarSyncDiagnostics {
             window.last_sample_elapsed_ms = 0;
             window.started_at = Some(now);
             self.write_global_sample(0);
-            return;
         }
         let started_at = window.started_at.expect("checked above");
         let elapsed = now.saturating_duration_since(started_at);
         let nominal_window_ms = self.window_duration.as_millis().min(u64::MAX as u128) as u64;
         if elapsed > self.window_duration && window.last_sample_elapsed_ms >= nominal_window_ms {
             return;
+        }
+        // The marker fixes the global window even if election is late. Begin
+        // per-receiver counts as soon as the client publishes its identity.
+        if self.observer_id.get().is_none() && elapsed < self.window_duration {
+            if let Some(id) = self
+                .observer_file
+                .as_ref()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .and_then(|s| s.trim().parse().ok())
+            {
+                let _ = self.observer_id.set(id);
+            }
         }
         let elapsed_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
         if elapsed < self.window_duration
@@ -1651,10 +1653,9 @@ impl AvatarSyncDiagnostics {
         window.last_sample_elapsed_ms = elapsed_ms;
         self.write_global_sample(elapsed_ms);
         let counts = std::mem::take(&mut window.pair_counts);
-        let observer_id = self
-            .observer_id
-            .get()
-            .expect("observer resolved at window start");
+        let Some(observer_id) = self.observer_id.get() else {
+            return;
+        };
         let receiver_tracking = tracking.get(observer_id).map(|row| Arc::clone(row.value()));
         let receiver_tracking = receiver_tracking.as_ref().map(|row| row.lock());
         let mut rows = String::with_capacity(states.len().saturating_mul(160));
@@ -2484,6 +2485,9 @@ impl AvatarSyncSystem {
     where
         F: Fn() -> Vec<PeerId>,
     {
+        if let Some(diagnostics) = self.diagnostics.as_ref() {
+            diagnostics.maybe_emit(&self.states, &self.tracking);
+        }
         let runtime_config = self.config.read().clone();
         let config = &runtime_config.settings;
         let collect_extended_metrics = self.extended_metrics_enabled();
@@ -2766,14 +2770,14 @@ impl AvatarSyncSystem {
         } else {
             jobs.min(self.receiver_flush_lanes)
         };
-        flush_receiver_groups_parallel(
+        let flush_result = flush_receiver_groups_parallel(
             transport.clone(),
             receiver_groups,
             self,
             flush_jobs,
             #[cfg(target_os = "linux")]
             self.sendmmsg,
-        )?;
+        );
         let flush_elapsed = flush_start.elapsed();
         runtime_config.workers.lock().record_phases(
             peer_states.len() as u64 * receiver_plan.receivers.len() as u64,
@@ -2783,9 +2787,6 @@ impl AvatarSyncSystem {
             build_elapsed,
             flush_elapsed,
         );
-        if let Some(diagnostics) = self.diagnostics.as_ref() {
-            diagnostics.maybe_emit(&self.states, &self.tracking);
-        }
         let flush_micros = flush_elapsed.as_micros() as u64;
         if collect_extended_metrics {
             self.counters
@@ -2807,7 +2808,7 @@ impl AvatarSyncSystem {
         self.profiler.add_tick(messages_processed as u64);
         self.adapt_slice_count(tick_micros, config, Instant::now());
         self.profiler.try_capture_window();
-        Ok(())
+        flush_result
     }
 
     fn process_pending_updates(&self, config: &AvatarSyncConfig) -> usize {
@@ -4067,28 +4068,36 @@ fn flush_receiver_groups_parallel<'a>(
             receiver_groups.len().div_ceil(flush_lanes)
         };
         let send_chunk = |chunk: &[(basis_transport::PeerSession, OutboundAvatarBatch<'a>)]| {
-            let record = |diagnostics: &AvatarSyncDiagnostics, queued| {
-                for (_, batch) in chunk {
-                    diagnostics.record_batch(batch.receiver, &batch.diagnostic_items, queued);
-                }
-            };
-            if let Some(diagnostics) = diagnostics {
-                record(diagnostics, false);
+            let mut observer = diagnostics.and_then(|d| {
+                let id = *d.observer_id.get()?;
+                chunk.iter().find(|(_, batch)| batch.receiver == id)
+            });
+            if let (Some(d), Some((_, batch))) = (diagnostics, observer) {
+                d.record_batch(batch.receiver, &batch.diagnostic_items, false);
             }
-            let batched = transport.try_send_unreliable_groups_with_failures(
+            let (batched, result) = transport.try_send_unreliable_groups_with_failures(
                 chunk
                     .iter()
                     .map(|(session, batch)| (session, batch.sends.as_slice())),
-                invalidate,
-            )?;
+                |failed| {
+                    if observer.is_some_and(|(session, _)| session.same_connection(failed)) {
+                        observer = None;
+                    }
+                    invalidate(failed);
+                },
+            );
             if let Some(diagnostics) = diagnostics {
                 diagnostics
                     .counters
                     .sendmmsg_datagrams
                     .fetch_add(batched as u64, Ordering::Relaxed);
-                record(diagnostics, true);
+                if let Some((session, batch)) = observer {
+                    if transport.is_current_session(session) {
+                        diagnostics.record_batch(batch.receiver, &batch.diagnostic_items, true);
+                    }
+                }
             }
-            Ok(())
+            result.map_err(anyhow::Error::from)
         };
         if flush_lanes == 1 {
             return send_chunk(&receiver_groups);
@@ -8813,20 +8822,48 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn flush_counts_only_mtu_eligible_sends_with_and_without_extended_metrics() {
-        use basis_protocol::{config::ServerConfig, io::NetWriter};
-        use basis_transport::{PacketProperty, ServerEvent};
+    fn test_diagnostics() -> AvatarSyncDiagnostics {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        AvatarSyncDiagnostics {
+            observer_id: OnceLock::new(),
+            observer_file: Some(dir.join("observer.id")),
+            start_marker: dir.join("start"),
+            output_path: dir.join("pairs.csv"),
+            global_output_path: dir.join("pairs.global.csv"),
+            window_duration: Duration::from_secs(60),
+            counters: Arc::default(),
+            state: parking_lot::Mutex::default(),
+        }
+    }
 
-        let (transport, mut events) = TransportHandle::bind_with_server_config(
-            "127.0.0.1:0".parse().unwrap(),
-            &ServerConfig {
-                mtu_override: 900,
-                ..ServerConfig::default()
-            },
-        )
-        .await
-        .unwrap();
+    #[test]
+    fn late_observer_does_not_shift_the_server_capture() {
+        let diagnostics = test_diagnostics();
+        let dir = diagnostics.start_marker.parent().unwrap();
+        std::fs::create_dir(dir).unwrap();
+        let states = DashMap::new();
+        let tracking = DashMap::new();
+        diagnostics.maybe_emit(&states, &tracking);
+        assert!(!diagnostics.global_output_path.exists());
+        std::fs::write(&diagnostics.start_marker, "").unwrap();
+        diagnostics.maybe_emit(&states, &tracking);
+        let start = diagnostics.state.lock().started_at.unwrap();
+        assert!(diagnostics.observer_id.get().is_none());
+        let samples = std::fs::read_to_string(&diagnostics.global_output_path).unwrap();
+        assert!(samples.lines().nth(1).unwrap().starts_with("0,"));
+        std::fs::write(diagnostics.observer_file.as_ref().unwrap(), "42").unwrap();
+        diagnostics.maybe_emit(&states, &tracking);
+        assert_eq!(diagnostics.observer_id.get(), Some(&42));
+        assert_eq!(diagnostics.state.lock().started_at, Some(start));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    async fn connect_avatar_receiver(
+        transport: &TransportHandle,
+        events: &mut tokio::sync::mpsc::Receiver<basis_transport::ServerEvent>,
+    ) -> (tokio::net::UdpSocket, basis_transport::PeerSession) {
+        use basis_protocol::io::NetWriter;
+        use basis_transport::{PacketProperty, ServerEvent};
         let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut request = NetWriter::new();
         request.put_u8(PacketProperty::ConnectRequest as u8);
@@ -8847,7 +8884,74 @@ mod tests {
         else {
             panic!("expected connection request");
         };
-        let receiver = transport.accept(&request).await.unwrap();
+        (client, transport.accept_session(&request).await.unwrap())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn partial_flush_counts_accepted_prefix_and_only_successful_observers() {
+        let (transport, mut events) = TransportHandle::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let (_a, first) = connect_avatar_receiver(&transport, &mut events).await;
+        let (_b, failed) = connect_avatar_receiver(&transport, &mut events).await;
+        let (_c, last) = connect_avatar_receiver(&transport, &mut events).await;
+        let sender = transport.dedicated_unreliable_sender().unwrap();
+        let batch = |session: &basis_transport::PeerSession, size| {
+            (
+                session.clone(),
+                OutboundAvatarBatch {
+                    receiver: session.peer_id(),
+                    sends: vec![OutboundAvatarSend::Owned {
+                        sender_id: Some(7),
+                        channel: channels::PLAYER_AVATAR_HIGH,
+                        payload: Bytes::from(vec![0; size]),
+                        patch: None,
+                    }],
+                    diagnostic_items: vec![(7, 3, false)],
+                    logical_sends: 1,
+                    plan: None,
+                },
+            )
+        };
+        for (observer, expected) in [(&first, 1), (&failed, 0), (&last, 1)] {
+            let mut system = AvatarSyncSystem::new(receiver_build_test_config());
+            let diagnostics = Arc::new(test_diagnostics());
+            diagnostics.observer_id.set(observer.peer_id()).unwrap();
+            system.diagnostics = Some(diagnostics.clone());
+            let groups = vec![batch(&first, 20), batch(&failed, 65_536), batch(&last, 20)];
+            assert!(
+                flush_receiver_groups_parallel(sender.clone(), groups, &system, 1, true).is_err()
+            );
+            assert_eq!(
+                diagnostics
+                    .counters
+                    .sendmmsg_datagrams
+                    .load(Ordering::Relaxed),
+                1
+            );
+            let counts = diagnostics.state.lock().pair_counts[&7];
+            assert_eq!(counts.built_full, 1);
+            assert_eq!(counts.queue_ok_full, expected);
+        }
+        transport.shutdown();
+    }
+
+    #[tokio::test]
+    async fn flush_counts_only_mtu_eligible_sends_with_and_without_extended_metrics() {
+        use basis_protocol::config::ServerConfig;
+
+        let (transport, mut events) = TransportHandle::bind_with_server_config(
+            "127.0.0.1:0".parse().unwrap(),
+            &ServerConfig {
+                mtu_override: 900,
+                ..ServerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (_client, session) = connect_avatar_receiver(&transport, &mut events).await;
+        let receiver = session.peer_id();
         let pose = vec![0; 1 + BitQuality::High.payload_len()];
         let mut oversized = pose.clone();
         oversized.extend_from_slice(&[4, 0]);

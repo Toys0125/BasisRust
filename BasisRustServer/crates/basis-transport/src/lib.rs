@@ -2310,14 +2310,34 @@ impl TransportHandle {
         }
     }
 
+    // The blocking receiver must return to dispatch even when a reply can't
+    // be sent. A duplicate request can elicit another ACK or control reply.
+    async fn send_control_reply(&self, bytes: &[u8], addr: SocketAddr) -> Result<()> {
+        if self.socket.is_some() {
+            return self.send_raw_to(bytes, addr).await;
+        }
+        if !self.try_send_raw_to(bytes, addr)? && !self.shutdown.load(Ordering::Relaxed) {
+            tokio::task::yield_now().await;
+            self.try_send_raw_to(bytes, addr)?;
+        }
+        Ok(())
+    }
+
     async fn send_raw_to(&self, bytes: &[u8], addr: SocketAddr) -> Result<()> {
         let Some(socket) = &self.socket else {
-            // Linux's sole blocking receiver also sends control replies here.
-            // Give transient pressure one retry without starving unrelated peers.
+            // Application tasks may wait for capacity without holding up intake.
             if !self.try_send_raw_to(bytes, addr)? {
-                tokio::task::yield_now().await;
-                if self.shutdown.load(Ordering::Relaxed) || !self.try_send_raw_to(bytes, addr)? {
-                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+                let started = Instant::now();
+                loop {
+                    if self.shutdown.load(Ordering::Relaxed)
+                        || started.elapsed() >= self.disconnect_timeout
+                    {
+                        return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+                    }
+                    time::sleep(Duration::from_millis(1)).await;
+                    if self.try_send_raw_to(bytes, addr)? {
+                        break;
+                    }
                 }
             }
             return Ok(());
@@ -2496,14 +2516,10 @@ impl TransportHandle {
             (id, PeerSession { peer: id, state })
         };
 
-        if let Err(error) = send_connect_accept(
-            self,
-            request.remote_addr,
-            request.connection_number,
-            request.connect_time,
-            id,
-        )
-        .await
+        let accept = build_connect_accept(request.connection_number, request.connect_time, id);
+        if let Err(error) = self
+            .send_raw_to(accept.as_slice(), request.remote_addr)
+            .await
         {
             // This accept never became visible to its caller, so it owns rollback only while
             // the exact state inserted above is still current. A concurrent remote disconnect
@@ -3123,7 +3139,7 @@ impl TransportHandle {
         writer.put_u8(PacketProperty::Disconnect as u8 | (state.connection_number << 5));
         writer.put_i64(state.connect_time);
         writer.put_bytes(payload.as_slice());
-        if let Err(err) = self.send_raw_to(writer.as_slice(), state.addr).await {
+        if let Err(err) = self.send_control_reply(writer.as_slice(), state.addr).await {
             warn!(
                 peer = session.peer,
                 "failed to send disconnect packet: {err}"
@@ -3173,15 +3189,18 @@ impl TransportHandle {
             token,
             host_prediction_count,
         );
-        self.send_raw_to(&to_client, client_external).await?;
         let to_host = build_nat_introduce_response(
             client_internal,
             client_external,
             token,
             client_prediction_count,
         );
-        self.send_raw_to(&to_host, host_external).await?;
-        Ok(())
+        // Both endpoints need the introduction even if one send blocks or fails.
+        let (client, host) = tokio::join!(
+            self.send_raw_to(&to_client, client_external),
+            self.send_raw_to(&to_host, host_external),
+        );
+        client.and(host)
     }
 
     pub fn peer_addr(&self, peer: PeerId) -> Option<SocketAddr> {
@@ -3922,14 +3941,14 @@ async fn dispatch_wire_frame(
                     if let Some(existing_peer_id) = handle.by_addr.get(&remote_addr).map(|p| *p) {
                         if let Some(existing_peer) = handle.peers.get(&existing_peer_id) {
                             if parsed.connect_time == existing_peer.connect_time {
-                                send_connect_accept(
-                                    handle,
-                                    remote_addr,
+                                let accept = build_connect_accept(
                                     existing_peer.connection_number,
                                     existing_peer.connect_time,
                                     existing_peer.id,
-                                )
-                                .await?;
+                                );
+                                handle
+                                    .send_control_reply(accept.as_slice(), remote_addr)
+                                    .await?;
                                 return Ok(());
                             }
                             if parsed.connect_time < existing_peer.connect_time {
@@ -4310,7 +4329,7 @@ async fn dispatch_reliable_sequenced(
             }
             let ack =
                 build_reliable_sequenced_ack(peer.connection_number, channel_id, ack_sequence);
-            handle.send_raw_to(&ack, peer.addr).await?;
+            handle.send_control_reply(&ack, peer.addr).await?;
         }
         Err(mpsc::error::TrySendError::Full(())) => {
             #[cfg(test)]
@@ -4330,7 +4349,7 @@ async fn dispatch_reliable_sequenced(
             };
             let ack =
                 build_reliable_sequenced_ack(peer.connection_number, channel_id, ack_sequence);
-            handle.send_raw_to(&ack, peer.addr).await?;
+            handle.send_control_reply(&ack, peer.addr).await?;
         }
         Err(mpsc::error::TrySendError::Closed(())) => {
             return Err(TransportError::EventChannelClosed)
@@ -5301,25 +5320,19 @@ async fn send_simple_property(
     remote_addr: SocketAddr,
     property: PacketProperty,
 ) -> Result<()> {
-    handle.send_raw_to(&[property as u8], remote_addr).await?;
-    Ok(())
+    handle
+        .send_control_reply(&[property as u8], remote_addr)
+        .await
 }
 
-async fn send_connect_accept(
-    handle: &TransportHandle,
-    remote_addr: SocketAddr,
-    connection_number: u8,
-    connect_time: i64,
-    peer_id: PeerId,
-) -> Result<()> {
+fn build_connect_accept(connection_number: u8, connect_time: i64, peer_id: PeerId) -> NetWriter {
     let mut writer = NetWriter::with_capacity(15);
     writer.put_u8(PacketProperty::ConnectAccept as u8 | (connection_number << 5));
     writer.put_i64(connect_time);
     writer.put_u8(connection_number);
     writer.put_u8(0);
     writer.put_i32(peer_id as i32);
-    handle.send_raw_to(writer.as_slice(), remote_addr).await?;
-    Ok(())
+    writer
 }
 
 fn disconnect_matches(peer: &PeerState, bytes: &[u8], connection_number: u8) -> bool {
@@ -5861,8 +5874,9 @@ async fn send_pong(
     writer.put_u8(PacketProperty::Pong as u8 | (connection_number << 5));
     writer.put_u16(sequence);
     writer.put_i64(dotnet_utc_ticks());
-    handle.send_raw_to(writer.as_slice(), remote_addr).await?;
-    Ok(())
+    handle
+        .send_control_reply(writer.as_slice(), remote_addr)
+        .await
 }
 
 fn build_ping_packet(connection_number: u8, sequence: u16) -> Vec<u8> {
@@ -5882,8 +5896,7 @@ async fn send_mtu_ok(
     }
     let mut packet = mtu_check_packet.to_vec();
     packet[0] = (packet[0] & 0xe0) | PacketProperty::MtuOk as u8;
-    handle.send_raw_to(&packet, remote_addr).await?;
-    Ok(())
+    handle.send_control_reply(&packet, remote_addr).await
 }
 
 // The complete wrapper is checked before any entry can modify connection state.
@@ -9571,6 +9584,96 @@ mod tests {
 
     #[tokio::test]
     #[cfg(target_os = "linux")]
+    async fn blocked_ack_preserves_the_merged_unreliable_tail_even_with_a_full_queue() {
+        for compact in [false, true] {
+            for full in [false, true] {
+                let (handle, tx, _rx) =
+                    TransportHandle::bind_with_options(loopback_addr(0), true, true, 1, 1)
+                        .await
+                        .unwrap();
+                let peer = test_peer_state(1);
+                let addr = peer.addr;
+                handle.test_blocked_send_addrs.write().insert(addr);
+                handle.by_addr.insert(addr, peer.id);
+                handle.peers.insert(peer.id, peer);
+                if full {
+                    tx.try_send(ServerEvent::PeerConnected(1)).unwrap();
+                }
+                let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+                let recorded = seen.clone();
+                handle.set_realtime_handler(Some(Arc::new(move |event, _| {
+                    if let ServerEvent::Message { payload, .. } = event {
+                        recorded.lock().push(payload[0]);
+                    }
+                    true
+                })));
+                let channel =
+                    DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableSequenced);
+                let packets = build_send_datagrams(
+                    0,
+                    1200,
+                    compact,
+                    vec![
+                        vec![PacketProperty::Channeled as u8, 1, 0, channel, 42],
+                        vec![PacketProperty::Unreliable as u8, channels::VOICE, 43],
+                    ],
+                );
+                assert_eq!(packets.len(), 1);
+                let property = if compact {
+                    PacketProperty::CompactMerged
+                } else {
+                    PacketProperty::Merged
+                };
+                assert_eq!(packets[0][0], property as u8);
+                time::timeout(
+                    Duration::from_secs(1),
+                    process_packet(&handle, &tx, addr, &packets[0]),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(*seen.lock(), [42, 43]);
+                assert_eq!(handle.stats_snapshot().raw_send_would_block, 2);
+                handle.shutdown();
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn nat_host_receives_introduction_while_the_client_send_is_blocked() {
+        let (handle, _tx, _rx) =
+            TransportHandle::bind_with_options(loopback_addr(0), true, true, 1, 1)
+                .await
+                .unwrap();
+        let host = UdpSocket::bind(loopback_addr(0)).await.unwrap();
+        let client = UdpSocket::bind(loopback_addr(0)).await.unwrap();
+        let a = host.local_addr().unwrap();
+        let b = client.local_addr().unwrap();
+        handle.test_blocked_send_addrs.write().insert(b);
+        time::timeout(Duration::from_secs(2), async {
+            let receive = async {
+                let mut buf = [0; 256];
+                let n = host.recv(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], build_nat_introduce_response(b, b, "token", 3));
+                assert!(handle.stats_snapshot().raw_send_would_block > 0);
+                handle.test_blocked_send_addrs.write().remove(&b);
+                let n = client.recv(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], build_nat_introduce_response(a, a, "token", 2));
+            };
+            let (result, ()) = tokio::join!(
+                handle.send_nat_introduce(a, a, 2, b, b, 3, "token"),
+                receive
+            );
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
     async fn blocked_ack_does_not_stall_other_peers_or_lose_a_sequenced_event() {
         let (handle, _tx, mut events) =
             TransportHandle::bind_with_options(loopback_addr(0), true, true, 8, 1)
@@ -12949,7 +13052,7 @@ mod tests {
         // the prefix, then the ordinary path reports the oversized suffix.
         let invalid = [(channels::VOICE, Bytes::from(vec![0u8; 65536]))];
         let mut failed = Vec::new();
-        let result = sender.try_send_unreliable_groups_with_failures(
+        let (batched, result) = sender.try_send_unreliable_groups_with_failures(
             [
                 (&session, &valid[..]),
                 (&session, &invalid[..]),
@@ -12958,6 +13061,7 @@ mod tests {
             |peer| failed.push(peer.peer_id()),
         );
         assert!(result.is_err());
+        assert_eq!(batched, 1);
         assert_eq!(failed, [session.peer_id()]);
         let mut bytes = [0; 32];
         let n = time::timeout(Duration::from_secs(1), socket.recv(&mut bytes))

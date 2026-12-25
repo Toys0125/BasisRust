@@ -93,11 +93,28 @@ pub(crate) async fn client_avatar_diagnostic_window(
     window_duration: Duration,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
-    while !marker_path.exists() {
+    // Publish the warmup election before the server sees the marker. Keep
+    // following ownership changes until the measurement starts.
+    let mut published = None;
+    loop {
         if shutdown.load(Ordering::Relaxed) {
             return Ok(());
         }
-        time::sleep(Duration::from_millis(50)).await;
+        if let Some(path) = &observer_file {
+            let elected = elected_observer_id(&clients).await;
+            if elected != published {
+                if let Some(peer) = elected {
+                    std::fs::write(path, peer.to_string())?;
+                } else {
+                    std::fs::remove_file(path)?;
+                }
+                published = elected;
+            }
+        }
+        if marker_path.exists() {
+            break;
+        }
+        time::sleep(Duration::from_millis(10)).await;
     }
     let started = time::Instant::now();
     let start = client_avatar_diagnostic_snapshot(&clients).await;
@@ -130,7 +147,7 @@ pub(crate) async fn client_avatar_diagnostic_window(
     // The first observer packet can arrive after the marker. Publish the first
     // elected ID during the capture without delaying the sender window.
     let deadline = started + window_duration;
-    let mut pending_id = observer_file;
+    let mut pending_id = observer_file.filter(|_| published.is_none());
     while !shutdown.load(Ordering::Relaxed) && time::Instant::now() < deadline {
         if let Some(path) = &pending_id {
             if let Some(peer) = elected_observer_id(&clients).await {
@@ -243,6 +260,15 @@ mod tests {
 
     #[tokio::test]
     async fn observer_elected_after_marker_is_published_during_capture() {
+        check_observer_publication(false).await;
+    }
+
+    #[tokio::test]
+    async fn warmup_observer_is_published_before_the_capture_marker() {
+        check_observer_publication(true).await;
+    }
+
+    async fn check_observer_publication(elected_during_warmup: bool) {
         let window = Duration::from_secs(5);
         let session = Arc::new(ObserverSession::new(AvatarObserver::new(
             40.0, 1, None, window,
@@ -254,26 +280,42 @@ mod tests {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         let marker = dir.join("start");
-        std::fs::write(&marker, "").unwrap();
+        let elect =
+            || assert!(session.claim(&mut session.lock().unwrap(), key, std::time::Instant::now()));
+        if elected_during_warmup {
+            elect();
+        } else {
+            std::fs::write(&marker, "").unwrap();
+        }
         let output = dir.join("sender.csv");
         let id = dir.join("observer.id");
         let shutdown = Arc::new(AtomicBool::new(false));
         let task = tokio::spawn(client_avatar_diagnostic_window(
             Arc::new(Mutex::new(vec![client])),
-            marker,
+            marker.clone(),
             output.clone(),
             Some(id.clone()),
             window,
             shutdown.clone(),
         ));
         time::timeout(Duration::from_secs(2), async {
-            while !output.with_extension("socket-ports.csv").exists() {
-                time::sleep(Duration::from_millis(10)).await;
+            let ports = output.with_extension("socket-ports.csv");
+            if !elected_during_warmup {
+                while !ports.exists() {
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(!id.exists());
+                elect();
             }
-            assert!(!id.exists());
-            assert!(session.claim(&mut session.lock().unwrap(), key, std::time::Instant::now()));
             while std::fs::read_to_string(&id).as_deref().ok() != Some("42") {
                 time::sleep(Duration::from_millis(10)).await;
+            }
+            if elected_during_warmup {
+                assert!(!ports.exists());
+                std::fs::write(&marker, "").unwrap();
+                while !ports.exists() {
+                    time::sleep(Duration::from_millis(10)).await;
+                }
             }
         })
         .await

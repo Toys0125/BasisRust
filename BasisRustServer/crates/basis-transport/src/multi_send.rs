@@ -43,16 +43,17 @@ impl TransportHandle {
         &self,
         groups: impl IntoIterator<Item = (&'a PeerSession, &'a [T])>,
     ) -> Result<usize> {
-        self.try_send_unreliable_groups_with_failures(groups, |_| {})
+        let (batched, result) = self.try_send_unreliable_groups_with_failures(groups, |_| {});
+        result.map(|()| batched)
     }
 
-    /// Report hard failures per destination so the caller can recover state
-    /// for that session without replaying successful datagrams.
+    /// Report hard failures per destination. Return the accepted sendmmsg
+    /// count independently of the first error so a partial flush is measurable.
     pub fn try_send_unreliable_groups_with_failures<'a, T: UnreliablePacket + 'a>(
         &self,
         groups: impl IntoIterator<Item = (&'a PeerSession, &'a [T])>,
         mut on_failure: impl FnMut(&PeerSession),
-    ) -> Result<usize> {
+    ) -> (usize, Result<()>) {
         let (bytes, addrs) = SENDMMSG_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             scratch.bytes.clear();
@@ -122,7 +123,7 @@ impl TransportHandle {
                 scratch.addrs = batch.addrs;
             });
         }
-        batch.first_error.map_or(Ok(batch.batched), Err)
+        (batch.batched, batch.first_error.map_or(Ok(()), Err))
     }
 }
 
