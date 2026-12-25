@@ -61,6 +61,7 @@ pub async fn run(
     worker_threads: usize,
     start_console: impl FnOnce() -> mpsc::UnboundedReceiver<ConsoleCommand>,
 ) -> Result<()> {
+    args.validate()?;
     let image_options = mixed_image_options(&args)?;
     run_internal(args, worker_threads, start_console, image_options).await
 }
@@ -110,6 +111,7 @@ pub async fn run_image_benchmark(
         no_movement: true,
         ..ClientOptions::default()
     };
+    args.validate()?;
     run_internal(args, worker_threads, || rx, Some(options)).await
 }
 
@@ -119,14 +121,6 @@ async fn run_internal(
     start_console: impl FnOnce() -> mpsc::UnboundedReceiver<ConsoleCommand>,
     image_options: Option<crate::image_benchmark::ImageBenchmarkOptions>,
 ) -> Result<()> {
-    anyhow::ensure!(
-        args.unity_frame_rate > 0,
-        "Unity frame rate must be positive"
-    );
-    anyhow::ensure!(
-        args.movement_interval_ms > 0,
-        "movement interval must be positive"
-    );
     let shutdown = Arc::new(AtomicBool::new(false));
     let signal_shutdown = shutdown.clone();
     let (signal_ready_tx, signal_ready_rx) = tokio::sync::oneshot::channel();
@@ -153,14 +147,7 @@ async fn run_internal(
     };
     let _ = signal_ready_rx.await;
     info!("tokio runtime workers={worker_threads}");
-    anyhow::ensure!(
-        args.scene_data_bytes == 0 || (24..=1024).contains(&args.scene_data_bytes),
-        "scene data bytes must be 0 or 24..=1024"
-    );
-    anyhow::ensure!(
-        args.scene_data_interval_ms > 0,
-        "scene interval must be positive"
-    );
+    let cadence = CadenceOptions::from(&args);
     let config_path = args.config.clone();
     let mut config = Config::load_or_create(&config_path, args.strict_config)?;
     config.additional_avatar_bytes = args.additional_avatar_bytes;
@@ -170,14 +157,6 @@ async fn run_internal(
     if let Some(interval) = args.persistence_interval_secs {
         config.persistence_upload_interval_seconds = interval;
     }
-    anyhow::ensure!(
-        (1..=86400).contains(&config.persistence_upload_interval_seconds),
-        "persistence interval must be 1..=86400 seconds"
-    );
-    anyhow::ensure!(
-        (1..=86400).contains(&args.observe_persistence_window_secs),
-        "persistence observation window must be 1..=86400 seconds"
-    );
     config.persistence_session =
         (config.persistence_upload_enabled || args.observe_persistence_csv.is_some()).then(|| {
             Arc::new(crate::persistence::PersistenceSession::new(
@@ -251,24 +230,7 @@ async fn run_internal(
         }
         Arc::new(ObserverSession::new(observer))
     });
-    if args.unity_avatar_policy && !args.no_spread && !args.fixed_spawn_positions {
-        return Err(anyhow!(
-            "--unity-avatar-policy requires --no-spread or --fixed-spawn-positions"
-        ));
-    }
     let voice_reencode = !args.no_voice_reencode;
-    let cadence = CadenceOptions {
-        sync_batching: args.sync_batching,
-        additional_avatar_bytes: config.additional_avatar_bytes,
-        unity_avatar_policy: args.unity_avatar_policy,
-        unity_frame_rate: args.unity_frame_rate,
-        unity_pose_amplitude_radians: args.unity_pose_amplitude_degrees.to_radians(),
-        movement_interval: Duration::from_millis(args.movement_interval_ms),
-        mixed_avatar_cadence: args.mixed_avatar_cadence,
-        movement_jitter_percent: args.movement_jitter_percent,
-        voice_jitter_percent: args.voice_jitter_percent,
-        allow_position_drift: !args.no_spread,
-    };
     info!(
         "avatar movement cadence: {} ms, jitter {}%, scheduling {}; positional drift {}",
         args.movement_interval_ms,
@@ -506,6 +468,15 @@ async fn run_internal(
             session.clone(),
         ))
     });
+    let observer_id_task = config.observer_session.as_ref().and_then(|session| {
+        std::env::var_os("BASIS_AVATAR_DIAGNOSTIC_OBSERVER_FILE").map(|path| {
+            tokio::spawn(session.clone().publish_id(
+                managed_clients.clone(),
+                PathBuf::from(path),
+                shutdown.clone(),
+            ))
+        })
+    });
     let avatar_diagnostic_task = if ClientAvatarDiagnostics::enabled_from_env() {
         match (
             config.observe_avatar_start_file.clone(),
@@ -517,7 +488,7 @@ async fn run_internal(
                     managed_clients.clone(),
                     marker,
                     output,
-                    std::env::var_os("BASIS_AVATAR_DIAGNOSTIC_OBSERVER_FILE").map(PathBuf::from),
+                    cadence,
                     config.observe_avatar_window,
                     shutdown.clone(),
                 )))
@@ -722,6 +693,13 @@ async fn run_internal(
     if let (Some(path), Some(session)) = (&args.observe_scene_csv, &config.scene_session) {
         shutdown_result = shutdown_result.and(session.write_csv(path));
     }
+    if let Some(task) = observer_id_task {
+        match task.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!("observer id publication failed: {error:#}"),
+            Err(error) => warn!("observer id task failed: {error}"),
+        }
+    }
     if let Some(task) = avatar_diagnostic_task {
         match task.await {
             Ok(Ok(())) => {}
@@ -762,6 +740,29 @@ fn write_avatar_observer_snapshot(path: &std::path::Path, session: &ObserverSess
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn library_rejects_mixed_cadence_conflicts_before_loading_config() {
+        for sync_batching in [false, true] {
+            let args = ClientOptions {
+                config: std::env::temp_dir()
+                    .join(uuid::Uuid::new_v4().to_string())
+                    .join("Config.xml"),
+                mixed_avatar_cadence: true,
+                sync_batching,
+                unity_avatar_policy: !sync_batching,
+                no_spread: true,
+                ..ClientOptions::default()
+            };
+            let error = run(args, 1, || panic!("unexpected console startup"))
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("--mixed-avatar-cadence"),
+                "{error:#}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn run_shutdown_stops_maintenance_and_signal_listener_on_success_and_error() {

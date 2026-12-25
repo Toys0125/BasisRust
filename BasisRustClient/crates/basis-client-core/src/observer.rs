@@ -226,6 +226,16 @@ impl AvatarObserver {
         }
     }
 
+    fn near_peers(&self) -> Vec<(&u16, &ObservedAvatarPeer)> {
+        let mut near = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| peer.was_near)
+            .collect::<Vec<_>>();
+        near.sort_unstable_by_key(|(peer_id, _)| **peer_id);
+        near
+    }
+
     pub(crate) fn mark_discontinuity(&mut self, now: std::time::Instant) {
         let tracking = self
             .window_started_at
@@ -239,13 +249,11 @@ impl AvatarObserver {
             self.discontinuities = self.discontinuities.saturating_add(1);
             let segment = self.completed_near_segments.len();
             let mut rows = String::new();
-            for (peer_id, peer) in &self.peers {
-                if peer.was_near {
-                    rows.push_str(&format!(
-                        "{segment},{}",
-                        observer_peer_csv(*peer_id, peer, now)
-                    ));
-                }
+            for (peer_id, peer) in self.near_peers() {
+                rows.push_str(&format!(
+                    "{segment},{}",
+                    observer_peer_csv(*peer_id, peer, now)
+                ));
             }
             self.completed_near_segments.push(rows);
             self.near_segment_started_at = Some(now);
@@ -589,11 +597,7 @@ impl AvatarObserver {
             .near_segment_started_at
             .map(|start| report_time.saturating_duration_since(start).as_millis())
             .unwrap_or(0);
-        let near = self
-            .peers
-            .iter()
-            .filter(|(_, peer)| peer.was_near)
-            .collect::<Vec<_>>();
+        let near = self.near_peers();
         let mut gaps = near
             .iter()
             .flat_map(|(_, peer)| peer.near_gaps_micros.iter().copied())
@@ -712,7 +716,9 @@ impl AvatarObserver {
         }
         if let Some(motion) = &self.motion {
             csv.push_str("all_peer_id,updates\n");
-            for (peer_id, peer) in &motion.peers {
+            let mut peers = motion.peers.iter().collect::<Vec<_>>();
+            peers.sort_unstable_by_key(|(peer_id, _)| **peer_id);
+            for (peer_id, peer) in peers {
                 csv.push_str(&format!("{peer_id},{}\n", peer.updates));
             }
         }
@@ -817,6 +823,39 @@ pub(crate) fn observer_peer_csv(
 #[cfg(test)]
 mod motion_tests {
     use super::*;
+
+    #[test]
+    fn csv_sorts_peer_tables_by_numeric_id_in_each_observer_segment() {
+        let mut observer = AvatarObserver::new(40.0, 3, None, Duration::from_secs(1));
+        observer.motion = Some(MotionObserver::default());
+        let now = std::time::Instant::now();
+        let payload = vec![0; BitQuality::High.payload_len()];
+        for sequence in [1, 2] {
+            if sequence == 2 {
+                observer.mark_discontinuity(now);
+            }
+            for peer in [300, 20, 1] {
+                let (channel, full) = crate::tests::observer_full_frame(peer, sequence, &payload);
+                observer.observe_channel(channel, &full, [0.0; 3], now);
+            }
+        }
+        let (_, csv) = observer.summary_and_csv(now);
+        for (header, column) in [
+            ("all_peer_id,updates", 0),
+            ("peer_id,updates,", 0),
+            ("completed_observer_segment,peer_id,", 1),
+        ] {
+            let rows = csv
+                .lines()
+                .skip_while(|row| !row.starts_with(header))
+                .skip(1);
+            let ids: Vec<_> = rows
+                .take(3)
+                .map(|row| row.split(',').nth(column).unwrap())
+                .collect();
+            assert_eq!(ids, ["1", "20", "300"], "{csv}");
+        }
+    }
 
     #[test]
     fn motion_counts_include_peers_that_leave_or_never_enter_the_radius() {

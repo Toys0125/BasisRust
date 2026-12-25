@@ -82,6 +82,17 @@ impl Live {
         fault: Fault,
         extra_args: &[&str],
     ) -> Self {
+        Self::start_with_env(password, clients, traffic, fault, extra_args, &[]).await
+    }
+
+    pub async fn start_with_env(
+        password: &str,
+        clients: usize,
+        traffic: bool,
+        fault: Fault,
+        extra_args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = ServerConfig {
             set_port: 0,
@@ -129,6 +140,8 @@ impl Live {
             .env("BASIS_CLIENT_SHARED_MAINTENANCE", "1")
             .env("BASIS_CLIENT_SHARED_RECEIVE", "1")
             .env_remove("BASIS_AVATAR_DIAGNOSTICS")
+            .env_remove("BASIS_AVATAR_DIAGNOSTIC_OBSERVER_FILE")
+            .envs(env.iter().copied())
             .args([
                 "--config",
                 config_path.to_str().unwrap(),

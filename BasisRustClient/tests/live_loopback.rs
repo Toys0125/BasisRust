@@ -731,3 +731,99 @@ async fn persistence_uploads_verify_16k_values_with_shared_receive_in_both_modes
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observer_id_is_published_during_warmup_without_sender_diagnostics() {
+    Live::start_with_env(
+        "default_password",
+        2,
+        true,
+        Fault::None,
+        &["--observe-avatar-start-file", "start"],
+        &[
+            ("BASIS_AVATAR_DIAGNOSTICS", "false"),
+            (
+                "BASIS_AVATAR_DIAGNOSTIC_OBSERVER_FILE",
+                "nested/observer.id",
+            ),
+        ],
+    )
+    .await
+    .run(|live| {
+        Box::pin(async move {
+            let dir = live.dir.path().to_path_buf();
+            let path = dir.join("nested/observer.id");
+            let id = timeout(LIMIT, async {
+                loop {
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) => break text.parse::<u16>().expect("complete observer id"),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                        Err(error) => panic!("reading observer id: {error}"),
+                    }
+                }
+            })
+            .await
+            .expect("no observer id before marker");
+            assert!(live
+                .server
+                .transport
+                .peer_snapshots()
+                .iter()
+                .any(|peer| peer.id == id));
+            std::fs::write(dir.join("start"), "").unwrap();
+            live.finish().await;
+            assert_eq!(std::fs::read_to_string(path).unwrap(), id.to_string());
+            assert!(!dir.join("avatar.sender.csv").exists());
+            assert!(!dir.join("avatar.sender.socket-ports.csv").exists());
+        })
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sender_csv_records_per_client_nominal_mixed_cadence() {
+    Live::start_with_env(
+        "default_password",
+        3,
+        true,
+        Fault::None,
+        &[
+            "--observe-avatar-start-file",
+            "start",
+            "--mixed-avatar-cadence",
+            "--movement-interval-ms",
+            "73",
+        ],
+        &[("BASIS_AVATAR_DIAGNOSTICS", "true")],
+    )
+    .await
+    .run(|live| {
+        Box::pin(async move {
+            let dir = live.dir.path().to_path_buf();
+            std::fs::write(dir.join("start"), "").unwrap();
+            timeout(LIMIT, async {
+                while !dir.join("avatar.sender.socket-ports.csv").exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("sender window did not start");
+            live.finish().await;
+            let csv = std::fs::read_to_string(dir.join("avatar.sender.csv")).unwrap();
+            let mut lines = csv.lines();
+            let column = lines
+                .next()
+                .unwrap()
+                .split(',')
+                .position(|name| name == "nominal_interval_ms")
+                .unwrap();
+            let intervals: Vec<_> = lines
+                .map(|row| row.split(',').nth(column).unwrap())
+                .collect();
+            assert_eq!(intervals, ["73", "20", "50"]);
+        })
+    })
+    .await;
+}

@@ -89,6 +89,47 @@ pub struct ClientOptions {
     pub observe_avatar_window_secs: u64,
 }
 
+impl ClientOptions {
+    /// Check runtime invariants for both the command line and library callers.
+    /// This does not load the config file or start any workers.
+    pub fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.mixed_avatar_cadence || !(self.sync_batching || self.unity_avatar_policy),
+            "--mixed-avatar-cadence conflicts with --sync-batching and --unity-avatar-policy"
+        );
+        anyhow::ensure!(
+            self.unity_frame_rate > 0,
+            "Unity frame rate must be positive"
+        );
+        anyhow::ensure!(
+            self.movement_interval_ms > 0,
+            "movement interval must be positive"
+        );
+        anyhow::ensure!(
+            !self.unity_avatar_policy || self.no_spread || self.fixed_spawn_positions,
+            "--unity-avatar-policy requires --no-spread or --fixed-spawn-positions"
+        );
+        anyhow::ensure!(
+            self.scene_data_bytes == 0 || (24..=1024).contains(&self.scene_data_bytes),
+            "scene data bytes must be 0 or 24..=1024"
+        );
+        anyhow::ensure!(
+            self.scene_data_interval_ms > 0,
+            "scene interval must be positive"
+        );
+        anyhow::ensure!(
+            self.persistence_interval_secs
+                .is_none_or(|seconds| (1..=86400).contains(&seconds)),
+            "persistence interval must be 1..=86400 seconds"
+        );
+        anyhow::ensure!(
+            (1..=86400).contains(&self.observe_persistence_window_secs),
+            "persistence observation window must be 1..=86400 seconds"
+        );
+        Ok(())
+    }
+}
+
 impl Default for ClientOptions {
     fn default() -> Self {
         Self {

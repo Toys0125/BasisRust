@@ -1,4 +1,5 @@
 use crate::client::BasisClient;
+use crate::ClientOptions;
 use basis_protocol::channels;
 use rand::Rng;
 use std::cmp::Reverse;
@@ -85,8 +86,25 @@ pub(crate) struct CadenceOptions {
     pub(crate) additional_avatar_bytes: u8,
 }
 
+impl From<&ClientOptions> for CadenceOptions {
+    fn from(args: &ClientOptions) -> Self {
+        Self {
+            sync_batching: args.sync_batching,
+            additional_avatar_bytes: args.additional_avatar_bytes,
+            unity_avatar_policy: args.unity_avatar_policy,
+            unity_frame_rate: args.unity_frame_rate,
+            unity_pose_amplitude_radians: args.unity_pose_amplitude_degrees.to_radians(),
+            movement_interval: Duration::from_millis(args.movement_interval_ms),
+            mixed_avatar_cadence: args.mixed_avatar_cadence,
+            movement_jitter_percent: args.movement_jitter_percent,
+            voice_jitter_percent: args.voice_jitter_percent,
+            allow_position_drift: !args.no_spread,
+        }
+    }
+}
+
 impl CadenceOptions {
-    fn interval_for(self, index: usize) -> Duration {
+    pub(crate) fn interval_for(self, index: usize) -> Duration {
         match (self.mixed_avatar_cadence, index % 20) {
             (true, 1) => Duration::from_millis(20),
             (true, 2) => Duration::from_millis(50),
@@ -408,5 +426,33 @@ pub(crate) async fn movement_workers(
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_intervals_repeat_for_each_group_and_default_to_the_configured_base() {
+        let mut args = ClientOptions {
+            movement_interval_ms: 73,
+            ..ClientOptions::default()
+        };
+        let uniform = CadenceOptions::from(&args);
+        args.mixed_avatar_cadence = true;
+        let mixed = CadenceOptions::from(&args);
+        for offset in [0, 20, 40] {
+            for (index, ms) in [(0, 73), (1, 20), (2, 50), (3, 73), (19, 73)] {
+                assert_eq!(
+                    uniform.interval_for(offset + index),
+                    Duration::from_millis(73)
+                );
+                assert_eq!(
+                    mixed.interval_for(offset + index),
+                    Duration::from_millis(ms)
+                );
+            }
+        }
     }
 }
