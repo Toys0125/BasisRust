@@ -2,7 +2,6 @@
 """Measure real image relays and cache downloads with authenticated loopback clients."""
 import argparse
 import csv
-import hashlib
 import json
 import os
 import pathlib
@@ -12,7 +11,9 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 
-from avatar_benchmark import ROOT, ProcessTree, native_sampler, select_port, write_json
+from harness.io import ROOT, sha256, write_json
+from harness.process import ProcessTree, native_sampler
+from harness.server import select_port
 
 
 def records(path):
@@ -91,17 +92,16 @@ def main():
            if key not in field_names and not key.startswith('BASIS_')}
     env.update({'TOKIO_WORKER_THREADS': '16', 'BASIS_CLIENT_TOKIO_WORKERS': '4',
                 'BASIS_CLIENT_SHARED_RECEIVE': 'false', 'BASIS_CLIENT_LINUX_DROP_BULK_UNRELIABLE': 'false'})
-    sha = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
     changed = subprocess.check_output(['git', 'diff', 'HEAD', '--name-only', '-z'], cwd=ROOT)
     untracked = subprocess.check_output(['git', 'ls-files', '--others', '--exclude-standard', '-z'], cwd=ROOT)
     source_files = sorted({name.decode() for name in (changed + untracked).split(b'\0') if name})
     write_json(args.output / 'workload.json', {
         'server_revision': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
-        'modified_source_sha256': {name: sha(ROOT / name) for name in source_files if (ROOT / name).is_file()},
+        'modified_source_sha256': {name: sha256(ROOT / name) for name in source_files if (ROOT / name).is_file()},
         'clients': args.clients, 'sharers': args.sharers, 'cache_recipients': args.cache_recipients,
-        'image_bytes': args.image.stat().st_size, 'image_sha256': sha(args.image),
-        'server_sha256': sha(args.server), 'client_sha256': sha(args.client),
-        'config_sha256': sha(config), 'server_command': server_cmd, 'client_command': client_cmd,
+        'image_bytes': args.image.stat().st_size, 'image_sha256': sha256(args.image),
+        'server_sha256': sha256(args.server), 'client_sha256': sha256(args.client),
+        'config_sha256': sha256(config), 'server_command': server_cmd, 'client_command': client_cmd,
         'host': platform.platform(), 'logical_processors': os.cpu_count(),
         'image_settings': {key: value for key, value in overrides.items() if key.startswith('Image')},
         'avatar_updates': False, 'voice': False, 'network': 'localhost UDP; server and generator share host',

@@ -1,20 +1,17 @@
-"""Process ownership and native counters for local avatar settings experiments."""
-import csv
-import importlib.util
+"""Counterbalanced experiments with a fixed, frozen avatar workload."""
+
 import json
 import os
 import pathlib
-import platform
-import re
-import signal
 import socket
 import subprocess
 import time
-import urllib.request
 
-from script_server import prepare_server, ready as server_ready
+from harness.io import ROOT, write_json
+from harness.process import ProcessTree, cpu_list, native_sampler, require_running
+from harness.server import (avatar_diagnostics, avatar_population, health, population_matches,
+                            prepare_server, select_port, wait_for_avatars, wait_for_server)
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
 MIXED_DEFAULTS = {'additional_avatar_bytes': 0, 'scene_data_bytes': 0,
                   'scene_data_interval_ms': 50, 'scene_data_reliable': False}
 WORKLOAD_FIELDS = ('clients', 'network_capacity_mbps', 'warmup_seconds', 'window_seconds',
@@ -81,189 +78,6 @@ def mixed_client_options(args, output, marker):
     return flags
 
 
-def write_json(path, value):
-    path.write_text(json.dumps(value, indent=2, allow_nan=False) + '\n', encoding='utf-8')
-
-
-def select_port(kind, port):
-    """Reject occupied UDP (dual stack) or loopback health TCP ports."""
-    if os.name == 'nt' and port:
-        # Windows wildcard binds can exclude an existing specific interface.
-        # Check the actual loopback destinations as well as the wildcard.
-        if kind == socket.SOCK_STREAM:
-            with socket.socket(socket.AF_INET, kind) as live:
-                live.settimeout(.5)
-                if live.connect_ex(('127.0.0.1', port)) == 0:
-                    raise OSError('Health port already has a live listener')
-        else:
-            for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
-                with socket.socket(family, kind) as exact:
-                    exact.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                    exact.bind((host, port))
-    family = socket.AF_INET6 if kind == socket.SOCK_DGRAM else socket.AF_INET
-    with socket.socket(family, kind) as probe:
-        if family == socket.AF_INET6:
-            probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        if os.name != 'nt' and kind == socket.SOCK_STREAM:
-            # Allow this sweep's closed TCP connections in TIME_WAIT, while
-            # still rejecting any live listener (no SO_REUSEPORT).
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        if os.name == 'nt':
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        probe.bind(('::' if family == socket.AF_INET6 else '127.0.0.1', port))
-        return probe.getsockname()[1]
-
-
-def health(port):
-    # Ignore HTTP proxy environment variables for this local-only experiment.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(f'http://127.0.0.1:{port}/health', timeout=2) as response:
-        return json.loads(response.read())
-
-
-def linux_metrics(pid):
-    stat = pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
-    ticks = os.sysconf('SC_CLK_TCK')
-    return {'cpu_seconds': (int(stat[11]) + int(stat[12])) / ticks,
-            'rss_bytes': int(stat[21]) * os.sysconf('SC_PAGE_SIZE')}
-
-
-def macos_metrics(pid):
-    # BSD ps reports cumulative process CPU time and resident memory in KiB.
-    values = subprocess.check_output(['/bin/ps', '-p', str(pid), '-o', 'time=', '-o', 'rss='], text=True).split()
-    if len(values) != 2:
-        raise RuntimeError(f'Cannot sample macOS process {pid}')
-    clock, rss = values
-    days = 0
-    if '-' in clock:
-        day, clock = clock.split('-', 1)
-        days = int(day)
-    parts = clock.split(':')
-    if len(parts) not in (2, 3):
-        raise ValueError('Invalid macOS process CPU time')
-    seconds = float(parts[-1]) + int(parts[-2]) * 60
-    if len(parts) == 3:
-        seconds += int(parts[0]) * 3600
-    seconds += days * 86400
-    resident = int(rss) * 1024
-    if seconds < 0 or resident < 0:
-        raise ValueError('Invalid macOS process counters')
-    return {'cpu_seconds': seconds, 'rss_bytes': resident}
-
-
-def native_sampler():
-    if platform.system() == 'Darwin':
-        return macos_metrics
-    if os.name != 'nt':
-        return linux_metrics
-    # Reuse the declared pointer-sized Win32 counter API from the native runner.
-    spec = importlib.util.spec_from_file_location('windows_avatar_workload', ROOT / 'scripts/perf/run-windows-avatar-workload.py')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-
-    def sample(pid):
-        counters = module.process_metrics(pid)
-        if counters is None:
-            raise RuntimeError(f'Cannot sample Windows process {pid}')
-        return {'cpu_seconds': counters['cpu_seconds'], 'rss_bytes': counters['working_set_bytes']}
-    return sample
-
-
-class ProcessTree:
-    """Own POSIX sessions or one private Windows kill-on-close Job Object."""
-    def __init__(self):
-        self.processes = []
-        self.job = None
-        if os.name == 'nt':
-            from windows_process_job import WindowsProcessJob
-            self.job = WindowsProcessJob()
-
-    def start(self, command, cpus=None, **kwargs):
-        if cpus and os.name != 'nt':
-            command = ['taskset', '-c', cpus, *command]
-        if self.job:
-            process = self.job.start(command, affinity_mask=sum(1 << n for n in cpu_list(cpus)) if cpus else None,
-                                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP, **kwargs)
-        else:
-            process = subprocess.Popen(command, start_new_session=True, **kwargs)
-        self.processes.append(process)
-        return process
-
-    @staticmethod
-    def stop(process):
-        if process.poll() is not None:
-            return
-        if os.name == 'nt':
-            process.send_signal(signal.CTRL_BREAK_EVENT)
-        else:
-            os.killpg(process.pid, signal.SIGINT)
-        try:
-            process.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            # The run will be invalidated if graceful shutdown did not succeed.
-            process.kill()
-            process.wait(timeout=5)
-
-    def close(self):
-        try:
-            for process in reversed(self.processes):
-                try:
-                    self.stop(process)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-        finally:
-            if self.job:
-                self.job.close()
-            else:
-                # Include descendants remaining after the direct parent exited.
-                for process in self.processes:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-            for process in self.processes:
-                process.wait(timeout=5)
-                if process.stdin:
-                    process.stdin.close()
-            self.processes.clear()
-
-
-def cpu_list(text):
-    values = set()
-    for group in text.split(','):
-        if not re.fullmatch(r'\d+(?:-\d+)?', group):
-            raise ValueError('CPU lists must be comma-separated IDs/ranges, e.g. 0-3,6')
-        ends = [int(n) for n in group.split('-')]
-        a, b = ends[0], ends[-1]
-        if b < a or b >= (os.cpu_count() or 1):
-            raise ValueError('CPU list outside the logical processor range')
-        values.update(range(a, b + 1))
-    if os.name == 'nt' and (os.cpu_count() or 1) > 64:
-        raise ValueError('Windows affinity supports a single processor group (<=64 CPUs)')
-    if hasattr(os, 'sched_getaffinity') and not values <= os.sched_getaffinity(0):
-        raise ValueError('CPU list contains processors outside this process\'s allowed affinity')
-    return sorted(values)
-
-
-def server_population(status, kind, server_log='', client_log=''):
-    """Keep transport visitors, authenticated joins and avatar state distinct."""
-    if kind == 'csharp':
-        visitors = status.get('visitors')
-        joins = {int(n) for n in re.findall(r'client (\d+) connected as remote peer', client_log)}
-        return {'players_online': visitors if type(visitors) is int else -1,
-                'active_states': None, 'authenticated_client_indices': sorted(joins)}
-    counts = re.findall(r'active_states=(\d+)', server_log)
-    return {'players_online': int(status.get('players_online', -1)),
-            'active_states': int(counts[-1]) if counts else -1}
-
-
-def population_matches(counts, kind, clients):
-    if kind == 'csharp':
-        return (counts['players_online'] == clients
-                and counts['authenticated_client_indices'] == list(range(clients)))
-    return counts['players_online'] == counts['active_states'] == clients
-
-
 def run_workload(args, output, server_env, client_env):
     """Use the existing portable workload policy, with fresh owned processes."""
     output.mkdir()
@@ -271,17 +85,9 @@ def run_workload(args, output, server_env, client_env):
     kind = getattr(args, 'server_kind', 'rust')
     if kind not in ('rust', 'csharp'):
         raise ValueError('server_kind must be rust or csharp')
-    server_metadata = None
     marker = output / 'observe-start.marker'
-    if kind == 'csharp':
-        server_cmd, config, server_metadata = prepare_server(
-            kind, args.server, base, args.server_config, args.port, args.health_port)
-    else:
-        (base / 'config').mkdir(parents=True)
-        config = base / 'config/config.xml'
-        config.write_bytes(args.server_config.read_bytes())
-        server_cmd = [str(args.server), '--base-dir', str(base), '--port', str(args.port),
-                      '--no-console', '--health-host', '127.0.0.1', '--health-port', str(args.health_port)]
+    server_cmd, config, server_metadata = prepare_server(
+        kind, args.server, base, args.server_config, args.port, args.health_port)
     client_cmd = [str(args.client), '--config', str(args.client_config), '--ip', '127.0.0.1',
                   '--port', str(args.port), '--clients', str(args.clients), '--no-reconnect',
                   '--connect-timeout-ms', '60000', '--connect-batch-size', '25', '--connect-batch-delay-ms', '250',
@@ -290,17 +96,16 @@ def run_workload(args, output, server_env, client_env):
                   '--avatar-observe-expected-peers', str(args.clients - 1),
                   '--observe-avatar-start-file', str(marker), '--observe-avatar-window-secs', str(args.window_seconds)]
     client_cmd.extend(mixed_client_options(args, output, marker))
+    server_env, client_env = avatar_diagnostics(server_env, client_env, output, args.window_seconds,
+                                                enabled=kind == 'rust')
     if kind == 'rust':
-        server_env = dict(server_env, BASIS_STATUS_INTERVAL_SECS='1', BASIS_AVATAR_DIAGNOSTIC_OBSERVER_ID='0',
-                          BASIS_AVATAR_DIAGNOSTIC_START_FILE=str(marker),
-                          BASIS_AVATAR_DIAGNOSTIC_CSV=str(output / 'server-pairs.csv'),
-                          BASIS_AVATAR_DIAGNOSTIC_WINDOW_SECS=str(args.window_seconds))
+        server_env['BASIS_STATUS_INTERVAL_SECS'] = '1'
     commands = {'server': server_cmd, 'client': client_cmd, 'cwd': str(ROOT),
-                'executed_server': ['taskset', '-c', args.server_cpus, *server_cmd] if args.server_cpus and os.name != 'nt' else server_cmd,
-                'executed_client': ['taskset', '-c', args.client_cpus, *client_cmd] if args.client_cpus and os.name != 'nt' else client_cmd,
+                'executed_server': ProcessTree.command(server_cmd, args.server_cpus),
+                'executed_client': ProcessTree.command(client_cmd, args.client_cpus),
                 'server_affinity': args.server_cpus, 'client_affinity': args.client_cpus,
                 'server_environment': relevant_env(server_env), 'client_environment': relevant_env(client_env)}
-    if server_metadata is not None:
+    if kind == 'csharp':
         commands['server_metadata'] = server_metadata
         commands['csharp_environment'] = {k: server_env[k] for k in ('EnableConsole', 'EnableBSRProfiling') if k in server_env}
         (output / 'prepared-config.xml').write_bytes(config.read_bytes())
@@ -326,48 +131,16 @@ def run_workload(args, output, server_env, client_env):
             server = owner.start(server_cmd, args.server_cpus, cwd=ROOT, env=server_env, stdout=sl, stderr=subprocess.STDOUT)
             write_json(output / 'processes.json', {'server': server.pid})
 
-            def alive():
-                for label, process in [('server', server), ('client', client)]:
-                    if process and process.poll() is not None:
-                        raise RuntimeError(f'{label} exited unexpectedly: {process.returncode}')
-
-            deadline = time.monotonic() + args.startup_timeout
-            while True:
-                alive()
-                try:
-                    status = health(args.health_port)
-                except (OSError, ValueError):
-                    status = {}
-                if server_ready(status, kind):
-                    empty_count = status.get('visitors' if kind == 'csharp' else 'players_online', -1)
-                    if type(empty_count) is not int or empty_count != 0:
-                        raise RuntimeError('Health is not an empty fresh server')
-                    break
-                if time.monotonic() >= deadline:
-                    raise RuntimeError('Server health readiness timed out')
-                time.sleep(.2)
+            wait_for_server(server, kind, args.health_port, args.startup_timeout, require_empty=True)
             client = owner.start(client_cmd, args.client_cpus, cwd=ROOT, env=client_env, stdin=subprocess.PIPE, stdout=cl, stderr=subprocess.STDOUT)
             write_json(output / 'processes.json', {'server': server.pid, 'client': client.pid})
 
             def population():
-                alive()
+                require_running(server, client)
                 status = health(args.health_port)
-                counts = server_population(status, kind,
-                    (output / 'server.log').read_text(errors='replace') if kind == 'rust' else '',
-                    (output / 'client.log').read_text(errors='replace') if kind == 'csharp' else '')
-                return status, counts
+                return status, avatar_population(status, kind, output)
 
-            deadline = time.monotonic() + args.ready_timeout
-            while True:
-                try:
-                    status, counts = population()
-                except OSError:
-                    counts = {'players_online': -1, 'active_states': -1, 'authenticated_client_indices': []}
-                if population_matches(counts, kind, args.clients):
-                    break
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(f'Clients not ready: population={counts}, requested={args.clients}')
-                time.sleep(.5)
+            status = wait_for_avatars(server, client, kind, args.health_port, args.clients, output, args.ready_timeout)
             write_json(output / 'ready-health.json', status)
             # Readiness must hold during warmup too, with early exit detection.
             warm_end = time.monotonic() + args.warmup_seconds
@@ -402,7 +175,7 @@ def run_workload(args, output, server_env, client_env):
                 # Wait for all independent diagnostic windows to finish, bounded.
                 deadline = time.monotonic() + 10
                 while not (output / 'observer.sender.csv').exists():
-                    alive()
+                    require_running(server, client)
                     if time.monotonic() >= deadline:
                         raise RuntimeError('Sender diagnostic window did not finish')
                     time.sleep(.1)

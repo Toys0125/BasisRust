@@ -21,7 +21,7 @@ import sys
 import time
 
 from summarize_windows_avatar import summarize
-from windows_process_job import WindowsProcessJob
+from harness.windows_job import WindowsProcessJob
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 

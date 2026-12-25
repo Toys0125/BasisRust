@@ -52,7 +52,7 @@ def kernel_api():
 
 
 class WindowsProcessJob:
-    """Kill only this run's proxy, workload and descendants when ownership ends."""
+    """Kill only this run's workload and descendants when ownership ends."""
 
     def __init__(self):
         """Create a private, non-inheritable kill-on-close job; fail closed on errors."""
@@ -72,7 +72,7 @@ class WindowsProcessJob:
         return self
 
     def __exit__(self, *_):
-        """Close ownership even on timeout, interruption or abnormal proxy exit."""
+        """Close ownership even on timeout, interruption or abnormal parent exit."""
         self.close()
 
     def close(self):
@@ -83,7 +83,7 @@ class WindowsProcessJob:
                 raise ctypes.WinError(ctypes.get_last_error())
 
     def start(self, command, affinity_mask=None, **kwargs):
-        """Assign a suspended proxy before it can spawn any workload descendants."""
+        """Assign a suspended process before it can spawn any workload descendants."""
         kwargs['creationflags'] = kwargs.get('creationflags', 0) | 0x00000004  # CREATE_SUSPENDED
         process = subprocess.Popen(command, **kwargs)
         try:
@@ -119,6 +119,6 @@ class WindowsProcessJob:
                     finally:
                         self.api.CloseHandle(thread)
                 found = self.api.Thread32Next(snapshot, ctypes.byref(entry))
-            raise RuntimeError('Suspended benchmark proxy has no initial thread')
+            raise RuntimeError('Suspended benchmark process has no initial thread')
         finally:
             self.api.CloseHandle(snapshot)

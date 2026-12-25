@@ -2,20 +2,17 @@
 """Benchmark opaque prop/scene script relay using real local Rust clients/server."""
 import argparse
 import csv
-import hashlib
 import json
 import os
 import pathlib
 import socket
 import subprocess
 import time
+from avatar_benchmark import relevant_env
 from avatar_tuning import scene_summary as summarize
-from script_server import prepare_server, ready, population
-from avatar_benchmark import ROOT, ProcessTree, health, native_sampler, relevant_env, select_port, write_json
-
-FIXTURES = ROOT / 'docs/performance/fixtures'
-
-
+from harness.io import FIXTURES, ROOT, sha256, write_json
+from harness.process import ProcessTree, native_sampler, require_running
+from harness.server import health, population, prepare_server, select_port, wait_for_server
 
 
 def main():
@@ -58,10 +55,9 @@ def main():
     client_env = dict(server_env, BASIS_CLIENT_TOKIO_WORKERS='4')
     write_json(args.output / 'commands.json', {'server': server_cmd, 'client': client_cmd, 'cwd': str(ROOT),
         'server_environment': relevant_env(server_env), 'client_environment': relevant_env(client_env)})
-    sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
     write_json(args.output / 'workload.json', {
         **{k: str(v) if isinstance(v, pathlib.Path) else v for k, v in vars(args).items()},
-        'server_metadata': server_metadata, 'server_sha256': sha(args.server), 'client_sha256': sha(args.client), 'server_config_sha256': sha(config), 'client_config_sha256': sha(FIXTURES / 'avatar-1500-client.xml'),
+        'server_metadata': server_metadata, 'server_sha256': sha256(args.server), 'client_sha256': sha256(args.client), 'server_config_sha256': sha256(config), 'client_config_sha256': sha256(FIXTURES / 'avatar-1500-client.xml'),
         'avatar_updates': False, 'fanout': 'broadcast to all other peers', 'script_execution': False, 'latency_clock': 'same-host wall clock; histogram upper bounds in microseconds'})
     owner = ProcessTree()
     result = {'valid': False, 'errors': ['run incomplete']}
@@ -69,26 +65,15 @@ def main():
     try:
         with (args.output / 'server.log').open('w') as sl, (args.output / 'client.log').open('w') as cl:
             server = owner.start(server_cmd, cwd=ROOT, env=server_env, stdout=sl, stderr=subprocess.STDOUT)
-            deadline = time.monotonic() + args.ready_timeout
-            while True:
-                if server.poll() is not None:
-                    raise RuntimeError(f'server exited: {server.returncode}')
-                try:
-                    if ready(health(args.health_port), args.server_kind):
-                        break
-                except (OSError, ValueError):
-                    pass
-                if time.monotonic() > deadline:
-                    raise RuntimeError('server readiness deadline exceeded')
-                time.sleep(.1)
+            wait_for_server(server, args.server_kind, args.health_port, args.ready_timeout)
             client = owner.start(client_cmd, cwd=ROOT, env=client_env, stdout=cl, stderr=subprocess.STDOUT, stdin=subprocess.PIPE)
 
             def check():
-                if server.poll() is not None or client.poll() is not None:
-                    raise RuntimeError('server/client exited unexpectedly')
+                require_running(server, client)
                 status = health(args.health_port)
                 return population(status, args.server_kind, (args.output / 'client.log').read_text(errors='replace'))
 
+            deadline = time.monotonic() + args.ready_timeout
             while check() != args.clients:
                 if time.monotonic() > deadline:
                     raise RuntimeError('client authentication deadline exceeded')

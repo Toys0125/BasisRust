@@ -1,6 +1,5 @@
 """Strict capture parsing and conservative, repeat-level settings comparisons."""
 import csv
-import hashlib
 import json
 import math
 import os
@@ -9,14 +8,8 @@ import statistics
 import xml.etree.ElementTree as ET
 
 from avatar_benchmark import MIXED_DEFAULTS, avatar_motion_options
-
-
-def sha256(path):
-    digest = hashlib.sha256()
-    with path.open('rb') as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-            digest.update(chunk)
-    return digest.hexdigest()
+from harness.io import csv_rows, sha256
+from harness.server import OBSERVER_FILE
 
 
 def xml_values(path):
@@ -43,11 +36,6 @@ def observer_metrics(path):
                 raise ValueError('Duplicate observer metric: ' + row[0])
             values[row[0]] = row[1]
     return values
-
-
-def csv_rows(path):
-    with path.open(newline='', encoding='utf-8-sig') as stream:
-        return list(csv.DictReader(stream))
 
 
 def delta(first, last, key):
@@ -346,11 +334,19 @@ def summarize(path, experiment, entry):
     checks['zero_transport_drops'] = all(s['health']['transport']['nonReliableDroppedDatagrams'] == 0 for s in samples)
     # Validate fixed controls separately from the optional settings dimension.
     commands = json.loads((path / 'commands.json').read_text())
-    dynamic = {'BASIS_STATUS_INTERVAL_SECS', 'BASIS_AVATAR_DIAGNOSTIC_OBSERVER_ID', 'BASIS_AVATAR_DIAGNOSTIC_START_FILE',
+    dynamic = {OBSERVER_FILE, 'BASIS_STATUS_INTERVAL_SECS', 'BASIS_AVATAR_DIAGNOSTIC_OBSERVER_ID', 'BASIS_AVATAR_DIAGNOSTIC_START_FILE',
                'BASIS_AVATAR_DIAGNOSTIC_CSV', 'BASIS_AVATAR_DIAGNOSTIC_WINDOW_SECS'}
+    server_env = commands['server_environment']
+    client_env = dict(commands['client_environment'])
+    # Old captures identify the observer by ID. New captures must link both
+    # processes to this run's election file without varying the controls.
+    if OBSERVER_FILE in server_env or OBSERVER_FILE in client_env:
+        checks['observer_file_provenance'] = (
+            client_env.pop(OBSERVER_FILE, None) == server_env.get(OBSERVER_FILE) == str(path / 'observer.id')
+            and 'BASIS_AVATAR_DIAGNOSTIC_OBSERVER_ID' not in server_env)
     controls_match = (
-        {k: v for k, v in commands['server_environment'].items() if k not in dynamic} == entry['server_settings']
-        and commands['client_environment'] == entry['client_settings'])
+        {k: v for k, v in server_env.items() if k not in dynamic} == entry['server_settings']
+        and client_env == entry['client_settings'])
     if experiment.get('comparison_kind', 'settings') == 'revisions':
         checks['control_provenance'] = controls_match
         identity = {'variant': entry['variant']}

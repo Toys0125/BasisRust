@@ -17,18 +17,11 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 
-from avatar_benchmark import ProcessTree, health, native_sampler, select_port
+from harness.io import ROOT, sha256, write_json
+from harness.process import ProcessTree, native_sampler
+from harness.server import health, select_port
 
-ROOT = Path(__file__).resolve().parents[2]
 ERROR_FIELDS = ('not_found','denied','full','rate_limited','invalid','unavailable','busy','timed_out','not_connected','not_allowed','corrupt','malformed','send_errors','timeouts','canceled','stale','warmup_failures','pending','latency_overflow')
-
-
-def write_json(path, value):
-    path.write_text(json.dumps(value, indent=2, sort_keys=True)+'\n')
-
-
-def sha256(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def avatar_metrics(path):

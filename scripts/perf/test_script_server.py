@@ -1,13 +1,16 @@
 """Focused checks for shared script benchmark server launch helpers."""
 
 import argparse
+import json
 import pathlib
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
 
-import script_server
-from avatar_benchmark import mixed_client_options, population_matches, server_population
+from harness import server as script_server
+from avatar_benchmark import mixed_client_options
+from harness.server import population_matches, server_population
 
 
 FIXTURE = pathlib.Path(__file__).resolve().parents[2] / "docs/performance/fixtures/avatar-1500-server.xml"
@@ -40,6 +43,57 @@ class ReadinessTests(unittest.TestCase):
             '--scene-start-file', str(path / 'observe-start.marker')])
 
 
+class SharedHarnessTests(unittest.TestCase):
+    def test_health_bypasses_proxies_and_only_appends_valid_objects(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            script_server.urllib.request, "build_opener"
+        ) as build:
+            capture = pathlib.Path(temp) / "health.jsonl"
+            response = build.return_value.open.return_value.__enter__.return_value
+            response.read.side_effect = [b'{"status":"healthy"}', b'[]', b'not json']
+            self.assertEqual(script_server.health(1234, capture), {"status": "healthy"})
+            self.assertEqual(build.call_args.args[0].proxies, {})
+            build.return_value.open.assert_called_with("http://127.0.0.1:1234/health", timeout=2)
+            for _ in range(2):
+                with self.assertRaises(ValueError):
+                    script_server.health(1234, capture)
+            self.assertEqual(json.loads(capture.read_text())["status"], "healthy")
+
+    def test_diagnostics_share_election_only_with_the_measured_rust_server(self):
+        stale = {"BASIS_AVATAR_DIAGNOSTIC_OBSERVER_ID": "0",
+                 script_server.OBSERVER_FILE: "previous-capture",
+                 "BASIS_AVATAR_DIAGNOSTICS": "true"}
+        output = pathlib.Path("new")
+        server, client = script_server.avatar_diagnostics(stale, stale, output, 17)
+        self.assertNotIn("BASIS_AVATAR_DIAGNOSTIC_OBSERVER_ID", server)
+        self.assertEqual(server[script_server.OBSERVER_FILE], client[script_server.OBSERVER_FILE])
+        self.assertEqual(server[script_server.OBSERVER_FILE], str(output / "observer.id"))
+        self.assertEqual(server["BASIS_AVATAR_DIAGNOSTIC_START_FILE"], str(output / "observe-start.marker"))
+        self.assertEqual(server["BASIS_AVATAR_DIAGNOSTIC_WINDOW_SECS"], "17")
+        self.assertEqual(stale[script_server.OBSERVER_FILE], "previous-capture")
+        for env in script_server.avatar_diagnostics(server, client, output, 17, enabled=False):
+            self.assertEqual(env, {"BASIS_AVATAR_DIAGNOSTICS": "true"})
+
+    def test_readiness_detects_server_exit_even_if_health_replies(self):
+        server, client = Mock(returncode=23), Mock()
+        server.poll.side_effect = [None, 23]
+        client.poll.return_value = None
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            script_server, "health", return_value={"players_online": 2}
+        ):
+            root = pathlib.Path(temp)
+            (root / "server.log").write_text("active_states=2")
+            with self.assertRaisesRegex(RuntimeError, "server exited unexpectedly: 23"):
+                script_server.wait_for_avatars(server, client, "rust", 1234, 2, root, 15)
+
+    def test_readiness_rejects_a_preexisting_population(self):
+        server = Mock()
+        server.poll.return_value = None
+        with patch.object(script_server, "health", return_value={"players_online": 1, "status": "healthy"}):
+            with self.assertRaisesRegex(RuntimeError, "empty fresh server"):
+                script_server.wait_for_server(server, "rust", 1234, 1, require_empty=True)
+
+
 class ScriptServerTests(unittest.TestCase):
     def test_rust_launch_uses_isolated_base_dir_and_ports(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -52,6 +106,22 @@ class ScriptServerTests(unittest.TestCase):
             self.assertEqual(command[command.index("--health-port") + 1], "2345")
             self.assertTrue(config.is_file())
             self.assertEqual(metadata["kind"], "rust")
+
+    def test_csharp_never_overwrites_an_existing_run_or_recurses_into_publish(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            publish = root / "publish"
+            publish.mkdir()
+            binary = publish / "app"
+            binary.write_bytes(b"server")
+            runtime = root / "run"
+            runtime.mkdir()
+            saved = runtime / "config"
+            saved.write_bytes(b"already here")
+            for target in (runtime, publish, publish / "nested"):
+                with self.assertRaises(ValueError):
+                    script_server.prepare_server("csharp", binary, target, FIXTURE, 1234, 2345)
+            self.assertEqual(saved.read_bytes(), b"already here")
 
     def test_csharp_copies_runtime_translates_config_and_sidecar(self):
         with tempfile.TemporaryDirectory() as temp:

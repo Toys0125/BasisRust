@@ -14,7 +14,8 @@ import time
 import unittest
 from unittest import mock
 
-from avatar_benchmark import ProcessTree, cpu_list, select_port
+from harness.process import ProcessTree, cpu_list
+from harness.server import select_port
 from avatar_tuning import delta, interpolate, observer_metrics, rank, run_order, validate_series, xml_values
 
 SPEC = importlib.util.spec_from_file_location('tune_avatar', pathlib.Path(__file__).with_name('tune-avatar-settings.py'))
@@ -223,7 +224,7 @@ class RankingTests(unittest.TestCase):
 @unittest.skipUnless(os.name == 'nt', 'Native Windows affinity requires Windows')
 class WindowsAffinityTests(unittest.TestCase):
     def test_affinity_is_applied_before_child_code_runs(self):
-        from windows_process_job import WindowsProcessJob
+        from harness.windows_job import WindowsProcessJob
         code = """import ctypes,json
 from ctypes import wintypes
 api=ctypes.WinDLL('kernel32', use_last_error=True)

@@ -360,7 +360,7 @@ def main(argv=None):
             shutil.copy2(original, destination)
             artifacts[key] = {'original_path': str(original), 'path': str(destination), 'sha256': sha256(destination)}
             setattr(args, key, destination)
-        tool_files = ['tune-avatar-settings.py', 'avatar_benchmark.py', 'avatar_tuning.py', 'run-windows-avatar-workload.py', 'windows_process_job.py']
+        tool_files = ['tune-avatar-settings.py', 'avatar_benchmark.py', 'avatar_tuning.py', 'run-windows-avatar-workload.py', *[str(path.relative_to(ROOT / 'scripts/perf')) for path in sorted((ROOT / 'scripts/perf/harness').glob('*.py'))]]
         experiment = {'schema_version': 2, 'comparison_kind': 'settings', 'mode': args.mode,
                       'invocation': [sys.executable, str(pathlib.Path(__file__).resolve()), *(argv if argv is not None else sys.argv[1:])],
                       'lanes': args.lanes, 'repeats': args.repeats, 'frozen': artifacts, 'runs': [],

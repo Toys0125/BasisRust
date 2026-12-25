@@ -14,7 +14,7 @@ import time
 import unittest
 import tempfile
 
-from windows_process_job import WindowsProcessJob
+from harness.windows_job import WindowsProcessJob
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 

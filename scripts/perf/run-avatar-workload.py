@@ -18,7 +18,7 @@ import urllib.request
 import socket
 import xml.etree.ElementTree as ET
 from avatar_benchmark import native_sampler, select_port
-from script_server import prepare_server, ready, population
+from harness.server import prepare_server, ready, population
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
