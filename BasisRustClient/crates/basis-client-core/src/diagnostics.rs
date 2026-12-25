@@ -197,16 +197,3 @@ pub(crate) async fn client_avatar_diagnostic_window(
     );
     Ok(())
 }
-
-impl ClientAvatarDiagnostics {
-    pub(crate) fn enabled_from_env() -> bool {
-        std::env::var("BASIS_AVATAR_DIAGNOSTICS")
-            .map(|value| {
-                matches!(
-                    value.to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            })
-            .unwrap_or(false)
-    }
-}

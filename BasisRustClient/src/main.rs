@@ -14,24 +14,17 @@ fn main() -> Result<()> {
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()))
         .init();
     let args = basis_client_core::ClientOptions::parse();
-    let worker_threads = std::env::var("BASIS_CLIENT_TOKIO_WORKERS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or_else(|| num_cpus::get().saturating_sub(1).max(1))
-        .clamp(1, num_cpus::get().max(1));
+    let settings = basis_client_core::EnvSettings::from_env();
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(worker_threads)
+        .worker_threads(settings.tokio_workers())
         .enable_all()
         .thread_name("basis-tokio")
         .build()?;
-    let result = runtime.block_on(async {
-        basis_client_core::run(args, worker_threads, || {
-            let (commands_tx, commands_rx) = tokio::sync::mpsc::unbounded_channel();
-            tokio::spawn(console::console_input(commands_tx));
-            commands_rx
-        })
-        .await
-    });
+    let result = runtime.block_on(settings.run(args, || {
+        let (commands_tx, commands_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(console::console_input(commands_tx));
+        commands_rx
+    }));
     // Tokio's async stdin is backed by a blocking helper. Give normal tasks time to finish,
     // but do not wait forever for that helper when Ctrl+C interrupts the client.
     runtime.shutdown_timeout(Duration::from_secs(1));

@@ -12,44 +12,9 @@ use std::time::Duration;
 use tokio::{sync::Mutex, time};
 use tracing::info;
 
-static WINDOW_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-#[cfg(test)]
-static DIAGNOSTICS_TEST_LOCK: StdMutex<()> = StdMutex::new(());
-
-#[cfg(test)]
-pub(crate) struct WindowActiveTestGuard {
-    _lock: std::sync::MutexGuard<'static, ()>,
-    previous: bool,
-}
-
-#[cfg(test)]
-impl WindowActiveTestGuard {
-    pub(crate) fn new(active: bool) -> Self {
-        let lock = DIAGNOSTICS_TEST_LOCK
-            .lock()
-            .expect("diagnostics test lock poisoned");
-        let previous = WINDOW_ACTIVE.swap(active, Ordering::Relaxed);
-        Self {
-            _lock: lock,
-            previous,
-        }
-    }
-
-    pub(crate) fn set_active(&self, active: bool) {
-        WINDOW_ACTIVE.store(active, Ordering::Relaxed);
-    }
-}
-
-#[cfg(test)]
-impl Drop for WindowActiveTestGuard {
-    fn drop(&mut self) {
-        WINDOW_ACTIVE.store(self.previous, Ordering::Relaxed);
-    }
-}
-
 #[derive(Debug, Default)]
 pub(super) struct VoiceDiagnostics {
+    window_active: Arc<AtomicBool>,
     sent: AtomicU64,
     sent_bytes: AtomicU64,
     send_errors: AtomicU64,
@@ -202,12 +167,9 @@ impl Default for VoiceObserver {
 }
 
 impl VoiceDiagnostics {
-    pub(super) fn enabled() -> bool {
-        std::env::var_os("BASIS_VOICE_DIAGNOSTIC_CSV").is_some()
-    }
-
-    pub(super) fn new(index: usize) -> Self {
+    pub(super) fn new(index: usize, window_active: Arc<AtomicBool>) -> Self {
         Self {
+            window_active,
             own_peer: AtomicU16::new(u16::MAX),
             sequence_peers: StdMutex::new(HashMap::new()),
             observer: (index == 0).then(|| StdMutex::new(VoiceObserver::default())),
@@ -216,7 +178,7 @@ impl VoiceDiagnostics {
     }
 
     pub(super) fn sent(&self, bytes: usize, success: bool) {
-        if WINDOW_ACTIVE.load(Ordering::Relaxed) {
+        if self.window_active.load(Ordering::Relaxed) {
             if success {
                 self.sent.fetch_add(1, Ordering::Relaxed);
                 self.sent_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
@@ -227,7 +189,7 @@ impl VoiceDiagnostics {
     }
 
     pub(super) fn skipped(&self) {
-        if WINDOW_ACTIVE.load(Ordering::Relaxed) {
+        if self.window_active.load(Ordering::Relaxed) {
             self.skipped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -246,7 +208,7 @@ impl VoiceDiagnostics {
         if !matches!(
             channel,
             channels::VOICE | channels::VOICE_LARGE | channels::SHOUT_VOICE
-        ) || !WINDOW_ACTIVE.load(Ordering::Relaxed)
+        ) || !self.window_active.load(Ordering::Relaxed)
         {
             return;
         }
@@ -355,6 +317,7 @@ pub(super) async fn capture_window(
     marker: PathBuf,
     output: PathBuf,
     duration: Duration,
+    window_active: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     while !marker.exists() {
@@ -372,11 +335,11 @@ pub(super) async fn capture_window(
         }
     }
     let started = time::Instant::now();
-    WINDOW_ACTIVE.store(true, Ordering::Relaxed);
+    window_active.store(true, Ordering::Relaxed);
     while started.elapsed() < duration && !shutdown.load(Ordering::Relaxed) {
         time::sleep(Duration::from_millis(20)).await;
     }
-    WINDOW_ACTIVE.store(false, Ordering::Relaxed);
+    window_active.store(false, Ordering::Relaxed);
     let elapsed = started.elapsed();
     // Give receive handlers already in progress a chance to finish their counters.
     time::sleep(Duration::from_millis(50)).await;
@@ -723,17 +686,39 @@ mod tests {
     }
 
     #[test]
+    fn voice_capture_windows_are_shared_with_replacements_but_isolated_between_runs() {
+        let first = Arc::new(AtomicBool::new(false));
+        let second = Arc::new(AtomicBool::new(false));
+        let a = VoiceDiagnostics::new(0, first.clone());
+        let b = VoiceDiagnostics::new(0, second.clone());
+        first.store(true, Ordering::Relaxed);
+        let replacement = VoiceDiagnostics::new(0, first.clone());
+        for peer in [&a, &replacement, &b] {
+            peer.sent(10, true);
+        }
+        assert_eq!(a.sent.load(Ordering::Relaxed), 1);
+        assert_eq!(replacement.sent.load(Ordering::Relaxed), 1);
+        assert_eq!(b.sent.load(Ordering::Relaxed), 0);
+        second.store(true, Ordering::Relaxed);
+        first.store(false, Ordering::Relaxed);
+        a.skipped();
+        b.skipped();
+        assert_eq!(a.skipped.load(Ordering::Relaxed), 0);
+        assert_eq!(b.skipped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn receive_checks_small_large_headers_and_rejects_invalid_frames() {
-        let diagnostics = VoiceDiagnostics::new(0);
+        let window = Arc::new(AtomicBool::new(true));
+        let diagnostics = VoiceDiagnostics::new(0, window.clone());
         diagnostics.own_peer.store(300, Ordering::Relaxed);
-        let window = WindowActiveTestGuard::new(true);
         diagnostics.receive(channels::VOICE, &[7, 1, 0, 0xf8, 0]);
         diagnostics.receive(channels::VOICE_LARGE, &[44, 1, 2, 0, 0xf8, 0]);
         diagnostics.receive(channels::VOICE_LARGE, &[44]);
         diagnostics.receive(channels::VOICE, &[7, 3, 0, 0x18]); // 60 ms is incompatible.
         diagnostics.receive(channels::VOICE, &[7, 4, 0]); // Missing Opus packet.
         diagnostics.receive(channels::AVATAR, &[7, 5, 0, 0xf8]);
-        window.set_active(false);
+        window.store(false, Ordering::Relaxed);
         diagnostics.receive(channels::VOICE, &[7, 6, 0, 0xf8, 0]);
         assert_eq!(diagnostics.received.load(Ordering::Relaxed), 2);
         assert_eq!(diagnostics.received_bytes.load(Ordering::Relaxed), 4);

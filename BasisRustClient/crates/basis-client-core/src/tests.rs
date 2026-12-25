@@ -693,8 +693,10 @@ async fn test_client_with_voice_diagnostics(
         image_network_id: AtomicU16::new(u16::MAX),
         packet_diagnostics: PacketDiagnostics::default(),
         avatar_diagnostics: None,
-        voice_diagnostics: enable_voice_diagnostics
-            .then(|| crate::voice_diagnostics::VoiceDiagnostics::new(index)),
+        disable_sink_filter: false,
+        voice_diagnostics: enable_voice_diagnostics.then(|| {
+            crate::voice_diagnostics::VoiceDiagnostics::new(index, Arc::new(AtomicBool::new(true)))
+        }),
         identity: Identity::random(),
         connection_secret: [13u8; 32],
         connection_public: x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(
@@ -766,9 +768,6 @@ async fn duplicate_start_preserves_active_connection_state() {
 
 #[tokio::test]
 async fn reliable_voice_diagnostics_skip_duplicates_on_direct_merged_and_compact_merged() {
-    use crate::voice_diagnostics::WindowActiveTestGuard;
-
-    let _window = WindowActiveTestGuard::new(true);
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let server_addr = server.local_addr().unwrap();
     let client = test_client_with_voice_diagnostics(0, server_addr, true).await;
@@ -842,9 +841,6 @@ async fn reliable_voice_diagnostics_skip_duplicates_on_direct_merged_and_compact
 
 #[tokio::test]
 async fn reliable_sequenced_acks_latest_once_per_flush_across_direct_and_merged_paths() {
-    use crate::voice_diagnostics::WindowActiveTestGuard;
-
-    let _window = WindowActiveTestGuard::new(true);
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = test_client_with_voice_diagnostics(0, server.local_addr().unwrap(), true).await;
     let channel = DeliveryMethod::channel_id(channels::VOICE, DeliveryMethod::ReliableSequenced);
@@ -998,14 +994,12 @@ async fn shared_receive_rejects_nested_merged_containers() {
 #[tokio::test]
 async fn linux_voice_sink_preserves_standalone_and_merged_voice() {
     use crate::receiver::{shared_receiver_process_compact, shared_receiver_process_merged};
-    use crate::voice_diagnostics::WindowActiveTestGuard;
     use std::os::fd::AsRawFd;
 
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = test_client_with_voice_diagnostics(4, server.local_addr().unwrap(), true).await;
     let addr = ("127.0.0.1", client.socket.local_addr().unwrap().port());
     crate::net::configure_load_sink_socket(&client.socket, true).unwrap();
-    let _window = WindowActiveTestGuard::new(true);
     let bare = [
         PacketProperty::Unreliable as u8,
         channels::VOICE,
@@ -1068,9 +1062,6 @@ async fn linux_voice_sink_preserves_standalone_and_merged_voice() {
 
 #[tokio::test]
 async fn unreliable_voice_repeats_remain_counted() {
-    use crate::voice_diagnostics::WindowActiveTestGuard;
-
-    let _window = WindowActiveTestGuard::new(true);
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let server_addr = server.local_addr().unwrap();
     let client = test_client_with_voice_diagnostics(0, server_addr, true).await;

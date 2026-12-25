@@ -1,7 +1,7 @@
 use crate::config::{
     resolve_relative_to_config, sanitize_voice_distance, sanitize_voice_frame_duration, Config,
 };
-use crate::diagnostics::{client_avatar_diagnostic_window, ClientAvatarDiagnostics};
+use crate::diagnostics::client_avatar_diagnostic_window;
 use crate::observer::AvatarObserver;
 use crate::observer_session::ObserverSession;
 use crate::population::{
@@ -13,14 +13,13 @@ use crate::simulation::{movement_workers, CadenceOptions, SpawnLayout};
 use crate::transport::{ConnectOptions, MaintenanceOptions};
 use crate::voice::{voice_workers, VoiceLibrary};
 use crate::voice_diagnostics;
-use crate::ClientOptions;
+use crate::{ClientOptions, EnvSettings};
 use anyhow::{anyhow, Context, Result};
 use basis_protocol::{
     channels,
     io::NetWriter,
     messages::{BasisSerialize, NetIdMessage},
 };
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,30 +60,46 @@ pub async fn run(
     worker_threads: usize,
     start_console: impl FnOnce() -> mpsc::UnboundedReceiver<ConsoleCommand>,
 ) -> Result<()> {
-    args.validate()?;
-    let image_options = mixed_image_options(&args)?;
-    run_internal(args, worker_threads, start_console, image_options).await
+    run_internal(
+        args,
+        worker_threads,
+        start_console,
+        EnvSettings::from_env(),
+        None,
+    )
+    .await
+}
+
+impl EnvSettings {
+    /// Run on a runtime built with this snapshot's `tokio_workers()` count.
+    pub async fn run(
+        self,
+        args: ClientOptions,
+        start_console: impl FnOnce() -> mpsc::UnboundedReceiver<ConsoleCommand>,
+    ) -> Result<()> {
+        run_internal(args, self.tokio_workers(), start_console, self, None).await
+    }
 }
 
 fn mixed_image_options(
     args: &ClientOptions,
+    config: &Config,
+    settings: &EnvSettings,
 ) -> Result<Option<crate::image_benchmark::ImageBenchmarkOptions>> {
-    let Some(dir) = std::env::var_os("BASIS_MIXED_IMAGE_DIR") else {
+    let Some(dir) = &settings.mixed_image_dir else {
         return Ok(None);
     };
-    let dir = PathBuf::from(dir);
-    let config_path = args.config.clone();
-    let config = Config::load_or_create(&config_path, args.strict_config)?;
     anyhow::ensure!(
         args.clients.unwrap_or(config.client_count) >= 8,
         "mixed image benchmark needs at least eight clients"
     );
     Ok(Some(crate::image_benchmark::ImageBenchmarkOptions {
-        config_path,
-        ip: args.ip.clone().unwrap_or(config.ip),
+        config_path: args.config.clone(),
+        ip: args.ip.clone().unwrap_or_else(|| config.ip.clone()),
         port: args.port.unwrap_or(config.port),
-        image_path: std::env::var_os("BASIS_MIXED_IMAGE_FIXTURE")
-            .map(PathBuf::from)
+        image_path: settings
+            .mixed_image_fixture
+            .clone()
             .unwrap_or_else(|| dir.join("fixture.jpg")),
         output_path: dir.join("image.jsonl"),
         live_start_file: dir.join("observe-start.marker"),
@@ -111,16 +126,24 @@ pub async fn run_image_benchmark(
         no_movement: true,
         ..ClientOptions::default()
     };
-    args.validate()?;
-    run_internal(args, worker_threads, || rx, Some(options)).await
+    run_internal(
+        args,
+        worker_threads,
+        || rx,
+        EnvSettings::from_env(),
+        Some(options),
+    )
+    .await
 }
 
 async fn run_internal(
     args: ClientOptions,
     worker_threads: usize,
     start_console: impl FnOnce() -> mpsc::UnboundedReceiver<ConsoleCommand>,
+    settings: EnvSettings,
     image_options: Option<crate::image_benchmark::ImageBenchmarkOptions>,
 ) -> Result<()> {
+    args.validate()?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let signal_shutdown = shutdown.clone();
     let (signal_ready_tx, signal_ready_rx) = tokio::sync::oneshot::channel();
@@ -150,6 +173,11 @@ async fn run_internal(
     let cadence = CadenceOptions::from(&args);
     let config_path = args.config.clone();
     let mut config = Config::load_or_create(&config_path, args.strict_config)?;
+    let image_options = match image_options {
+        Some(standalone) => Some(standalone),
+        None => mixed_image_options(&args, &config, &settings)?,
+    };
+    config.client_settings = settings.clients;
     config.additional_avatar_bytes = args.additional_avatar_bytes;
     if let Some(enabled) = args.persistence_upload {
         config.persistence_upload_enabled = enabled;
@@ -301,9 +329,7 @@ async fn run_internal(
         );
     }
 
-    let shared_maintenance_enabled = std::env::var("BASIS_CLIENT_SHARED_MAINTENANCE")
-        .map(|value| !matches!(value.as_str(), "0" | "false" | "False" | "FALSE"))
-        .unwrap_or(true);
+    let shared_maintenance_enabled = settings.shared_maintenance;
     let managed_clients = Arc::new(Mutex::new(Vec::with_capacity(config.client_count)));
     let maintenance_refresh = Arc::new(Notify::new());
     let maintenance = MaintenanceOptions {
@@ -361,14 +387,13 @@ async fn run_internal(
     // the Tokio runtime free to complete/retry the small number of failed joins instead of asking
     // it to service hundreds of already-connected per-client receive tasks during the recovery
     // window.
-    let shared_receive_enabled = std::env::var("BASIS_CLIENT_SHARED_RECEIVE")
-        .map(|value| !matches!(value.as_str(), "0" | "false" | "False" | "FALSE"))
-        .unwrap_or(cfg!(target_os = "linux"));
+    let shared_receive_enabled = settings.receive.shared;
     if shared_receive_enabled && !shutdown.load(Ordering::Relaxed) {
         info!("shared client receive enabled");
         tokio::spawn(shared_receive_loop(
             managed_clients.clone(),
             shutdown.clone(),
+            settings.receive,
         ));
     } else if !shared_receive_enabled {
         info!("shared client receive disabled; using per-client receive tasks");
@@ -469,15 +494,15 @@ async fn run_internal(
         ))
     });
     let observer_id_task = config.observer_session.as_ref().and_then(|session| {
-        std::env::var_os("BASIS_AVATAR_DIAGNOSTIC_OBSERVER_FILE").map(|path| {
+        settings.observer_file.map(|path| {
             tokio::spawn(session.clone().publish_id(
                 managed_clients.clone(),
-                PathBuf::from(path),
+                path,
                 shutdown.clone(),
             ))
         })
     });
-    let avatar_diagnostic_task = if ClientAvatarDiagnostics::enabled_from_env() {
+    let avatar_diagnostic_task = if config.client_settings.avatar_diagnostics {
         match (
             config.observe_avatar_start_file.clone(),
             config.observe_avatar_csv.as_ref(),
@@ -502,16 +527,20 @@ async fn run_internal(
         None
     };
     let voice_diagnostic_task = match (
-        std::env::var_os("BASIS_VOICE_DIAGNOSTIC_CSV"),
+        settings.voice_csv,
+        config.client_settings.voice_window.clone(),
         config.observe_avatar_start_file.clone(),
     ) {
-        (Some(output), Some(marker)) => Some(tokio::spawn(voice_diagnostics::capture_window(
-            managed_clients.clone(),
-            marker,
-            PathBuf::from(output),
-            config.observe_avatar_window,
-            shutdown.clone(),
-        ))),
+        (Some(output), Some(window), Some(marker)) => {
+            Some(tokio::spawn(voice_diagnostics::capture_window(
+                managed_clients.clone(),
+                marker,
+                output,
+                config.observe_avatar_window,
+                window,
+                shutdown.clone(),
+            )))
+        }
         _ => None,
     };
     let mut voice_running = false;

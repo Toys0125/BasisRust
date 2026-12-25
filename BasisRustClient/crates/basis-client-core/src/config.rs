@@ -17,6 +17,8 @@ pub(crate) const MAX_UNITY_VOICE_FRAME_DURATION_MS: u64 = 40;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename = "Configuration", rename_all = "PascalCase")]
 pub struct Config {
+    #[serde(skip)]
+    pub(crate) client_settings: crate::environment::ClientSettings,
     pub password: String,
     pub ip: String,
     pub port: u16,
@@ -140,6 +142,7 @@ impl std::fmt::Debug for RawConfig {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            client_settings: Default::default(),
             password: "default_password".to_string(),
             ip: "localhost".to_string(),
             port: 4296,

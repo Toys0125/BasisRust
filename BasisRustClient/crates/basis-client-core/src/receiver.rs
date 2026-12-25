@@ -1,4 +1,5 @@
 use crate::client::BasisClient;
+use crate::environment::ReceiveOptions;
 #[cfg(target_os = "linux")]
 use crate::packet_diagnostics::DropReason;
 #[cfg(target_os = "linux")]
@@ -42,8 +43,6 @@ const SHARED_RECEIVE_BATCH_MAX_PACKETS: usize = 1024;
 #[cfg(target_os = "linux")]
 const SHARED_RECEIVE_BATCH_MAX_BYTES: usize = 1024 * 1024;
 
-#[cfg(target_os = "linux")]
-pub(crate) static SHARED_RECEIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub(crate) struct SharedReceivePacket {
@@ -385,23 +384,12 @@ pub(crate) fn shared_receiver_process_compact<'a>(
 }
 
 #[cfg(target_os = "linux")]
-fn shared_receive_worker_count() -> usize {
-    std::env::var("BASIS_CLIENT_SHARED_RX_WORKERS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(1)
-        .clamp(1, 16)
-}
-
-#[cfg(target_os = "linux")]
 pub(crate) fn run_shared_epoll_receiver(
     registrations: std_mpsc::Receiver<SharedReceiveRegistration>,
     batches: mpsc::Sender<SharedReceiveBatch>,
     shutdown: Arc<AtomicBool>,
+    profile_packet_mix: bool,
 ) {
-    let profile_packet_mix = std::env::var("BASIS_CLIENT_PROFILE_RX_MIX")
-        .map(|value| !matches!(value.as_str(), "0" | "false" | "False" | "FALSE"))
-        .unwrap_or(false);
     let mut packet_mix = [0u64; 32];
     let epoll_fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
     if epoll_fd < 0 {
@@ -681,8 +669,9 @@ pub(crate) fn run_shared_epoll_receiver(
 pub(crate) async fn shared_receive_loop(
     clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
     shutdown: Arc<AtomicBool>,
+    options: ReceiveOptions,
 ) {
-    let worker_count = shared_receive_worker_count();
+    let worker_count = options.workers;
     let (batch_tx, batch_rx) = mpsc::channel::<SharedReceiveBatch>(SHARED_RECEIVE_BATCH_CAPACITY);
     let mut registration_txs = Vec::with_capacity(worker_count);
     for worker in 0..worker_count {
@@ -692,7 +681,12 @@ pub(crate) async fn shared_receive_loop(
         if let Err(err) = std::thread::Builder::new()
             .name(format!("basis-shared-rx-{worker}"))
             .spawn(move || {
-                run_shared_epoll_receiver(registration_rx, worker_batch_tx, thread_shutdown)
+                run_shared_epoll_receiver(
+                    registration_rx,
+                    worker_batch_tx,
+                    thread_shutdown,
+                    options.profile_packet_mix,
+                )
             })
         {
             warn!(
@@ -708,7 +702,6 @@ pub(crate) async fn shared_receive_loop(
         return;
     }
 
-    SHARED_RECEIVE_ACTIVE.store(true, Ordering::Release);
     coordinate_shared_receive(clients, shutdown, registration_txs, batch_rx).await;
 }
 
@@ -862,7 +855,7 @@ mod shared_handoff_tests {
         drop(registrations);
         let thread_shutdown = Arc::clone(&shutdown);
         let worker = tokio::task::spawn_blocking(move || {
-            run_shared_epoll_receiver(queued, send_batch, thread_shutdown)
+            run_shared_epoll_receiver(queued, send_batch, thread_shutdown, false)
         });
         time::timeout(Duration::from_secs(2), dedicated)
             .await
@@ -906,8 +899,9 @@ mod shared_handoff_tests {
         let (send, mut batches) = mpsc::channel(2);
         let shutdown = Arc::new(AtomicBool::new(false));
         let end = shutdown.clone();
-        let worker =
-            tokio::task::spawn_blocking(move || run_shared_epoll_receiver(requests, send, end));
+        let worker = tokio::task::spawn_blocking(move || {
+            run_shared_epoll_receiver(requests, send, end, false)
+        });
         let mut got = Vec::new();
         let result = time::timeout(Duration::from_secs(2), async {
             while got.len() < count {
@@ -998,6 +992,7 @@ mod shared_handoff_tests {
 pub(crate) async fn shared_receive_loop(
     _clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
     _shutdown: Arc<AtomicBool>,
+    _options: ReceiveOptions,
 ) {
 }
 

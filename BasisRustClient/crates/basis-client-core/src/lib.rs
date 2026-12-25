@@ -5,6 +5,7 @@ mod avatar;
 mod client;
 mod config;
 mod diagnostics;
+mod environment;
 mod identity;
 mod image_benchmark;
 mod net;
@@ -29,6 +30,7 @@ mod wire;
 mod tests;
 
 pub use config::Config;
+pub use environment::EnvSettings;
 pub use image_benchmark::ImageBenchmarkOptions;
 pub use options::ClientOptions;
 pub use runtime::run_image_benchmark;

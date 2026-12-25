@@ -2,21 +2,6 @@ use crate::observer_session::ObserverSession;
 use crate::packet_diagnostics::{DropReason, PacketDiagnostics};
 pub(crate) const OBSERVER_CANDIDATE_COUNT: usize = 3;
 
-fn legacy_fallback_enabled() -> bool {
-    // Version rejections are unauthenticated LiteNetLib control traffic. Hosts
-    // requiring the stronger v56 login can pin it by disabling legacy fallback.
-    match std::env::var("BASIS_CLIENT_DISABLE_V55_FALLBACK") {
-        Ok(value) => value != "1" && !value.eq_ignore_ascii_case("true"),
-        Err(_) => true,
-    }
-}
-
-fn load_sink_filter_enabled() -> bool {
-    match std::env::var("BASIS_CLIENT_LOAD_SINK_FILTER") {
-        Ok(value) => value != "0" && !value.eq_ignore_ascii_case("false"),
-        Err(_) => true,
-    }
-}
 use crate::avatar::{
     parse_server_avatar_metadata, shared_receive_handoff_ready, PoseState, ServerAvatarMetadata,
 };
@@ -110,6 +95,7 @@ pub(crate) struct BasisClient {
     pub(crate) packet_diagnostics: PacketDiagnostics,
     pub(crate) avatar_diagnostics: Option<Arc<ClientAvatarDiagnostics>>,
     pub(crate) voice_diagnostics: Option<crate::voice_diagnostics::VoiceDiagnostics>,
+    pub(crate) disable_sink_filter: bool,
     pub(crate) identity: Identity,
     pub(crate) connection_secret: [u8; 32],
     pub(crate) connection_public: [u8; 32],
@@ -242,10 +228,14 @@ impl BasisClient {
                 .cloned(),
             image_network_id: AtomicU16::new(u16::MAX),
             packet_diagnostics: PacketDiagnostics::default(),
-            avatar_diagnostics: ClientAvatarDiagnostics::enabled_from_env()
+            avatar_diagnostics: config
+                .client_settings
+                .avatar_diagnostics
                 .then(|| Arc::new(ClientAvatarDiagnostics::default())),
-            voice_diagnostics: crate::voice_diagnostics::VoiceDiagnostics::enabled()
-                .then(|| crate::voice_diagnostics::VoiceDiagnostics::new(index)),
+            voice_diagnostics: config.client_settings.voice_window.as_ref().map(|window| {
+                crate::voice_diagnostics::VoiceDiagnostics::new(index, window.clone())
+            }),
+            disable_sink_filter: config.client_settings.disable_sink_filter,
             identity,
             connection_secret,
             connection_public,
@@ -268,7 +258,7 @@ impl BasisClient {
         shared_maintenance_enabled: bool,
     ) -> Result<()> {
         let payload = build_connection_payload(config, ready, &self.connection_public)?;
-        let legacy_payload = if legacy_fallback_enabled() {
+        let legacy_payload = if !config.client_settings.disable_v55_fallback {
             Some(build_connection_payload_for_version(
                 config,
                 ready,
@@ -660,7 +650,7 @@ impl BasisClient {
                 if self.index != 0
                     && self.avatar_observer.is_none()
                     && self.image_benchmark.is_none()
-                    && load_sink_filter_enabled()
+                    && !self.disable_sink_filter
                 {
                     if let Err(err) =
                         configure_load_sink_socket(&self.socket, self.voice_diagnostics.is_some())
