@@ -105,8 +105,9 @@ class PromotionTests(unittest.TestCase):
     def test_macos_retention_is_matched_across_server_stages(self):
         for target in ['aarch64-apple-darwin', 'x86_64-unknown-linux-gnu',
                        'x86_64-pc-windows-msvc']:
-            flags = generation_flags(target, Path('/tmp/fresh-profiles'))
-            self.assertIn('-Cprofile-generate=/tmp/fresh-profiles', flags)
+            profiles = Path('/tmp/fresh-profiles')
+            flags = generation_flags(target, profiles)
+            self.assertIn(f'-Cprofile-generate={profiles}', flags)
             self.assertEqual('-Clink-dead-code=yes' in flags, target == 'aarch64-apple-darwin')
             self.assertTrue(flags.startswith(server_flags(target)))
             self.assertEqual('-Clink-dead-code=yes' in server_flags(target), target == 'aarch64-apple-darwin')

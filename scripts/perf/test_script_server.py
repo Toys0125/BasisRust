@@ -1,14 +1,43 @@
 """Focused checks for shared script benchmark server launch helpers."""
 
+import argparse
 import pathlib
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
 import script_server
+from avatar_benchmark import mixed_client_options, population_matches, server_population
 
 
 FIXTURE = pathlib.Path(__file__).resolve().parents[2] / "docs/performance/fixtures/avatar-1500-server.xml"
+
+
+class ReadinessTests(unittest.TestCase):
+    def test_csharp_requires_exact_visitors_and_authenticated_client_indices(self):
+        log = '\n'.join(['client 0 connected as remote peer 5',
+                         'client 1 connected as remote peer 6',
+                         'client 1 connected as remote peer 6'])
+        counts = server_population({'visitors': 2}, 'csharp', client_log=log)
+        self.assertIsNone(counts['active_states'])
+        self.assertTrue(population_matches(counts, 'csharp', 2))
+        for visitors, altered in ((3, log), (2, log.replace('client 0', 'client 2')), (True, log)):
+            self.assertFalse(population_matches(server_population({'visitors': visitors}, 'csharp', client_log=altered), 'csharp', 2))
+        self.assertFalse(population_matches(server_population({'visitors': 2}, 'csharp'), 'csharp', 2))
+
+    def test_rust_still_requires_avatar_state_count(self):
+        counts = server_population({'players_online': 2}, 'rust', 'active_states=1\nactive_states=2')
+        self.assertTrue(population_matches(counts, 'rust', 2))
+        self.assertFalse(population_matches(server_population({'players_online': 2}, 'rust'), 'rust', 2))
+
+    def test_mixed_flags_preserve_workload_and_shared_marker(self):
+        args = argparse.Namespace(additional_avatar_bytes=128, scene_data_bytes=128,
+                                  scene_data_interval_ms=50, scene_data_reliable=False)
+        path = pathlib.Path('/capture')
+        flags = mixed_client_options(args, path, path / 'observe-start.marker')
+        self.assertEqual(flags, ['--additional-avatar-bytes', '128', '--scene-data-bytes', '128',
+            '--scene-data-interval-ms', '50', '--observe-scene-csv', str(path / 'scene.csv'),
+            '--scene-start-file', str(path / 'observe-start.marker')])
 
 
 class ScriptServerTests(unittest.TestCase):

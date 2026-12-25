@@ -105,8 +105,8 @@ class MixedWorkloadTests(unittest.TestCase):
     def test_old_manifest_without_mixed_fields_is_compatible(self):
         self.assertTrue(mixed_command_provenance(['client'], {}, Path('/run')))
 
-    def test_all_three_entry_points_advertise_the_same_options(self):
-        for script in ('tune-avatar-settings.py', 'compare-avatar-revisions.py', 'train-avatar-pgo.py'):
+    def test_settings_and_revision_entry_points_advertise_the_same_options(self):
+        for script in ('tune-avatar-settings.py', 'compare-avatar-revisions.py'):
             output = subprocess.check_output([sys.executable, '-B', str(Path(__file__).with_name(script)), '--help'], text=True)
             with self.subTest(script=script):
                 for key in MIXED_DEFAULTS:

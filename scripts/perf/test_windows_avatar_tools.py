@@ -1,7 +1,7 @@
 """Check comparison identity and Windows ownership using isolated local children.
 
 Run with `python -B scripts/perf/test_windows_avatar_tools.py`.
-Fixtures are retained in a new ignored captures directory for each invocation.
+Each test cleans up its own temporary fixtures.
 """
 import ctypes
 import json
@@ -12,16 +12,20 @@ import subprocess
 import sys
 import time
 import unittest
-import uuid
+import tempfile
 
 from windows_process_job import WindowsProcessJob
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-CAPTURE = ROOT/'captures'/('avatar-tools-tests-'+uuid.uuid4().hex)
-CAPTURE.mkdir(parents=True)
+
+class TemporaryFixture(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = pathlib.Path(temporary.name)
 
 
-class ComparisonTests(unittest.TestCase):
+class ComparisonTests(TemporaryFixture):
     def compare(self, identical=False):
         """Exercise default labels with eight synthetic validated run summaries."""
         metadata = {
@@ -56,7 +60,7 @@ class ComparisonTests(unittest.TestCase):
                          'metadata':dict(metadata, server_binary_sha256=server_hash,
                                          started_unix_seconds=index*120,
                                          finished_unix_seconds=index*120+105)})
-        directory = CAPTURE/('identical' if identical else 'distinct')
+        directory = self.directory/('identical' if identical else 'distinct')
         directory.mkdir()
         manifest = {'runs':[{'name':run['name']} for run in runs]}
         for run in runs:
@@ -81,12 +85,7 @@ class ComparisonTests(unittest.TestCase):
 
 
 @unittest.skipUnless(os.name == 'nt','Windows Job Objects require Windows')
-class ProcessOwnershipTests(unittest.TestCase):
-    def setUp(self):
-        """Use a fresh retained fixture directory for each owned-process test."""
-        self.directory = CAPTURE/self._testMethodName
-        self.directory.mkdir()
-
+class ProcessOwnershipTests(TemporaryFixture):
     def wait_for(self,path):
         """Wait a bounded time for this fixture's readiness signal."""
         deadline = time.monotonic()+15
@@ -178,5 +177,4 @@ class ProcessOwnershipTests(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    print('Retained test fixtures:',CAPTURE,flush=True)
     unittest.main(verbosity=2)
