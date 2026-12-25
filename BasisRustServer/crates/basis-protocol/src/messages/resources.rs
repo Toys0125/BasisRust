@@ -248,19 +248,10 @@ impl BasisSerialize for ServerLibraryMessage {
 
 impl BasisDeserialize for ServerLibraryMessage {
     fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
-        let count = reader.get_u16()? as usize;
-        // One mode byte plus two empty-string prefixes is the smallest item.
-        if count > reader.remaining() / 5 {
-            return Err(crate::io::NetReadError::Underflow {
-                needed: count.saturating_mul(5),
-                remaining: reader.remaining(),
-            });
-        }
-        let mut items = Vec::with_capacity(count);
-        for _ in 0..count {
-            items.push(ServerLibraryItem::deserialize(reader)?);
-        }
-        Ok(Self { items })
+        // One mode byte and two empty string prefixes.
+        Ok(Self {
+            items: reader.get_vec_u16(5, ServerLibraryItem::deserialize)?,
+        })
     }
 }
 

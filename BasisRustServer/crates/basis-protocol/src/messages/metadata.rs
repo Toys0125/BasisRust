@@ -1,6 +1,8 @@
-use super::BasisSerialize;
-use super::{compression::decompress_deflate_bounded, ClientMetaDataMessage};
-use crate::io::{NetWriter, WriteResult};
+use super::{
+    compression::decompress_deflate_bounded, BasisDeserialize, BasisSerialize,
+    ClientMetaDataMessage,
+};
+use crate::io::{NetReadError, NetReader, NetWriter, Result as ReadResult, WriteResult};
 use crate::permissions;
 use flate2::{write::DeflateEncoder, Compression};
 use std::io::Write;
@@ -39,6 +41,44 @@ impl BasisSerialize for ServerMetaDataMessage {
         writer.put_i32(self.image_share_egress_megabits_per_second);
         writer.put_f32(self.image_pickup_range_meters);
         Ok(())
+    }
+}
+
+impl BasisDeserialize for ServerMetaDataMessage {
+    fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
+        let client_meta_data_message = ClientMetaDataMessage::deserialize(reader)?;
+        let sync_interval = reader.get_i32()?;
+        let base_multiplier = reader.get_i32()?;
+        let increase_rate = reader.get_f32()?;
+        let slowest_send_rate = reader.get_f32()?;
+        let peer_limit = reader.get_i32()?;
+        let (allowed_permissions, denied_permissions) = read_permissions(reader)?;
+        let uplink_delta_enabled = reader.get_bool()?;
+        // Legacy metadata can end after delta negotiation. An extension, when
+        // present, must contain the entire scalar before the next one starts.
+        let image_share_egress_megabits_per_second = if reader.remaining() == 0 {
+            0
+        } else {
+            reader.get_i32()?
+        };
+        let image_pickup_range_meters = if reader.remaining() == 0 {
+            0.0
+        } else {
+            reader.get_f32()?
+        };
+        Ok(Self {
+            client_meta_data_message,
+            sync_interval,
+            base_multiplier,
+            increase_rate,
+            slowest_send_rate,
+            peer_limit,
+            allowed_permissions,
+            denied_permissions,
+            uplink_delta_enabled,
+            image_share_egress_megabits_per_second,
+            image_pickup_range_meters,
+        })
     }
 }
 
@@ -104,6 +144,35 @@ fn permission_wire_index(node: &str) -> Option<usize> {
         .position(|known| known.eq_ignore_ascii_case(node))
 }
 
+fn read_permissions(reader: &mut NetReader<'_>) -> ReadResult<(Vec<String>, Vec<String>)> {
+    let bits = reader.get_bytes_with_length()?;
+    let enabled = |index: usize| {
+        bits.get(index / 8)
+            .is_some_and(|b| b & (1 << (index % 8)) != 0)
+    };
+    let mut allowed = Vec::new();
+    let mut denied = Vec::new();
+    // The wire carries effective grants only. Under a wildcard, missing
+    // grants must remain explicit denies when the message is re-encoded.
+    let wildcard = enabled(0);
+    for (index, &node) in PERMISSION_WIRE_NODES.iter().enumerate() {
+        if wildcard && !enabled(index) {
+            denied.push(node.to_owned());
+        } else if enabled(index) && (!wildcard || index == 0) {
+            allowed.push(node.to_owned());
+        }
+    }
+    let count = usize::from(reader.get_u16()?);
+    if count != 0 {
+        let extras = decompress_permission_extras(reader.get_bytes_with_length()?, count);
+        if extras.len() != count {
+            return Err(NetReadError::InvalidData("permission extras"));
+        }
+        allowed.extend(extras);
+    }
+    Ok((allowed, denied))
+}
+
 fn compress_permission_extras(extras: &[String]) -> Vec<u8> {
     let raw = extras.join("\0").into_bytes();
     let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
@@ -141,6 +210,7 @@ pub fn decompress_permission_extras(data: &[u8], expected_count: usize) -> Vec<S
     };
     let extras: Vec<String> = String::from_utf8_lossy(&raw)
         .split('\0')
+        .take(expected_count.saturating_add(1))
         .map(str::to_string)
         .collect();
     if extras.len() != expected_count {

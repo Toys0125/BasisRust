@@ -1,5 +1,88 @@
 use super::*;
-use crate::{messages::BasisDeserialize, NetReader};
+
+// A raw compact ID, a LiteNetLib display name, WindowsPlayer, avatar timing,
+// four permission bytes (prop load and announce), one raw extra and delta on.
+const LEGACY_METADATA: &[u8] = &[
+    0, 2, 0, b'x', 2, 0, b'y', 1, 20, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x3f, 0, 0, 0, 0x40, 128, 0, 0,
+    0, 4, 0, 16, 0, 0, 1, 1, 0, 4, 0, 0, b'a', b'b', b'c', 1,
+];
+
+#[test]
+fn metadata_decodes_legacy_and_extended_wire_vectors() {
+    let mut legacy = NetReader::new(LEGACY_METADATA);
+    let mut expected = ServerMetaDataMessage::deserialize(&mut legacy).unwrap();
+    assert_eq!(legacy.remaining(), 0);
+    assert_eq!(expected.client_meta_data_message.player_uuid, "x");
+    assert_eq!(expected.client_meta_data_message.player_display_name, "y");
+    assert_eq!(
+        expected.client_meta_data_message.player_platform,
+        "WindowsPlayer"
+    );
+    assert_eq!(
+        (
+            expected.sync_interval,
+            expected.base_multiplier,
+            expected.peer_limit
+        ),
+        (20, 1, 128)
+    );
+    assert_eq!(
+        (expected.increase_rate, expected.slowest_send_rate),
+        (0.5, 2.0)
+    );
+    assert_eq!(
+        expected.allowed_permissions,
+        [
+            permissions::nodes::RESOURCE_LOAD_PROP,
+            permissions::nodes::MODERATION_ANNOUNCE,
+            "abc"
+        ]
+    );
+    assert!(expected.denied_permissions.is_empty());
+    assert!(expected.uplink_delta_enabled);
+    assert_eq!(expected.image_share_egress_megabits_per_second, 0);
+    assert_eq!(expected.image_pickup_range_meters, 0.0);
+
+    let mut bytes = LEGACY_METADATA.to_vec();
+    bytes.extend_from_slice(&[200, 0, 0, 0, 0, 0, 0x20, 0x40]);
+    expected.image_share_egress_megabits_per_second = 200;
+    expected.image_pickup_range_meters = 2.5;
+    let mut writer = NetWriter::new();
+    expected.serialize(&mut writer).unwrap();
+    assert_eq!(writer.as_slice(), bytes);
+    let mut reader = NetReader::new(&bytes);
+    assert_eq!(
+        ServerMetaDataMessage::deserialize(&mut reader).unwrap(),
+        expected
+    );
+    assert_eq!(reader.remaining(), 0);
+    for len in 0..bytes.len() {
+        let decoded = ServerMetaDataMessage::deserialize(&mut NetReader::new(&bytes[..len]));
+        assert_eq!(
+            decoded.is_ok(),
+            len == LEGACY_METADATA.len() || len == LEGACY_METADATA.len() + 4,
+            "len={len}"
+        );
+    }
+}
+
+#[test]
+fn metadata_preserves_wildcard_exceptions_and_compressed_extras() {
+    let mut message =
+        ServerMetaDataMessage::deserialize(&mut NetReader::new(LEGACY_METADATA)).unwrap();
+    message.allowed_permissions = vec!["*".into(), "extension.permission.".repeat(50)];
+    message.denied_permissions = vec![permissions::nodes::RESOURCE_LOAD_PROP.into()];
+    let mut writer = NetWriter::new();
+    message.serialize(&mut writer).unwrap();
+    let mut reader = NetReader::new(writer.as_slice());
+    let decoded = ServerMetaDataMessage::deserialize(&mut reader).unwrap();
+    assert_eq!(decoded, message);
+    assert_eq!(reader.remaining(), 0);
+
+    let mut damaged = LEGACY_METADATA.to_vec();
+    damaged[34] = 2; // one extra in the body, two declared
+    assert!(ServerMetaDataMessage::deserialize(&mut NetReader::new(&damaged)).is_err());
+}
 
 #[test]
 fn permission_extras_round_trip_and_enforce_count_and_size() {

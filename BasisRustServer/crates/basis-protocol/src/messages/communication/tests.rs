@@ -1,6 +1,51 @@
 use super::*;
 
 #[test]
+fn voice_recipient_wire_vectors_use_u16_ids_in_both_count_formats() {
+    let message = VoiceReceiversMessage {
+        users: vec![7, 300],
+    };
+    for (large, expected) in [
+        (false, &[2, 7, 0, 44, 1][..]),
+        (true, &[2, 0, 7, 0, 44, 1][..]),
+    ] {
+        let mut writer = NetWriter::new();
+        message.serialize(&mut writer, large).unwrap();
+        assert_eq!(writer.as_slice(), expected);
+        let mut reader = NetReader::new(expected);
+        assert_eq!(
+            VoiceReceiversMessage::deserialize(&mut reader, large).unwrap(),
+            message
+        );
+        assert_eq!(reader.remaining(), 0);
+        for len in 0..expected.len() {
+            assert!(VoiceReceiversMessage::deserialize(
+                &mut NetReader::new(&expected[..len]),
+                large
+            )
+            .is_err());
+        }
+    }
+}
+
+#[test]
+fn voice_recipient_counts_keep_the_existing_client_caps_without_wrapping() {
+    let users: Vec<u16> = (0..=u16::MAX).collect();
+    for (large, limit) in [(false, usize::from(u8::MAX)), (true, usize::from(u16::MAX))] {
+        let mut writer = NetWriter::new();
+        VoiceReceiversMessage::serialize_borrowed(&mut writer, &users, large).unwrap();
+        let mut reader = NetReader::new(writer.as_slice());
+        assert_eq!(
+            VoiceReceiversMessage::deserialize(&mut reader, large)
+                .unwrap()
+                .users,
+            &users[..limit]
+        );
+        assert_eq!(reader.remaining(), 0);
+    }
+}
+
+#[test]
 fn chat_uses_payload_length_not_basis_string() {
     let chat = ChatMessage {
         payload: b"hello".to_vec(),

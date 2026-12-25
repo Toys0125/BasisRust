@@ -22,6 +22,7 @@ mod net_id;
 mod p2p;
 mod ready;
 mod registry;
+mod rejection;
 mod resources;
 mod scene;
 
@@ -57,6 +58,7 @@ pub use ready::{ReadyMessage, ServerReadyBatchMessage, ServerReadyMessage};
 pub use registry::{
     core_message_supply, BasisMessageDescriptor, BasisMessageSubscribe, BasisMessageSupply,
 };
+pub use rejection::StructuredRejection;
 pub use resources::{
     LocalLoadResource, ModifyResource, PreloadReadyMessage, ResourceManagementMessage,
     ServerLibraryItem, ServerLibraryMessage, SpawnPreloadedMessage, UnloadResource,

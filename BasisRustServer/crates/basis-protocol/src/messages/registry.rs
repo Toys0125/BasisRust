@@ -50,20 +50,10 @@ impl BasisSerialize for BasisMessageSupply {
 
 impl BasisDeserialize for BasisMessageSupply {
     fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
-        let count = reader.get_u16()? as usize;
-        // Each descriptor needs five fixed bytes and an empty string prefix.
-        // Reject impossible counts before reserving memory.
-        if count > reader.remaining() / 7 {
-            return Err(crate::io::NetReadError::Underflow {
-                needed: count.saturating_mul(7),
-                remaining: reader.remaining(),
-            });
-        }
-        let mut descriptors = Vec::with_capacity(count);
-        for _ in 0..count {
-            descriptors.push(BasisMessageDescriptor::deserialize(reader)?);
-        }
-        Ok(Self { descriptors })
+        // Five fixed bytes and an empty string prefix.
+        Ok(Self {
+            descriptors: reader.get_vec_u16(7, BasisMessageDescriptor::deserialize)?,
+        })
     }
 }
 
@@ -84,18 +74,9 @@ impl BasisSerialize for BasisMessageSubscribe {
 
 impl BasisDeserialize for BasisMessageSubscribe {
     fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
-        let count = reader.get_u16()? as usize;
-        if count.saturating_mul(2) > reader.remaining() {
-            return Err(crate::io::NetReadError::Underflow {
-                needed: count.saturating_mul(2),
-                remaining: reader.remaining(),
-            });
-        }
-        let mut ids = Vec::with_capacity(count);
-        for _ in 0..count {
-            ids.push(reader.get_u16()?);
-        }
-        Ok(Self { ids })
+        Ok(Self {
+            ids: reader.get_vec_u16(2, NetReader::get_u16)?,
+        })
     }
 }
 

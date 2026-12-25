@@ -23,17 +23,7 @@ impl BasisSerialize for SceneDataMessage {
 impl BasisDeserialize for SceneDataMessage {
     fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
         let message_index = reader.get_u16()?;
-        let count = reader.get_u16()? as usize;
-        if count > reader.remaining() / 2 {
-            return Err(crate::io::NetReadError::Underflow {
-                needed: count.saturating_mul(2),
-                remaining: reader.remaining(),
-            });
-        }
-        let mut recipients = Vec::with_capacity(count);
-        for _ in 0..count {
-            recipients.push(reader.get_u16()?);
-        }
+        let recipients = reader.get_vec_u16(2, NetReader::get_u16)?;
         Ok(Self {
             message_index,
             recipients,

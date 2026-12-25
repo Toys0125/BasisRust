@@ -86,6 +86,15 @@ impl BasisSerialize for ServerUniqueIdMessages {
     }
 }
 
+impl BasisDeserialize for ServerUniqueIdMessages {
+    fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
+        // Every assignment has a string prefix followed by a u16 ID.
+        Ok(Self {
+            messages: reader.get_vec_u16(4, ServerNetIdMessage::deserialize)?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnershipTransferMessage {
     pub player_id: u16,

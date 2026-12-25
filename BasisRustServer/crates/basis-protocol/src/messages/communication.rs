@@ -112,22 +112,41 @@ pub struct VoiceReceiversMessage {
 }
 
 impl VoiceReceiversMessage {
-    pub fn deserialize(reader: &mut NetReader<'_>, large_count: bool) -> ReadResult<Self> {
-        let count = if large_count {
-            reader.get_u16()? as usize
+    pub fn serialize(&self, writer: &mut NetWriter, large_count: bool) -> WriteResult<()> {
+        Self::serialize_borrowed(writer, &self.users, large_count)
+    }
+
+    /// The small and large channels differ only in the width of the count.
+    /// Preserve the client's cap at the largest count representable by the channel.
+    pub fn serialize_borrowed(
+        writer: &mut NetWriter,
+        users: &[u16],
+        large_count: bool,
+    ) -> WriteResult<()> {
+        let max = if large_count {
+            u16::MAX as usize
         } else {
-            reader.get_u8()? as usize
+            u8::MAX as usize
         };
-        if count > reader.remaining() / 2 {
-            return Err(crate::io::NetReadError::Underflow {
-                needed: count.saturating_mul(2),
-                remaining: reader.remaining(),
-            });
+        let users = &users[..users.len().min(max)];
+        if large_count {
+            writer.put_u16_count(users.len())?;
+        } else {
+            writer.put_u8(users.len() as u8);
         }
-        let mut users = Vec::with_capacity(count);
-        for _ in 0..count {
-            users.push(reader.get_u16()?);
+        for &user in users {
+            writer.put_u16(user);
         }
+        Ok(())
+    }
+
+    pub fn deserialize(reader: &mut NetReader<'_>, large_count: bool) -> ReadResult<Self> {
+        let users = if large_count {
+            reader.get_vec_u16(2, NetReader::get_u16)?
+        } else {
+            let count = usize::from(reader.get_u8()?);
+            reader.get_vec(count, 2, NetReader::get_u16)?
+        };
         Ok(Self { users })
     }
 }
