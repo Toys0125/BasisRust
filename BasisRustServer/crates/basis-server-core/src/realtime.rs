@@ -133,7 +133,7 @@ impl AvatarPending {
 struct VoiceGroup {
     peer: PeerId,
     session: PeerSession,
-    shout: bool,
+    channel: u8,
     voice_recipients: Option<Arc<Vec<PeerSession>>>,
     targets: Vec<Vec<PeerId>>,
     frames: Vec<(u8, Bytes, Instant)>,
@@ -167,7 +167,7 @@ impl SendLane {
     }
 }
 
-fn voice_allowed(state: &ServerState, peer: PeerId, shout: bool) -> bool {
+pub(super) fn voice_allowed(state: &ServerState, peer: PeerId, shout: bool) -> bool {
     state.authenticated_peers.contains_key(&peer)
         && !admin_runtime::is_voice_muted(state, peer)
         && (!shout || state.admin_runtime.is_announcing(peer))
@@ -179,9 +179,26 @@ fn voice_allowed(state: &ServerState, peer: PeerId, shout: bool) -> bool {
             ))
 }
 
-fn should_relay_voice_to_recipient(shout: bool, is_offloaded: impl FnOnce() -> bool) -> bool {
-    // P2P carries spatial voice; upstream announce voice is a non-spatial broadcast relayed to all.
-    shout || !is_offloaded()
+fn voice_sender_is_current(
+    state: &ServerState,
+    peer: PeerId,
+    session: &PeerSession,
+    shout: bool,
+) -> bool {
+    state.transport.is_current_session(session) && voice_allowed(state, peer, shout)
+}
+
+fn same_recipients(
+    captured: Option<&Arc<Vec<PeerSession>>>,
+    current: Option<&Arc<Vec<PeerSession>>>,
+) -> bool {
+    captured
+        .zip(current)
+        .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+}
+
+fn dense_voice_enabled(transport: &TransportHandle) -> bool {
+    cfg!(target_os = "linux") && transport.compact_merge_send()
 }
 
 #[cfg(test)]
@@ -460,22 +477,26 @@ fn voice_loop(state: &ServerState, inbox: &VoiceInbox, lanes: &[Arc<SendLane>]) 
                 .collect::<HashMap<_, _>>()
         };
         for (peer, inputs) in inputs {
-            // Ordinary and announcement traffic share sequence order within each kind.
+            // VoiceInbox clears old frames on a connection change. Validate the
+            // sender once per kind and compare each capture to the same snapshot.
             for shout in [false, true] {
-                if !voice_allowed(state, peer, shout) {
+                if !voice_sender_is_current(state, peer, &inputs[0].session, shout) {
                     continue;
                 }
-                let configured = state.voice_recipient_sessions.get(&peer).map(|p| p.clone());
+                let configured = if shout {
+                    None
+                } else {
+                    state.voice_recipient_sessions.get(&peer).map(|p| p.clone())
+                };
                 let selected = inputs
                     .iter()
                     .filter(|i| {
                         (i.channel == channels::SHOUT_VOICE) == shout
-                            && state.transport.is_current_session(&i.session)
                             && (shout
-                                || i.voice_recipients
-                                    .as_ref()
-                                    .zip(configured.as_ref())
-                                    .is_some_and(|(input, current)| Arc::ptr_eq(input, current)))
+                                || same_recipients(
+                                    i.voice_recipients.as_ref(),
+                                    configured.as_ref(),
+                                ))
                     })
                     .collect::<Vec<_>>();
                 let Some(first) = selected.first() else {
@@ -534,14 +555,14 @@ fn voice_loop(state: &ServerState, inbox: &VoiceInbox, lanes: &[Arc<SendLane>]) 
                 groups.push(VoiceGroup {
                     peer,
                     session: first.session.clone(),
-                    shout,
-                    voice_recipients: first.voice_recipients.clone(),
+                    channel,
+                    voice_recipients: configured,
                     targets,
                     frames,
                 });
             }
         }
-        let interval = if cfg!(target_os = "linux") && state.transport.compact_merge_send() {
+        let interval = if dense_voice_enabled(&state.transport) {
             voice_batch_interval(deliveries, sessions.len())
         } else {
             VOICE_BATCH_INTERVAL
@@ -658,15 +679,12 @@ fn send_loop(state: &ServerState, transport: &TransportHandle, lane: &SendLane, 
                 if expired == group.frames.len() {
                     continue;
                 }
-                if !state.transport.is_current_session(&group.session)
-                    || !voice_allowed(state, group.peer, group.shout)
-                    || (!group.shout
-                        && !state.voice_recipient_sessions.get(&group.peer).is_some_and(
-                            |current| {
-                                group.voice_recipients.as_ref().is_some_and(|configured| {
-                                    Arc::ptr_eq(configured, current.value())
-                                })
-                            },
+                let shout = group.channel == channels::SHOUT_VOICE;
+                if !voice_sender_is_current(state, group.peer, &group.session, shout)
+                    || (!shout
+                        && !same_recipients(
+                            group.voice_recipients.as_ref(),
+                            state.voice_recipient_sessions.get(&group.peer).as_deref(),
                         ))
                 {
                     continue;
@@ -678,7 +696,7 @@ fn send_loop(state: &ServerState, transport: &TransportHandle, lane: &SendLane, 
                     }
                 }
                 for recipient in &group.targets[index] {
-                    if !should_relay_voice_to_recipient(group.shout, || {
+                    if !should_relay(group.channel, || {
                         state.p2p_broker.is_offloaded(group.peer, *recipient)
                     }) {
                         continue;
@@ -723,9 +741,8 @@ fn send_loop(state: &ServerState, transport: &TransportHandle, lane: &SendLane, 
         }
         // Let compact sends pack a full room of small speech frames without
         // splitting at 32. Keep short turns for large payloads and legacy sends.
-        let turn = if cfg!(target_os = "linux")
-            && frame_refs.len() > VOICE_SEND_QUANTUM
-            && transport.compact_merge_send()
+        let turn = if frame_refs.len() > VOICE_SEND_QUANTUM
+            && dense_voice_enabled(transport)
             && frame_refs.iter().all(|frame| frame.1.len() <= 255)
         {
             DENSE_VOICE_SEND_QUANTUM
@@ -1094,8 +1111,11 @@ mod tests {
 
     #[test]
     fn offloaded_pair_keeps_spatial_voice_off_relay_but_relays_shout() {
-        assert!(!should_relay_voice_to_recipient(false, || true));
-        assert!(should_relay_voice_to_recipient(true, || panic!(
+        for channel in [channels::VOICE, channels::VOICE_LARGE, channels::AVATAR] {
+            assert!(!should_relay(channel, || true));
+            assert!(should_relay(channel, || false));
+        }
+        assert!(should_relay(channels::SHOUT_VOICE, || panic!(
             "shout must skip P2P lookup"
         )));
     }

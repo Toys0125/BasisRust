@@ -1209,7 +1209,7 @@ impl ServerState {
                 continue;
             }
             if let Some(sender) = except {
-                if is_p2p_offload_channel(channel) && self.p2p_broker.is_offloaded(sender, target) {
+                if !should_relay(channel, || self.p2p_broker.is_offloaded(sender, target)) {
                     continue;
                 }
             }
@@ -1301,11 +1301,14 @@ fn spawn_database_snapshot_loop(
     })
 }
 
-fn is_p2p_offload_channel(channel: u8) -> bool {
-    matches!(
+/// P2P carries spatial voice and generic avatar data. Announcements always
+/// use the server broadcast, even between peers with an active direct link.
+#[inline]
+fn should_relay(channel: u8, is_offloaded: impl FnOnce() -> bool) -> bool {
+    !matches!(
         channel,
-        channels::VOICE | channels::VOICE_LARGE | channels::SHOUT_VOICE | channels::AVATAR
-    )
+        channels::VOICE | channels::VOICE_LARGE | channels::AVATAR
+    ) || !is_offloaded()
 }
 
 fn image_animation_allowed(state: &ServerState, peer: PeerId) -> bool {
@@ -4195,34 +4198,14 @@ async fn handle_message(
         channels::AUDIO_RECIPIENTS_BITFIELD => {
             update_voice_recipients_bitfield(state, peer, &payload);
         }
-        channels::VOICE | channels::VOICE_LARGE => {
-            if admin_runtime::is_voice_muted(state, peer) {
-                return Ok(());
-            }
-            if !state.global_state.read().voice_chat_locked
-                || peer_has_permission(
-                    state,
-                    peer,
-                    basis_server_permissions::nodes::VOICE_LOCK_BYPASS,
-                )
-            {
-                relay_voice_message(state, peer, &payload).await;
-            }
-        }
-        channels::SHOUT_VOICE => {
-            if admin_runtime::is_voice_muted(state, peer)
-                || !state.admin_runtime.is_announcing(peer)
-            {
-                return Ok(());
-            }
-            if !state.global_state.read().voice_chat_locked
-                || peer_has_permission(
-                    state,
-                    peer,
-                    basis_server_permissions::nodes::VOICE_LOCK_BYPASS,
-                )
-            {
-                relay_shout_voice_message(state, peer, &payload).await;
+        channels::VOICE | channels::VOICE_LARGE | channels::SHOUT_VOICE => {
+            let shout = channel == channels::SHOUT_VOICE;
+            if realtime::voice_allowed(state, peer, shout) {
+                if shout {
+                    relay_shout_voice_message(state, peer, &payload).await;
+                } else {
+                    relay_voice_message(state, peer, &payload).await;
+                }
             }
         }
         channels::AVATAR => {
@@ -4440,7 +4423,7 @@ async fn send_to_recipients_or_broadcast(
     for recipient in recipients {
         if *recipient == peer
             || !state.authenticated_peers.contains_key(recipient)
-            || (is_p2p_offload_channel(channel) && state.p2p_broker.is_offloaded(peer, *recipient))
+            || !should_relay(channel, || state.p2p_broker.is_offloaded(peer, *recipient))
         {
             continue;
         }
@@ -4972,7 +4955,9 @@ async fn relay_voice_message(state: &ServerState, peer: PeerId, payload: &[u8]) 
     let mut writer = NetWriter::with_capacity(payload.len() + if large_id { 2 } else { 1 });
     ServerAudioSegmentMessage::serialize_borrowed(&mut writer, peer, payload, large_id);
     for recipient in recipients.iter() {
-        if state.p2p_broker.is_offloaded(peer, recipient.peer_id()) {
+        if !should_relay(channel, || {
+            state.p2p_broker.is_offloaded(peer, recipient.peer_id())
+        }) {
             continue;
         }
         let _ = state

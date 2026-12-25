@@ -596,6 +596,35 @@ async fn uuid_aliases_cannot_bypass_online_or_offline_moderation_protection() {
 }
 
 #[tokio::test]
+async fn offloaded_recipient_hears_announcements_on_both_ingress_paths() {
+    let (state, _shutdown, _) = super::tests::test_server(false).await;
+    state.permissions.add_user_to_group("listener", "moderator");
+    let mut sender = Client::connect(&state, "announcer").await;
+    let mut listener = Client::connect(&state, "listener").await;
+    let source = peer_by_uuid(&state, "announcer").unwrap();
+    let target = peer_by_uuid(&state, "listener").unwrap();
+    listener
+        .admin(AdminRequestMode::EnableAnnounceMode, |w| w.put_u16(source))
+        .await;
+    sender
+        .receive(|c, p| c == channels::ADMIN && admin_mode(p, AdminRequestMode::EnableAnnounceMode))
+        .await;
+    state
+        .p2p_broker
+        .offloaded_pairs()
+        .insert(crate::p2p::pack_pair(source, target), ());
+
+    for reliable in [false, true] {
+        let frame = [u8::from(reliable), 0, 0xf8, 0];
+        sender.send(channels::SHOUT_VOICE, &frame, reliable).await;
+        let received = listener.receive(|c, _| c == channels::SHOUT_VOICE).await;
+        assert_eq!(received, [source.to_le_bytes().as_slice(), &frame].concat());
+        assert!(state.p2p_broker.is_offloaded(source, target));
+    }
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn voice_continues_while_avatar_input_is_blocked() {
     let (state, shutdown, _) = super::tests::test_server(false).await;
     let mut sender = Client::connect(&state, "voice-sender").await;
