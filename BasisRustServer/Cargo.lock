@@ -208,18 +208,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",
- "basis-atomic-file",
  "bs58",
  "bytes",
  "ed25519-dalek",
  "flate2",
  "lz4_flex",
- "quick-xml",
  "rand 0.8.6",
- "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempfile",
  "thiserror",
  "unicode-general-category",
  "uuid",
@@ -233,6 +229,7 @@ dependencies = [
  "anyhow",
  "basis-atomic-file",
  "basis-protocol",
+ "basis-server-config",
  "parking_lot",
  "quick-xml",
  "serde",
@@ -242,11 +239,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "basis-server-config"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "basis-atomic-file",
+ "basis-protocol",
+ "basis-transport",
+ "quick-xml",
+ "serde",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "basis-server-console"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "basis-protocol",
+ "basis-server-config",
  "basis-server-core",
  "basis-server-health",
  "clap",
@@ -268,6 +280,7 @@ dependencies = [
  "base64",
  "basis-protocol",
  "basis-server-admin",
+ "basis-server-config",
  "basis-server-permissions",
  "basis-server-resources",
  "basis-server-storage",
@@ -307,6 +320,7 @@ dependencies = [
  "anyhow",
  "axum",
  "basis-protocol",
+ "basis-server-config",
  "parking_lot",
  "serde",
  "serde_json",
@@ -346,6 +360,7 @@ dependencies = [
  "anyhow",
  "basis-atomic-file",
  "basis-protocol",
+ "basis-server-config",
  "parking_lot",
  "serde",
  "serde_json",

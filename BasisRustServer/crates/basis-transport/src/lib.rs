@@ -1,3 +1,5 @@
+mod config;
+pub use config::TransportConfig;
 mod datagram_batch;
 #[cfg(target_os = "linux")]
 mod multi_send;
@@ -18,7 +20,6 @@ mod nat_tests;
 
 use basis_protocol::{
     channels,
-    config::ServerConfig,
     io::NetWriter,
     server_info::{
         parse_server_info_query_nonce, ServerInfoResponse, SERVER_INFO_MIN_REQUEST_BYTES,
@@ -1684,29 +1685,29 @@ impl TransportHandle {
     ) -> Result<(Self, mpsc::Receiver<ServerEvent>)> {
         Self::bind_configured(
             addr,
-            &ServerConfig::default(),
+            &TransportConfig::default(),
             enable_statistics,
             enable_extended_statistics,
         )
         .await
     }
 
-    pub async fn bind_with_server_config(
+    pub async fn bind_with_config(
         addr: SocketAddr,
-        config: &ServerConfig,
+        config: &TransportConfig,
     ) -> Result<(Self, mpsc::Receiver<ServerEvent>)> {
         Self::bind_configured(
             addr,
             config,
-            config.enable_statistics || config.health_include_extended_metrics,
-            config.health_include_extended_metrics,
+            config.enable_statistics || config.enable_extended_statistics,
+            config.enable_extended_statistics,
         )
         .await
     }
 
     async fn bind_configured(
         addr: SocketAddr,
-        config: &ServerConfig,
+        config: &TransportConfig,
         statistics: bool,
         extended: bool,
     ) -> Result<(Self, mpsc::Receiver<ServerEvent>)> {
@@ -1736,7 +1737,7 @@ impl TransportHandle {
             extended,
             capacity,
             workers,
-            &ServerConfig::default(),
+            &TransportConfig::default(),
         )
         .await
     }
@@ -1747,11 +1748,9 @@ impl TransportHandle {
         enable_extended_statistics: bool,
         event_capacity: usize,
         receive_workers: usize,
-        config: &ServerConfig,
+        config: &TransportConfig,
     ) -> Result<(Self, mpsc::Sender<ServerEvent>, mpsc::Receiver<ServerEvent>)> {
-        config
-            .validate_transport()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        config.validate()?;
         #[cfg(target_os = "linux")]
         let use_blocking_recv_thread = receive_workers == 1;
         #[cfg(not(target_os = "linux"))]
@@ -13453,17 +13452,16 @@ mod tests {
     #[tokio::test]
     async fn configured_ping_timeout_and_fixed_mtu_reach_the_socket() {
         for (discovery, fixed_mtu) in [(false, 0), (true, 900)] {
-            let config = ServerConfig {
+            let config = TransportConfig {
                 ping_interval: 35,
                 disconnect_timeout: 350,
                 mtu_discovery: discovery,
                 mtu_override: fixed_mtu,
-                ..ServerConfig::default()
+                ..TransportConfig::default()
             };
-            let (server, mut events) =
-                TransportHandle::bind_with_server_config(loopback_addr(0), &config)
-                    .await
-                    .unwrap();
+            let (server, mut events) = TransportHandle::bind_with_config(loopback_addr(0), &config)
+                .await
+                .unwrap();
             let client = UdpSocket::bind(loopback_addr(0)).await.unwrap();
             let session = server
                 .accept_session(&ConnectionRequest {
@@ -13568,15 +13566,14 @@ mod tests {
 
     #[tokio::test]
     async fn non_multiple_ping_deadline_precedes_disconnect_timeout() {
-        let config = ServerConfig {
+        let config = TransportConfig {
             ping_interval: 151,
             disconnect_timeout: 190,
-            ..ServerConfig::default()
+            ..TransportConfig::default()
         };
-        let (server, mut events) =
-            TransportHandle::bind_with_server_config(loopback_addr(0), &config)
-                .await
-                .unwrap();
+        let (server, mut events) = TransportHandle::bind_with_config(loopback_addr(0), &config)
+            .await
+            .unwrap();
         let client = UdpSocket::bind(loopback_addr(0)).await.unwrap();
         let _session = server
             .accept_session_awaiting_seal(&ConnectionRequest {

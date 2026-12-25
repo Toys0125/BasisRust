@@ -880,7 +880,7 @@ fn internal_error() -> Response {
 mod tests {
     use super::*;
     use axum::body::{to_bytes, Body};
-    use basis_protocol::config::ServerConfig;
+    use basis_server_config::ServerConfig;
     use serde_json::{json, Value};
     use tower::ServiceExt;
 

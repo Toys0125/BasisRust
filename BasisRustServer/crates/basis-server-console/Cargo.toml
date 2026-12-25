@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 basis-protocol = { path = "../basis-protocol" }
+basis-server-config.workspace = true
 basis-server-core = { path = "../basis-server-core" }
 basis-server-health = { path = "../basis-server-health" }
 clap.workspace = true

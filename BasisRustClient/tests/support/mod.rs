@@ -11,7 +11,8 @@ use std::{
     time::Duration,
 };
 
-use basis_protocol::{channels, config::ServerConfig};
+use basis_protocol::channels;
+use basis_server_core::ServerConfig;
 use basis_server_core::ServerState;
 use basis_transport::{PacketProperty, TransportHandle};
 use chacha20poly1305::{aead::AeadInPlace, ChaCha20Poly1305, Nonce, Tag};

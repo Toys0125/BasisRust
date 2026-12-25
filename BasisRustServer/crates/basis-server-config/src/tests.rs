@@ -1,4 +1,9 @@
-use std::io::Write;
+use super::*;
+use std::{
+    io::Write,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
 #[test]
 fn fixed_mtu_supports_maximum_storage_get_reply() {
     let mut config = super::ServerConfig {
@@ -18,8 +23,8 @@ fn fixed_mtu_supports_maximum_storage_get_reply() {
 #[test]
 fn benchmark_fixtures_load_without_rewriting_frozen_config() {
     let fixtures = [
-        include_str!("../../../../../docs/performance/fixtures/avatar-cpu-only-server.xml"),
-        include_str!("../../../../../docs/performance/fixtures/avatar-1500-server.xml"),
+        include_str!("../../../../docs/performance/fixtures/avatar-cpu-only-server.xml"),
+        include_str!("../../../../docs/performance/fixtures/avatar-1500-server.xml"),
     ];
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -115,7 +120,6 @@ fn live_auth_edits_reject_invalid_transitions_without_mutating_saved_settings() 
 
 #[test]
 fn basisvr_restriction_modes_and_new_policy_fields_roundtrip() {
-    use super::*;
     for (name, mode, number) in [
         ("Normal", BasisUserRestrictionMode::Normal, 0),
         ("BanList", BasisUserRestrictionMode::BanList, 1),
@@ -155,9 +159,6 @@ fn basisvr_restriction_modes_and_new_policy_fields_roundtrip() {
         );
     }
 }
-
-use super::*;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
 fn upload_budget_defaults_and_xml_environment_roundtrip() {
@@ -355,11 +356,11 @@ fn rust_server_defaults_are_sane() {
     assert_eq!(config.config_version, ServerConfig::CURRENT_CONFIG_VERSION);
     assert_eq!(
         config.company_name,
-        crate::application::DEFAULT_COMPANY_NAME
+        basis_protocol::application::DEFAULT_COMPANY_NAME
     );
     assert_eq!(
         config.product_name,
-        crate::application::DEFAULT_PRODUCT_NAME
+        basis_protocol::application::DEFAULT_PRODUCT_NAME
     );
     assert!(config.use_auth);
     assert!(config.use_auth_identity);
@@ -743,4 +744,32 @@ fn startup_only_settings_cannot_silently_change_active_sessions() {
     );
     config.set_live_field("SetPort", "1234").unwrap();
     assert_eq!(config.set_port, 1234);
+}
+
+#[test]
+fn server_and_transport_defaults_remain_in_sync() {
+    assert_eq!(
+        TransportConfig::from(&ServerConfig::default()),
+        TransportConfig::default()
+    );
+    let config = ServerConfig {
+        ping_interval: 50,
+        disconnect_timeout: 500,
+        mtu_override: 900,
+        mtu_discovery: false,
+        enable_statistics: false,
+        health_include_extended_metrics: true,
+        ..ServerConfig::default()
+    };
+    assert_eq!(
+        TransportConfig::from(&config),
+        TransportConfig {
+            ping_interval: 50,
+            disconnect_timeout: 500,
+            mtu_override: 900,
+            mtu_discovery: false,
+            enable_statistics: false,
+            enable_extended_statistics: true,
+        }
+    );
 }

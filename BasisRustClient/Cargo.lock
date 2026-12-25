@@ -196,14 +196,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",
- "basis-atomic-file",
  "bs58",
  "bytes",
  "ed25519-dalek",
  "flate2",
  "lz4_flex",
- "quick-xml",
- "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
@@ -239,12 +236,25 @@ dependencies = [
  "anyhow",
  "basis-atomic-file",
  "basis-protocol",
+ "basis-server-config",
  "parking_lot",
  "quick-xml",
  "serde",
  "time",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "basis-server-config"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "basis-atomic-file",
+ "basis-protocol",
+ "basis-transport",
+ "quick-xml",
+ "serde",
 ]
 
 [[package]]
@@ -256,6 +266,7 @@ dependencies = [
  "base64",
  "basis-protocol",
  "basis-server-admin",
+ "basis-server-config",
  "basis-server-permissions",
  "basis-server-resources",
  "basis-server-storage",
@@ -312,6 +323,7 @@ dependencies = [
  "anyhow",
  "basis-atomic-file",
  "basis-protocol",
+ "basis-server-config",
  "parking_lot",
  "serde",
  "serde_json",

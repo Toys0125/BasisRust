@@ -1,6 +1,6 @@
 //! Image relay enforcement and paced cache downloads, matching the C# governor.
 use crate::image_cache::ReplayPayload;
-use basis_protocol::config::ServerConfig;
+use basis_server_config::ServerConfig;
 use basis_transport::{PeerId, PeerSession};
 use parking_lot::Mutex;
 use std::{

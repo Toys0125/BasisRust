@@ -16,6 +16,7 @@ anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true
 basis-protocol = { path = "../basis-protocol" }
+basis-server-config.workspace = true
 basis-server-admin = { path = "../basis-server-admin" }
 basis-server-permissions = { path = "../basis-server-permissions" }
 basis-server-resources = { path = "../basis-server-resources" }

@@ -163,7 +163,7 @@ def interpolate_health_counter(samples, boundary, group, key):
 
 def clean_environment(server_config, client_config):
     # Server supports PascalCase overrides, including fields absent in fixtures.
-    source = ROOT / 'BasisRustServer/crates/basis-protocol/src/config.rs'
+    source = ROOT / 'BasisRustServer/crates/basis-server-config/src/lib.rs'
     overrides = set(re.findall(r'=>\s*"([A-Z][A-Za-z0-9]+)"', source.read_text()))
     overrides |= set(xml_values(server_config)) | set(xml_values(client_config))
     override_keys = {key.upper() for key in overrides}

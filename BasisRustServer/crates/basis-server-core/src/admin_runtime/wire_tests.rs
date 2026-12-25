@@ -1935,7 +1935,7 @@ async fn identity_admission_rejects_spoofed_rejoin_and_editor_claims_and_replay(
         let mut config = state.config.write();
         config.use_auth_identity = true;
         config.basis_user_restriction_mode =
-            basis_protocol::config::BasisUserRestrictionMode::RejoinOnly;
+            basis_server_config::BasisUserRestrictionMode::RejoinOnly;
     }
     state
         .admin_runtime

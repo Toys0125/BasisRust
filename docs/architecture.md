@@ -9,7 +9,9 @@ outputs. `BasisRustClient` uses path dependencies on the server workspace's
 | `BasisRustClient` | Headless UDP clients, synthetic movement/voice workloads and observer measurements |
 | `basis-server-console` | CLI, config startup, console commands and runtime orchestration |
 | `basis-server-core` | Admission/auth routing, peer state, avatar synchronization and optional GPU distance processing |
-| `basis-protocol` | Shared wire structures, encoding, constants and server XML config |
+| `basis-protocol` | Shared wire structures, encoding and constants |
+| `basis-server-config` | Server XML, startup validation, environment overrides and console edit policies |
+| `basis-atomic-file` | Same-directory file replacement, permissions, access rules and durability |
 | `basis-transport` | LiteNetLib-shaped UDP transport, reliability, ACKs, fragmentation and peer IDs |
 | `basis-server-resources`, `basis-server-storage` | Resource/network-ID state and persistence |
 | `basis-server-permissions`, `basis-server-admin` | Permissions, moderation and admin routing |

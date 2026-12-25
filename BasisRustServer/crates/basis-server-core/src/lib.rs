@@ -37,7 +37,6 @@ use basis_protocol::{
     avatar::BitQuality,
     avatar_delta::apply_delta_into,
     channels,
-    config::{BasisUserRestrictionMode, ServerConfig},
     did::{did_key_verifying_key, DidResponse},
     io::{NetReader, NetWriter},
     login::{connection_payload_hash, did_login_transcript},
@@ -59,6 +58,7 @@ use basis_protocol::{
     version::SERVER_VERSION,
 };
 use basis_server_admin::{GlobalState, ModerationLists};
+pub use basis_server_config::{BasisUserRestrictionMode, ServerConfig};
 use basis_server_permissions::PermissionManager;
 use basis_server_resources::{
     ContentShareState, NetIdState, OwnershipState, PipState, ResourceState,
@@ -684,8 +684,11 @@ impl ServerState {
         } else {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.set_port)
         };
-        let (transport, events) =
-            TransportHandle::bind_with_server_config(bind_addr, &config).await?;
+        let (transport, events) = TransportHandle::bind_with_config(
+            bind_addr,
+            &basis_transport::TransportConfig::from(&config),
+        )
+        .await?;
         let lifecycle_events =
             transport.enable_lifecycle_event_queues(MAX_LIFECYCLE_EVENTS, MAX_LIFECYCLE_EVENTS)?;
         let (ordered_events, critical_events) =

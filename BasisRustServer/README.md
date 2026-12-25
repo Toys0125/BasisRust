@@ -515,7 +515,8 @@ cargo run -p basis-source-sync -- --repo https://github.com/example/CsharpSource
 Implemented now:
 
 - workspace and crate layout
-- `basis-protocol` constants, readers/writers, config, message structs, DID payloads, server-info, avatar bundle helpers
+- `basis-protocol` constants, readers/writers, message structs, DID payloads, server-info, avatar bundle helpers
+- `basis-server-config` owns XML defaults, environment overrides and live edits. Server embedders can import `basis_server_core::ServerConfig`. Standalone transports use `basis_transport::TransportConfig`.
 - `basis-transport` UDP server event loop and LiteNetLib-shaped packet handling
 - `basis-server-core` startup, auth parsing, accept/finalize, metadata/spawn fanout, basic movement/chat/database routing
 - `/health`
@@ -527,6 +528,7 @@ Implemented now:
 - interactive console commands: `/players`, `/status`, `/shutdown`, `/help`, `/clear`, `/config`, core `/perm`
   - Tab completion is context-aware for commands, subcommands, config fields/values, permission users/groups/nodes, and permission file paths.
   - `/config set <field> <value>` applies supported settings live without writing disk; `/config save` persists the current in-memory config. Legacy `/config <field> [value]` syntax remains available.
+  - Change `ServerUuid`, `NatPunchEnabled`, `EnableComputeOffload` and `ComputeDevice` before startup. The live editor rejects these settings to keep existing sessions and workers consistent. The `ServerUuid` environment variable overrides the XML value at startup.
   - Listener/bootstrap settings such as server/health bind addresses and `EnableConsole` are accepted into the in-memory config but are reported as requiring restart to fully take effect.
 - signed Ed25519 `did:key` challenge verification before UUID admission gates; rejoin-only mode requires `UseAuthIdentity=true`
 - moderation/admin permission parity with the pinned BasisVR reference: persistent bans and independent voice/text mutes, protected targets, announce/shout, rename, restriction modes, locomotion policy, GIF lock, permission queries and live metadata refresh

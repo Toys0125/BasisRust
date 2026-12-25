@@ -1,8 +1,9 @@
+//! Flat, PascalCase Basis server configuration and live edit policy.
 use anyhow::{Context, Result};
+use basis_atomic_file::Symlinks;
+use basis_transport::TransportConfig;
 use serde::{Deserialize, Serialize};
 use std::{env, fmt, fs, path::Path};
-
-use basis_atomic_file::Symlinks;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[repr(u8)]
@@ -172,8 +173,8 @@ define_server_config! {
     server_motd: String = String::new() => "ServerMotd", Live;
     /// Signed into the protocol-56 DID login transcript (BasisVR ServerUUID).
     server_uuid: String = String::new() => "ServerUuid", StartupOnly;
-    company_name: String = crate::application::DEFAULT_COMPANY_NAME.to_string() => "CompanyName", Live;
-    product_name: String = crate::application::DEFAULT_PRODUCT_NAME.to_string() => "ProductName", Live;
+    company_name: String = basis_protocol::application::DEFAULT_COMPANY_NAME.to_string() => "CompanyName", Live;
+    product_name: String = basis_protocol::application::DEFAULT_PRODUCT_NAME.to_string() => "ProductName", Live;
     use_native_sockets: bool = true => "UseNativeSockets", RestartToApply;
     nat_punch_enabled: bool = true => "NatPunchEnabled", StartupOnly;
     ping_interval: i32 = 1500 => "PingInterval", StartupOnly;
@@ -325,16 +326,7 @@ impl ServerConfig {
     }
 
     pub fn validate_transport(&self) -> Result<()> {
-        anyhow::ensure!(self.ping_interval > 0, "PingInterval must be positive");
-        anyhow::ensure!(
-            self.disconnect_timeout > 0,
-            "DisconnectTimeout must be positive"
-        );
-        // A window ACK occupies 21 bytes. The C# receive pool tops out at 1432.
-        anyhow::ensure!(
-            self.mtu_override == 0 || (21..=1432).contains(&self.mtu_override),
-            "MtuOverride must be zero (automatic) or between 21 and 1432 bytes"
-        );
+        TransportConfig::from(self).validate()?;
         // Storage values may be 65,535 bytes and the successful GET reply adds a
         // 14-byte protocol envelope. Reliable fragmentation reserves ten bytes
         // per fragment and the receiver accepts at most 128 fragments.
@@ -439,6 +431,19 @@ impl ServerConfig {
         proposed.validate_startup()?;
         *self = proposed;
         Ok(())
+    }
+}
+
+impl From<&ServerConfig> for TransportConfig {
+    fn from(config: &ServerConfig) -> Self {
+        Self {
+            ping_interval: config.ping_interval,
+            disconnect_timeout: config.disconnect_timeout,
+            mtu_override: config.mtu_override,
+            mtu_discovery: config.mtu_discovery,
+            enable_statistics: config.enable_statistics,
+            enable_extended_statistics: config.health_include_extended_metrics,
+        }
     }
 }
 

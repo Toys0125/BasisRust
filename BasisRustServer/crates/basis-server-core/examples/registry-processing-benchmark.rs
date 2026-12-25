@@ -12,7 +12,6 @@
 use basis_protocol::{
     application::NetworkApplication,
     channels,
-    config::ServerConfig,
     io::{NetReader, NetWriter},
     messages::{
         BasisMessageSubscribe, BasisSerialize, ClientAvatarChangeMessage, ClientMetaDataMessage,
@@ -20,6 +19,7 @@ use basis_protocol::{
     },
     version::SERVER_VERSION,
 };
+use basis_server_config::ServerConfig;
 use basis_server_core::ServerState;
 use basis_transport::{DeliveryMethod, PacketProperty};
 use std::{

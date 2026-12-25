@@ -12,10 +12,8 @@ use crate::{
     player::PlayerStorage,
 };
 use anyhow::{bail, Context, Result};
-use basis_protocol::{
-    config::ServerConfig,
-    storage::{StorageReply, StorageRequest, StorageStatus, MAX_BYTES_PER_PLAYER},
-};
+use basis_protocol::storage::{StorageReply, StorageRequest, StorageStatus, MAX_BYTES_PER_PLAYER};
+use basis_server_config::ServerConfig;
 use std::{collections::HashMap, future::Future, path::PathBuf, pin::Pin, sync::Arc};
 
 /// Object-safe async operation type, usable without a proc macro or async-trait.

@@ -6,15 +6,12 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-basis-atomic-file.workspace = true
 bs58.workspace = true
 base64.workspace = true
 bytes.workspace = true
 ed25519-dalek.workspace = true
 flate2.workspace = true
 lz4_flex.workspace = true
-quick-xml.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
@@ -23,5 +20,4 @@ uuid.workspace = true
 zstd-safe.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 rand.workspace = true

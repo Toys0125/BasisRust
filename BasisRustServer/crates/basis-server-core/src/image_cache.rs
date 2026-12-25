@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::sync::{Arc, Weak};
 
-use basis_protocol::config::ServerConfig;
+use basis_server_config::ServerConfig;
 use bytes::Bytes;
 use parking_lot::{RwLock, RwLockReadGuard};
 

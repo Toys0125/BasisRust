@@ -8939,13 +8939,13 @@ mod tests {
 
     #[tokio::test]
     async fn flush_counts_only_mtu_eligible_sends_with_and_without_extended_metrics() {
-        use basis_protocol::config::ServerConfig;
+        use basis_transport::TransportConfig;
 
-        let (transport, mut events) = TransportHandle::bind_with_server_config(
+        let (transport, mut events) = TransportHandle::bind_with_config(
             "127.0.0.1:0".parse().unwrap(),
-            &ServerConfig {
+            &TransportConfig {
                 mtu_override: 900,
-                ..ServerConfig::default()
+                ..TransportConfig::default()
             },
         )
         .await

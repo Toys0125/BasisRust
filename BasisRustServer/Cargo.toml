@@ -4,6 +4,7 @@ members = [
     "crates/basis-atomic-file",
     "crates/basis-protocol",
     "crates/basis-transport",
+    "crates/basis-server-config",
     "crates/basis-server-core",
     "crates/basis-server-console",
     "crates/basis-server-health",
@@ -17,6 +18,7 @@ default-members = [
     "crates/basis-atomic-file",
     "crates/basis-protocol",
     "crates/basis-transport",
+    "crates/basis-server-config",
     "crates/basis-server-core",
     "crates/basis-server-console",
     "crates/basis-server-health",
@@ -34,6 +36,7 @@ license = "MIT"
 [workspace.dependencies]
 anyhow = "1"
 basis-atomic-file = { path = "crates/basis-atomic-file" }
+basis-server-config = { path = "crates/basis-server-config" }
 bs58 = "0.5"
 axum = "0.8"
 bytes = "1"

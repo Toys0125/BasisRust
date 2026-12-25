@@ -1,6 +1,7 @@
 use anyhow::Result;
 use axum::{extract::State, routing::get, Json, Router};
-use basis_protocol::{config::ServerConfig, version::SERVER_VERSION};
+use basis_protocol::version::SERVER_VERSION;
+use basis_server_config::ServerConfig;
 use serde::Serialize;
 use std::{
     net::SocketAddr,

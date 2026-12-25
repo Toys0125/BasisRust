@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
-use basis_protocol::{config::ServerConfig, NetReader, NetWriter};
+use basis_protocol::{NetReader, NetWriter};
+use basis_server_config::ServerConfig;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::{

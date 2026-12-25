@@ -7,11 +7,8 @@ mod terminal_guard;
 const DIAGNOSTIC_TARGET: &str = "basis_server_console::diagnostics";
 
 use anyhow::{Context, Result};
-use basis_protocol::{
-    avatar::AVATAR_BUNDLE_DICTIONARY_GENERATION,
-    config::{LiveEditPolicy, ServerConfig},
-    permissions::nodes,
-};
+use basis_protocol::{avatar::AVATAR_BUNDLE_DICTIONARY_GENERATION, permissions::nodes};
+use basis_server_config::{LiveEditPolicy, ServerConfig};
 use basis_server_core::memory_reclaim::{IdleMemoryReclaimPolicy, MemoryReclaimEpoch};
 use basis_server_core::{migrate_legacy_resource_dirs, BsrProfilerSnapshot, ServerState};
 use basis_server_health::{
