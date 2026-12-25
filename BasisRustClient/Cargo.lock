@@ -190,6 +190,7 @@ dependencies = [
  "bytes",
  "ed25519-dalek",
  "flate2",
+ "hkdf",
  "lz4_flex",
  "quick-xml",
  "serde",
