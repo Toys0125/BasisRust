@@ -5,11 +5,9 @@ mod accounting;
 mod legacy;
 pub use legacy::LegacyImportReport;
 
-use crate::player::{apply_request, quota_allows, PlayerRecord, RateLimiter};
+use crate::player::{apply_request, is_write, quota_allows, reply, PlayerRecord, RateLimiter};
 use anyhow::{Context, Result};
-use basis_protocol::storage::{
-    StorageOp, StorageReply, StorageRequest, StorageStatus, MAX_BYTES_PER_PLAYER,
-};
+use basis_protocol::storage::{StorageReply, StorageRequest, StorageStatus};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use sqlx::{
@@ -350,7 +348,7 @@ impl SqlPlayerStorage {
                         .await?
                     }
                 };
-                let record = decode_record(data, &owner)?;
+                let record = PlayerRecord::decode(&owner, data.as_deref())?;
                 Ok(StorageAdminReply::Inspection {
                     owner,
                     record: record.into(),
@@ -416,41 +414,19 @@ impl SqlPlayerStorage {
         per_player_limit: usize,
         total_limit: usize,
     ) -> StorageReply {
-        let limit = per_player_limit.clamp(1, MAX_BYTES_PER_PLAYER);
-        let fail = |status| StorageReply {
-            op: request.op,
-            id: request.id,
-            status,
-            used: 0,
-            limit: limit as i32,
-            value: Vec::new(),
-            keys: Vec::new(),
+        let admission = self.limits.lock().admit(owner, &request, per_player_limit);
+        let limit = match admission {
+            Ok(limit) => limit,
+            Err(reply) => return reply,
         };
-        if owner.is_empty() || owner.len() > 4096 {
-            return fail(StorageStatus::Denied);
-        }
-        {
-            let mut limits = self.limits.lock();
-            let write = matches!(
-                request.op,
-                StorageOp::Set | StorageOp::Delete | StorageOp::Clear
-            );
-            let bytes = if request.op == StorageOp::Set {
-                request.value.len()
-            } else {
-                0
-            };
-            if !limits.consume(owner, write, bytes, limit) {
-                return fail(StorageStatus::RateLimited);
-            }
-        }
+        let unavailable = reply(&request, limit, StorageStatus::Unavailable);
         let result = match &self.pool {
             Pool::Postgres(pool) => {
-                self.postgres_operation(pool, owner, request.clone(), limit, total_limit)
+                self.postgres_operation(pool, owner, request, limit, total_limit)
                     .await
             }
             Pool::Sqlite(pool) => {
-                self.sqlite_operation(pool, owner, request.clone(), limit, total_limit)
+                self.sqlite_operation(pool, owner, request, limit, total_limit)
                     .await
             }
         };
@@ -458,7 +434,7 @@ impl SqlPlayerStorage {
             Ok(reply) => reply,
             Err(error) => {
                 warn_sql_diagnostic("player operation failed", sql_failure_class(&error));
-                fail(StorageStatus::Unavailable)
+                unavailable
             }
         }
     }
@@ -476,10 +452,7 @@ impl SqlPlayerStorage {
         accounting::set_player_timeouts(&mut tx).await?;
         // Protect global quota and avoid lost updates across multiple server
         // instances sharing one PostgreSQL table.
-        let writing = matches!(
-            request.op,
-            StorageOp::Set | StorageOp::Delete | StorageOp::Clear
-        );
+        let writing = is_write(request.op);
         if writing {
             lock_legacy_compatible(&mut tx).await?;
             let (key1, key2) = table_lock_keys(&self.table);
@@ -504,14 +477,10 @@ impl SqlPlayerStorage {
             .map(|row| row.try_get("payload"))
             .transpose()?;
         let existing_size = data.as_ref().map_or(0, Vec::len);
-        let record = decode_record(data, owner)?;
+        let record = PlayerRecord::decode(owner, data.as_deref())?;
         let (mut reply, updated) = apply_request(&record, request, limit);
         if let Some(updated) = updated {
-            let payload = if updated.scopes.is_empty() {
-                Vec::new()
-            } else {
-                serde_json::to_vec(&updated)?
-            };
+            let payload = updated.payload()?;
             let query_total = format!(
                 "SELECT used FROM {} WHERE id=1 FOR UPDATE",
                 self.usage_table
@@ -559,10 +528,7 @@ impl SqlPlayerStorage {
         total_limit: usize,
     ) -> Result<StorageReply> {
         commit_with_deadline(Duration::from_secs(5), async {
-        let writing = matches!(
-            request.op,
-            StorageOp::Set | StorageOp::Delete | StorageOp::Clear
-        );
+        let writing = is_write(request.op);
         let mut tx = if writing {
             pool.begin_with("BEGIN IMMEDIATE").await?
         } else {
@@ -576,14 +542,10 @@ impl SqlPlayerStorage {
             .map(|row| row.try_get("payload"))
             .transpose()?;
         let previous_size = data.as_ref().map_or(0, Vec::len);
-        let record = decode_record(data, owner)?;
+        let record = PlayerRecord::decode(owner, data.as_deref())?;
         let (mut reply, updated) = apply_request(&record, request, limit);
         if let Some(updated) = updated {
-            let payload = if updated.scopes.is_empty() {
-                Vec::new()
-            } else {
-                serde_json::to_vec(&updated)?
-            };
+            let payload = updated.payload()?;
             let query_total = format!("SELECT used FROM {} WHERE id=1", self.usage_table);
             let global_used: i64 = sqlx::query(sqlx::AssertSqlSafe(query_total))
                 .fetch_one(&mut *tx)
@@ -626,22 +588,10 @@ impl SqlPlayerStorage {
     }
 }
 
-fn decode_record(data: Option<Vec<u8>>, owner: &str) -> Result<PlayerRecord> {
-    if let Some(bytes) = data {
-        let record: PlayerRecord = serde_json::from_slice(&bytes)?;
-        anyhow::ensure!(record.owner == owner, "player storage DID mismatch");
-        Ok(record)
-    } else {
-        Ok(PlayerRecord {
-            owner: owner.to_owned(),
-            ..Default::default()
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use basis_protocol::storage::StorageOp;
 
     pub(super) async fn sqlite_usage(storage: &SqlPlayerStorage) -> (i64, i64, i64) {
         let Pool::Sqlite(pool) = &storage.pool else {

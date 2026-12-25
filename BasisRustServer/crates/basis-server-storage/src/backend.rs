@@ -9,7 +9,7 @@
 use crate::sql::{SqlBackend, SqlPlayerStorage};
 use crate::{
     admin::{StorageAdminAction, StorageAdminReply},
-    player::PlayerStorage,
+    player::{reply, PlayerStorage},
 };
 use anyhow::{bail, Context, Result};
 use basis_protocol::{
@@ -267,15 +267,11 @@ fn storage_env_value(
 
 /// Standard backend-error response for an unavailable store.
 pub fn unavailable(request: &StorageRequest, per_player_limit: usize) -> StorageReply {
-    StorageReply {
-        op: request.op,
-        id: request.id,
-        status: StorageStatus::Unavailable,
-        used: 0,
-        limit: per_player_limit.clamp(1, MAX_BYTES_PER_PLAYER) as i32,
-        value: Vec::new(),
-        keys: Vec::new(),
-    }
+    reply(
+        request,
+        per_player_limit.clamp(1, MAX_BYTES_PER_PLAYER),
+        StorageStatus::Unavailable,
+    )
 }
 
 #[cfg(test)]
