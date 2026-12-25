@@ -170,3 +170,8 @@ pub fn iter_compact_merged(bytes: &[u8]) -> Option<CompactMergedIter<'_>> {
     }
     Some(CompactMergedIter { entries })
 }
+
+mod pack;
+#[cfg(test)]
+pub(crate) use pack::{build_compact_merged_datagrams, build_merged_datagrams};
+pub(crate) use pack::{build_send_datagrams, emit_unreliable, Packer};

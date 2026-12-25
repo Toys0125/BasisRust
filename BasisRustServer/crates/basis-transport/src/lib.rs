@@ -1,8 +1,11 @@
 pub mod framing;
+use framing::build_send_datagrams;
+#[cfg(test)]
 use framing::{
-    compact_raw_entry, iter_compact_merged, iter_merged, CompactEntry, COMPACT_CHANNEL_MASK,
-    COMPACT_LONG_LENGTH_FLAG, COMPACT_RAW_PACKET_FLAG,
+    build_compact_merged_datagrams, build_merged_datagrams, COMPACT_LONG_LENGTH_FLAG,
+    COMPACT_RAW_PACKET_FLAG,
 };
+use framing::{iter_compact_merged, iter_merged, CompactEntry};
 pub mod wire;
 #[cfg(test)]
 use wire::ack_bit;
@@ -245,6 +248,7 @@ const MAX_INCOMING_FRAGMENT_PARTS: usize = 128;
 const MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES: usize =
     MAX_INCOMING_FRAGMENT_PARTS * RELIABLE_FRAGMENT_PAYLOAD_SIZE;
 const MAX_ORDERED_DRAIN_PER_PEER_PER_PASS: usize = 256;
+#[cfg(test)]
 const MAX_MERGED_PACKET_SIZE: usize = 1200;
 const MTU_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_MTU_PROBE_ATTEMPTS: u8 = 4;
@@ -2771,147 +2775,34 @@ impl TransportHandle {
     fn emit_compact<T: UnreliablePacket>(
         state: &PeerState,
         packets: &[T],
-        mut emit: impl FnMut(&[u8]) -> Result<()>,
+        emit: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
-        if packets.len() == 1 {
-            return with_unreliable_send_scratch(|_, single| {
-                write_bare_unreliable_packet(single, state.connection_number, &packets[0]);
-                emit(single)
-            });
-        }
-
-        let mtu = state.confirmed_mtu.load(Ordering::Relaxed);
-        with_unreliable_send_scratch(|current, single| {
-            current.clear();
-            if current.capacity() < mtu {
-                current.reserve(mtu - current.len());
-            }
-            current.push(PacketProperty::CompactMerged as u8 | (state.connection_number << 5));
-            let mut current_count = 0usize;
-
-            for packet in packets {
-                let payload = packet.payload();
-                let channel = packet.channel();
-                // The compact tag carries a 6-bit channel. Anything outside that range
-                // (never expected: TOTAL_CHANNELS is 64) or beyond a u16 length travels
-                // as a bare Unreliable packet, exactly like an oversized payload.
-                let compact_eligible =
-                    channel & !COMPACT_CHANNEL_MASK == 0 && payload.len() <= u16::MAX as usize;
-                if !compact_eligible {
-                    Self::flush_compact_current(state, current, current_count, &mut emit)?;
-                    current_count = 0;
-                    write_bare_unreliable_packet(single, state.connection_number, packet);
-                    emit(single)?;
-                    continue;
-                }
-
-                let framed_len = compact_entry_header_len(payload.len()) + payload.len();
-                if current_count > 0 && current.len() + framed_len > mtu {
-                    Self::flush_compact_current(state, current, current_count, &mut emit)?;
-                    current_count = 0;
-                }
-
-                if framed_len + 1 > mtu {
-                    write_bare_unreliable_packet(single, state.connection_number, packet);
-                    emit(single)?;
-                    continue;
-                }
-
-                push_compact_entry_header(current, channel, payload.len());
-                extend_payload_with_patch(current, payload, packet.interval_patch());
-                current_count += 1;
-            }
-
-            Self::flush_compact_current(state, current, current_count, &mut emit)
-        })
+        framing::emit_unreliable(
+            state.connection_number,
+            state.confirmed_mtu.load(Ordering::Relaxed),
+            true,
+            packets,
+            emit,
+        )
     }
 
-    /// Classic LiteNetLib Merged variant of the unreliable fast path, used
-    /// when the CompactMerged send toggle is off. Identical batching/MTU
-    /// behavior with u16-length + full-header framing.
     fn try_send_many_unreliable_merged_packets<T: UnreliablePacket>(
         &self,
         state: &PeerState,
         packets: &[T],
     ) -> Result<usize> {
-        let mut sent = 0usize;
-        let mtu = state.confirmed_mtu.load(Ordering::Relaxed);
-        with_unreliable_send_scratch(|current, single| {
-            current.clear();
-            if current.capacity() < mtu {
-                current.reserve(mtu - current.len());
-            }
-            current.push(PacketProperty::Merged as u8 | (state.connection_number << 5));
-            let mut current_count = 0usize;
-
-            for packet in packets {
-                let payload = packet.payload();
-                let packet_len = payload.len() + 2;
-                let framed_len = packet_len + 2;
-                if current_count > 0 && current.len() + framed_len > mtu {
-                    if self.try_send_non_reliable_raw_to(current, state.addr)? {
-                        sent += 1;
-                    }
-                    current.clear();
-                    current.push(PacketProperty::Merged as u8 | (state.connection_number << 5));
-                    current_count = 0;
-                }
-
-                if framed_len + 1 > mtu {
-                    write_bare_unreliable_packet(single, state.connection_number, packet);
-                    if self.try_send_non_reliable_raw_to(single, state.addr)? {
-                        sent += 1;
-                    }
-                    continue;
-                }
-
-                current.extend_from_slice(&(packet_len as u16).to_le_bytes());
-                current.push(PacketProperty::Unreliable as u8 | (state.connection_number << 5));
-                current.push(packet.channel());
-                extend_payload_with_patch(current, payload, packet.interval_patch());
-                current_count += 1;
-            }
-
-            if current_count > 0 && self.try_send_non_reliable_raw_to(current, state.addr)? {
-                sent += 1;
-            }
-            Ok(sent)
-        })
-    }
-
-    /// Send the accumulated compact datagram and reset the accumulator.
-    /// A lone entry is rewritten to a bare `Unreliable` packet — mirroring
-    /// `build_compact_merged_datagrams` and BasisVR `SendMerged` — since a
-    /// single-entry wrapper costs framing bytes and a parse step while
-    /// saving nothing. Both forms borrow the accumulator for the synchronous send.
-    fn flush_compact_current(
-        state: &PeerState,
-        current: &mut Vec<u8>,
-        current_count: usize,
-        emit: &mut impl FnMut(&[u8]) -> Result<()>,
-    ) -> Result<()> {
-        if current_count == 0 {
-            return Ok(());
-        }
-        let packet = if current_count == 1 {
-            // The ordinary two-byte header fits in the framing bytes immediately
-            // before the payload, for either length encoding.
-            let tag = current[1];
-            let start = if tag & COMPACT_LONG_LENGTH_FLAG == 0 {
-                1
-            } else {
-                2
-            };
-            current[start] = PacketProperty::Unreliable as u8 | (state.connection_number << 5);
-            current[start + 1] = tag & COMPACT_CHANNEL_MASK;
-            &current[start..]
-        } else {
-            &current[..]
-        };
-        emit(packet)?;
-        current.clear();
-        current.push(PacketProperty::CompactMerged as u8 | (state.connection_number << 5));
-        Ok(())
+        let mut sent = 0;
+        framing::emit_unreliable(
+            state.connection_number,
+            state.confirmed_mtu.load(Ordering::Relaxed),
+            false,
+            packets,
+            |packet| {
+                sent += usize::from(self.try_send_non_reliable_raw_to(packet, state.addr)?);
+                Ok(())
+            },
+        )?;
+        Ok(sent)
     }
 
     pub async fn send_many_slices(
@@ -3152,304 +3043,6 @@ fn build_queued_reliable_packet(
         completion_generation: outgoing.completion_generation,
         sequence,
         reliable_key: Some((channel_id, sequence)),
-    }
-}
-
-fn build_merged_datagrams(
-    connection_number: u8,
-    mtu: usize,
-    packets: Vec<Vec<u8>>,
-) -> Vec<Vec<u8>> {
-    if packets.len() <= 1 {
-        return packets;
-    }
-
-    let mut datagrams = Vec::new();
-    let mut current = Vec::with_capacity(mtu);
-    let mut current_count = 0usize;
-    current.push(PacketProperty::Merged as u8 | (connection_number << 5));
-
-    for packet in packets {
-        let framed_len = 2 + packet.len();
-        if current_count > 0 && current.len() + framed_len > mtu {
-            if current_count == 1 {
-                datagrams.push(unpack_single_merged_packet(&current));
-            } else {
-                datagrams.push(current);
-            }
-            current = Vec::with_capacity(mtu);
-            current.push(PacketProperty::Merged as u8 | (connection_number << 5));
-            current_count = 0;
-        }
-
-        if framed_len + 1 > mtu {
-            if current_count > 0 {
-                if current_count == 1 {
-                    datagrams.push(unpack_single_merged_packet(&current));
-                } else {
-                    datagrams.push(current);
-                }
-                current = Vec::with_capacity(mtu);
-                current.push(PacketProperty::Merged as u8 | (connection_number << 5));
-                current_count = 0;
-            }
-            datagrams.push(packet);
-            continue;
-        }
-
-        current.extend_from_slice(&(packet.len() as u16).to_le_bytes());
-        current.extend_from_slice(&packet);
-        current_count += 1;
-    }
-
-    if current_count == 1 {
-        datagrams.push(unpack_single_merged_packet(&current));
-    } else if current_count > 1 {
-        datagrams.push(current);
-    }
-    datagrams
-}
-
-fn unpack_single_merged_packet(merged: &[u8]) -> Vec<u8> {
-    if merged.len() < 3 {
-        return merged.to_vec();
-    }
-    let size = u16::from_le_bytes([merged[1], merged[2]]) as usize;
-    if merged.len() < 3 + size {
-        return merged.to_vec();
-    }
-    merged[3..3 + size].to_vec()
-}
-
-/// Header bytes (tag + length) for one compact Unreliable entry.
-fn compact_entry_header_len(payload_len: usize) -> usize {
-    if payload_len <= u8::MAX as usize {
-        2
-    } else {
-        3
-    }
-}
-
-fn push_compact_entry_header(output: &mut Vec<u8>, channel: u8, payload_len: usize) {
-    if payload_len <= u8::MAX as usize {
-        output.push(channel & COMPACT_CHANNEL_MASK);
-        output.push(payload_len as u8);
-    } else {
-        output.push(channel & COMPACT_CHANNEL_MASK | COMPACT_LONG_LENGTH_FLAG);
-        output.extend_from_slice(&(payload_len as u16).to_le_bytes());
-    }
-}
-
-/// Classify a fully built outbound packet for compact sending.
-/// Unreliable packets with a 6-bit channel shed their 2-byte header and
-/// become compact entries. Channeled/Ack packets ride as raw entries: the
-/// complete packet bytes travel verbatim, exactly as BasisVR v54+
-/// `SendUserData` emits them. Anything else keeps the Merged path via
-/// `build_send_datagrams`.
-fn compact_unreliable_entry(packet: &[u8]) -> Option<(u8, &[u8])> {
-    if packet.len() < 2 {
-        return None;
-    }
-    if PacketProperty::from_byte(packet[0]) != Some(PacketProperty::Unreliable) {
-        return None;
-    }
-    let channel = packet[1];
-    if channel & !COMPACT_CHANNEL_MASK != 0 {
-        return None;
-    }
-    Some((channel, &packet[2..]))
-}
-
-fn push_compact_raw_entry(output: &mut Vec<u8>, packet: &[u8]) {
-    if packet.len() <= u8::MAX as usize {
-        output.push(COMPACT_RAW_PACKET_FLAG);
-        output.push(packet.len() as u8);
-    } else {
-        output.push(COMPACT_RAW_PACKET_FLAG | COMPACT_LONG_LENGTH_FLAG);
-        output.extend_from_slice(&(packet.len() as u16).to_le_bytes());
-    }
-    output.extend_from_slice(packet);
-}
-
-/// Pack pre-built packets into CompactMerged datagrams capped at `mtu` bytes.
-/// Unreliable packets become compact entries and Channeled/Ack packets ride
-/// as raw entries; callers must have verified every packet with
-/// `compact_unreliable_entry`/`compact_raw_entry`. A single-packet batch is
-/// returned unwrapped, and a packet that cannot share a datagram travels as
-/// its original bytes.
-fn build_compact_merged_datagrams(
-    connection_number: u8,
-    mtu: usize,
-    packets: Vec<Vec<u8>>,
-) -> Vec<Vec<u8>> {
-    if packets.len() <= 1 {
-        return packets;
-    }
-
-    let mut datagrams = Vec::new();
-    let mut current = Vec::with_capacity(mtu);
-    let mut current_count = 0usize;
-    current.push(PacketProperty::CompactMerged as u8 | (connection_number << 5));
-
-    // Sealed datagrams keep their buffer; the fresh accumulator reserves a
-    // full MTU up front so multi-datagram batches do not regrow it entry by
-    // entry after every seal.
-    let seal_compact =
-        |current: &mut Vec<u8>, current_count: &mut usize, datagrams: &mut Vec<Vec<u8>>| {
-            if *current_count == 1 {
-                datagrams.push(unpack_single_compact_packet(current));
-            } else if *current_count > 1 {
-                datagrams.push(std::mem::replace(current, Vec::with_capacity(mtu)));
-            }
-            current.clear();
-            current.push(PacketProperty::CompactMerged as u8 | (connection_number << 5));
-            *current_count = 0;
-        };
-    for packet in packets {
-        // Framed entry: compact Unreliable form or verbatim raw form.
-        enum CompactFrame<'a> {
-            Unreliable { channel: u8, payload: &'a [u8] },
-            Raw(&'a [u8]),
-        }
-        let frame = compact_unreliable_entry(&packet)
-            .map(|(channel, payload)| CompactFrame::Unreliable { channel, payload })
-            .or_else(|| compact_raw_entry(&packet).map(CompactFrame::Raw));
-        let Some(frame) = frame else {
-            // Not compact-eligible: seal the in-progress compact datagram (if
-            // any) and pass the packet through untouched. Whole-batch callers
-            // via `build_send_datagrams` never hit this; it keeps direct calls
-            // correct.
-            if current_count > 0 {
-                seal_compact(&mut current, &mut current_count, &mut datagrams);
-            }
-            datagrams.push(packet);
-            continue;
-        };
-        let framed_len = match frame {
-            CompactFrame::Unreliable { payload, .. } => {
-                compact_entry_header_len(payload.len()) + payload.len()
-            }
-            CompactFrame::Raw(raw) => compact_entry_header_len(raw.len()) + raw.len(),
-        };
-        if current_count > 0 && current.len() + framed_len > mtu {
-            seal_compact(&mut current, &mut current_count, &mut datagrams);
-        }
-
-        if framed_len + 1 > mtu {
-            if current_count > 0 {
-                seal_compact(&mut current, &mut current_count, &mut datagrams);
-            }
-            datagrams.push(packet);
-            continue;
-        }
-
-        match frame {
-            CompactFrame::Unreliable { channel, payload } => {
-                push_compact_entry_header(&mut current, channel, payload.len());
-                current.extend_from_slice(payload);
-            }
-            CompactFrame::Raw(raw) => push_compact_raw_entry(&mut current, raw),
-        }
-        current_count += 1;
-    }
-
-    if current_count == 1 {
-        datagrams.push(unpack_single_compact_packet(&current));
-    } else if current_count > 1 {
-        datagrams.push(current);
-    }
-    datagrams
-}
-
-/// Inverse of the single-entry case above: recover the original packet bytes
-/// from a one-entry CompactMerged datagram, mirroring
-/// `unpack_single_merged_packet`.
-fn unpack_single_compact_packet(compact: &[u8]) -> Vec<u8> {
-    compact_single_entry(compact).unwrap_or_else(|| compact.to_vec())
-}
-
-/// Decode the sole entry of a one-entry CompactMerged datagram back into the
-/// original packet bytes: the verbatim packet for raw Channeled/Ack entries,
-/// or the rebuilt Unreliable packet (header + channel + payload) for compact
-/// entries.
-fn compact_single_entry(compact: &[u8]) -> Option<Vec<u8>> {
-    if compact.is_empty() {
-        return None;
-    }
-    if PacketProperty::from_byte(compact[0]) != Some(PacketProperty::CompactMerged) {
-        return None;
-    }
-    let mut position = 1usize;
-    if compact.len() - position < 2 {
-        return None;
-    }
-    let tag = compact[position];
-    position += 1;
-    let is_raw = tag & COMPACT_RAW_PACKET_FLAG != 0;
-    if is_raw && tag & COMPACT_CHANNEL_MASK != 0 {
-        return None;
-    }
-    let channel = tag & COMPACT_CHANNEL_MASK;
-    let payload_len = if tag & COMPACT_LONG_LENGTH_FLAG != 0 {
-        if compact.len() - position < 2 {
-            return None;
-        }
-        let len = u16::from_le_bytes([compact[position], compact[position + 1]]) as usize;
-        position += 2;
-        if len <= u8::MAX as usize {
-            return None;
-        }
-        len
-    } else {
-        let len = compact[position] as usize;
-        position += 1;
-        len
-    };
-    if position + payload_len != compact.len() {
-        return None;
-    }
-    if is_raw {
-        let raw = &compact[position..position + payload_len];
-        if raw.len() < LITENETLIB_CHANNELED_HEADER_SIZE
-            || !matches!(
-                PacketProperty::from_byte(raw[0]),
-                Some(PacketProperty::Channeled) | Some(PacketProperty::Ack)
-            )
-        {
-            return None;
-        }
-        return Some(raw.to_vec());
-    }
-    let connection_number = (compact[0] & 0x60) >> 5;
-    let mut packet = Vec::with_capacity(payload_len + 2);
-    packet.push(PacketProperty::Unreliable as u8 | (connection_number << 5));
-    packet.push(channel);
-    packet.extend_from_slice(&compact[position..position + payload_len]);
-    Some(packet)
-}
-
-/// Send-path datagram packer: CompactMerged when the send toggle is on and
-/// every packet is either a compact-eligible Unreliable packet or a
-/// raw-eligible Channeled/Ack packet (Unreliable entries still save bytes
-/// alongside raw ones), classic Merged otherwise. Single-packet batches pass
-/// through unwrapped either way.
-fn build_send_datagrams(
-    connection_number: u8,
-    mtu: usize,
-    compact_send: bool,
-    packets: Vec<Vec<u8>>,
-) -> Vec<Vec<u8>> {
-    if packets.len() <= 1 {
-        return packets;
-    }
-    let all_compact = compact_send
-        && packets.iter().all(|packet| {
-            compact_unreliable_entry(packet).is_some() || compact_raw_entry(packet).is_some()
-        });
-    if all_compact {
-        build_compact_merged_datagrams(connection_number, mtu, packets)
-    } else {
-        build_merged_datagrams(connection_number, mtu, packets)
     }
 }
 
@@ -5319,60 +4912,6 @@ struct BuiltPacket {
     reliable_key: Option<(u8, u16)>,
 }
 
-thread_local! {
-    static UNRELIABLE_SEND_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<u8>)> =
-        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
-}
-
-fn with_unreliable_send_scratch<R>(f: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>) -> R) -> R {
-    const MAX_RETAINED_SCRATCH_CAP: usize = 16 * 1024;
-    UNRELIABLE_SEND_SCRATCH.with(|cell| {
-        if let Ok(mut guard) = cell.try_borrow_mut() {
-            let (primary, single) = &mut *guard;
-            let result = f(primary, single);
-            if primary.capacity() > MAX_RETAINED_SCRATCH_CAP {
-                *primary = Vec::new();
-            }
-            if single.capacity() > MAX_RETAINED_SCRATCH_CAP {
-                *single = Vec::new();
-            }
-            result
-        } else {
-            let mut primary = Vec::new();
-            let mut single = Vec::new();
-            f(&mut primary, &mut single)
-        }
-    })
-}
-
-#[inline]
-fn write_bare_unreliable_packet<T: UnreliablePacket>(
-    output: &mut Vec<u8>,
-    connection_number: u8,
-    packet: &T,
-) {
-    let payload = packet.payload();
-    output.clear();
-    let needed = payload.len() + 2;
-    if output.capacity() < needed {
-        output.reserve(needed);
-    }
-    output.push(PacketProperty::Unreliable as u8 | (connection_number << 5));
-    output.push(packet.channel());
-    extend_payload_with_patch(output, payload, packet.interval_patch());
-}
-
-#[inline]
-fn extend_payload_with_patch(output: &mut Vec<u8>, payload: &[u8], patch: Option<(usize, u8)>) {
-    let payload_start = output.len();
-    output.extend_from_slice(payload);
-    if let Some((offset, value)) = patch {
-        if offset < payload.len() {
-            output[payload_start + offset] = value;
-        }
-    }
-}
-
 fn build_outbound_packet(
     state: &PeerState,
     channel: u8,
@@ -6319,44 +5858,24 @@ impl StagedDatagram {
     }
 }
 
-/// Accumulates one peer's packets into MTU-sized merged datagrams, reusing its buffers across
-/// peers and passes. The previous code allocated a `Vec` per packet, then copied every packet
-/// a second time into a global regroup `HashMap`, then allocated a third time while framing.
+/// Stage complete datagrams before the socket turn. The oldest generation
+/// follows each datagram across MTU boundaries and WouldBlock retries.
 struct MergedDatagramBuilder {
-    oldest_generation: u64,
-    mtu: usize,
-    connection_number: u8,
-    current: Vec<u8>,
+    packer: framing::Packer,
     datagrams: Vec<StagedDatagram>,
-    count: usize,
 }
 
 impl MergedDatagramBuilder {
     fn new() -> Self {
         Self {
-            oldest_generation: u64::MAX,
-            mtu: LITENETLIB_INITIAL_MTU,
-            connection_number: 0,
-            current: Vec::with_capacity(MAX_MERGED_PACKET_SIZE),
+            packer: framing::Packer::new(),
             datagrams: Vec::new(),
-            count: 0,
         }
     }
 
     fn reset(&mut self, connection_number: u8, mtu: usize) {
-        self.oldest_generation = u64::MAX;
-        self.mtu = mtu;
-        self.connection_number = connection_number;
-        self.current.clear();
+        self.packer.reset_classic(connection_number, mtu);
         self.datagrams.clear();
-        self.count = 0;
-    }
-
-    fn start_datagram(&mut self) {
-        self.current.clear();
-        self.current
-            .push(PacketProperty::Merged as u8 | (self.connection_number << 5));
-        self.count = 0;
     }
 
     fn push(&mut self, packet: &[u8]) {
@@ -6364,50 +5883,22 @@ impl MergedDatagramBuilder {
     }
 
     fn push_with_generation(&mut self, packet: &[u8], generation: u64) {
-        let framed_len = 2 + packet.len();
-        if self.count > 0 && self.current.len() + framed_len > self.mtu {
-            self.seal_datagram();
-        }
-        if framed_len + 1 > self.mtu {
-            // A single packet that cannot fit alongside others travels on its own.
-            if self.count > 0 {
-                self.seal_datagram();
-            }
-            self.datagrams.push(StagedDatagram {
-                bytes: packet.to_vec(),
-                oldest_generation: generation,
+        let staged = &mut self.datagrams;
+        self.packer.push_packet(packet, generation, |datagram| {
+            staged.push(StagedDatagram {
+                oldest_generation: datagram.oldest_generation,
+                bytes: datagram.into_bytes(),
             });
-            return;
-        }
-        if self.count == 0 && self.current.is_empty() {
-            self.start_datagram();
-        }
-        self.oldest_generation = self.oldest_generation.min(generation);
-        self.current
-            .extend_from_slice(&(packet.len() as u16).to_le_bytes());
-        self.current.extend_from_slice(packet);
-        self.count += 1;
+        });
     }
 
-    /// Move the in-progress datagram aside, unwrapping the single-packet case exactly as
-    /// `unpack_single_merged_packet` did.
     fn seal_datagram(&mut self) {
-        if self.count == 0 {
-            return;
+        if let Some(datagram) = self.packer.finish() {
+            self.datagrams.push(StagedDatagram {
+                oldest_generation: datagram.oldest_generation,
+                bytes: datagram.into_bytes(),
+            });
         }
-        let bytes = if self.count == 1 {
-            let bytes = unpack_single_merged_packet(&self.current);
-            self.current.clear();
-            bytes
-        } else {
-            std::mem::replace(&mut self.current, Vec::with_capacity(self.mtu))
-        };
-        self.datagrams.push(StagedDatagram {
-            bytes,
-            oldest_generation: self.oldest_generation,
-        });
-        self.oldest_generation = u64::MAX;
-        self.count = 0;
     }
 
     fn flush_for_peer(
@@ -7071,13 +6562,62 @@ mod tests {
     #[test]
     fn payload_patch_is_applied_during_copy() {
         let payload = Bytes::from_static(&[1, 2, 3, 4]);
-        let mut output = vec![0xaa, 0xbb];
-        extend_payload_with_patch(&mut output, &payload, Some((2, 9)));
-        assert_eq!(output, [0xaa, 0xbb, 1, 2, 9, 4]);
+        let mut output = Vec::new();
+        let packets = [(7, &payload, Some((2, 9))), (8, &payload, Some((99, 9)))];
+        framing::emit_unreliable(2, 7, true, &packets, |packet| {
+            output.push(packet.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(output, [[0x40, 7, 1, 2, 9, 4], [0x40, 8, 1, 2, 3, 4]]);
+        assert_eq!(&payload[..], &[1, 2, 3, 4]);
+    }
 
-        let mut unchanged = Vec::new();
-        extend_payload_with_patch(&mut unchanged, &payload, Some((99, 9)));
-        assert_eq!(unchanged, payload);
+    #[test]
+    fn classic_and_compact_scratch_preserve_singletons_and_recover_from_failed_emits() {
+        let packets = [
+            (5, Bytes::from_static(&[42])),
+            (6, Bytes::from_static(&[43])),
+        ];
+        for compact in [true, false] {
+            let failed = framing::emit_unreliable(1, 6, compact, &packets, |_| {
+                Err(TransportError::EventChannelClosed)
+            });
+            assert!(failed.is_err());
+            let mut output = Vec::new();
+            framing::emit_unreliable(1, 6, compact, &packets, |packet| {
+                output.push(packet.to_vec());
+                Ok(())
+            })
+            .unwrap();
+            if compact {
+                assert_eq!(output, [[0x20, 5, 42], [0x20, 6, 43]]);
+            } else {
+                assert_eq!(
+                    output,
+                    [[0x2c, 3, 0, 0x20, 5, 42], [0x2c, 3, 0, 0x20, 6, 43]]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn staging_keeps_the_minimum_generation_on_each_datagram() {
+        let mut builder = MergedDatagramBuilder::new();
+        builder.reset(3, 11);
+        builder.push_with_generation(&[1, 2, 3], 9);
+        builder.push_with_generation(&[4, 5, 6], 7);
+        builder.push_with_generation(&[8; 12], 5);
+        builder.push_with_generation(&[9], 11);
+        builder.seal_datagram();
+        let datagrams = builder.datagrams;
+        assert_eq!(datagrams.len(), 3);
+        assert_eq!(datagrams[0].bytes, [0x6c, 3, 0, 1, 2, 3, 3, 0, 4, 5, 6]);
+        assert_eq!(datagrams[0].oldest_generation, 7);
+        assert_eq!(datagrams[1].bytes, [8; 12]);
+        assert_eq!(datagrams[1].oldest_generation, 5);
+        assert_eq!(datagrams[2].bytes, [9]);
+        assert_eq!(datagrams[2].oldest_generation, 11);
     }
 
     #[test]
@@ -7284,13 +6824,9 @@ mod tests {
         assert_eq!(datagrams, vec![channeled]);
     }
 
-    /// The dispatch loop frames packets with `MergedDatagramBuilder` instead of
-    /// `build_merged_datagrams`. The two must stay byte-identical or real clients break, so
-    /// pin the equivalence across the size boundaries that exercise every branch: several
-    /// packets per datagram, an exact fit, an oversized single packet, and the single-packet
-    /// unwrap.
+    /// The staged and owned paths must select the same datagram boundaries.
     #[test]
-    fn merged_datagram_builder_matches_reference_framing() {
+    fn staged_and_owned_framing_match_across_mtu_boundaries() {
         let cases: Vec<Vec<Vec<u8>>> = vec![
             vec![],
             vec![vec![1, 2, 3]],
