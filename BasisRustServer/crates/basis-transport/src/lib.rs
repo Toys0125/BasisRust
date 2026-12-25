@@ -1,3 +1,22 @@
+pub mod framing;
+use framing::{
+    compact_raw_entry, iter_compact_merged, iter_merged, CompactEntry, COMPACT_CHANNEL_MASK,
+    COMPACT_LONG_LENGTH_FLAG, COMPACT_RAW_PACKET_FLAG,
+};
+pub mod wire;
+#[cfg(test)]
+use wire::ack_bit;
+use wire::{
+    build_ping_packet, build_pong_packet, parse_ack_header, reliable_window_capacity,
+    AckBitmapFilter, AckHeader, ACK_BITMAP_SIZE, LITENETLIB_MTU_STEPS, SOCKET_BUFFER_SIZE,
+    SOCKET_TTL,
+};
+pub use wire::{
+    dotnet_utc_ticks, relative_sequence, DeliveryMethod, PacketProperty, DEFAULT_WINDOW_SIZE,
+    LITENETLIB_CHANNELED_HEADER_SIZE, LITENETLIB_FRAGMENTED_HEADER_SIZE,
+    LITENETLIB_FRAGMENT_HEADER_SIZE, LITENETLIB_INITIAL_MTU, MAX_SEQUENCE,
+    RELIABLE_FRAGMENT_PAYLOAD_SIZE,
+};
 mod datagram_batch;
 #[cfg(target_os = "linux")]
 mod multi_send;
@@ -7,7 +26,7 @@ mod reliable_send;
 use reliable_send::{dequeue_reliable_window, record_pending_reliable};
 use reliable_send::{
     enqueue_reliable_batch, enqueue_reliable_payload, is_reliable_delivery,
-    record_pending_reliable_at_generation, reliable_window_capacity,
+    record_pending_reliable_at_generation,
 };
 mod sealed_inbound;
 
@@ -208,8 +227,6 @@ impl OrderedAdmissionState {
     }
 }
 
-pub const DEFAULT_WINDOW_SIZE: usize = 128;
-pub const MAX_SEQUENCE: u16 = 32768;
 const MAX_PENDING_RELIABLE_PER_PEER: usize = 4096;
 const MAX_QUEUED_RELIABLE_PACKETS_PER_PEER: usize = 8192;
 const MAX_QUEUED_RELIABLE_BYTES_PER_PEER: usize = 8 * 1024 * 1024;
@@ -228,21 +245,9 @@ const MAX_INCOMING_FRAGMENT_PARTS: usize = 128;
 const MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES: usize =
     MAX_INCOMING_FRAGMENT_PARTS * RELIABLE_FRAGMENT_PAYLOAD_SIZE;
 const MAX_ORDERED_DRAIN_PER_PEER_PER_PASS: usize = 256;
-const SOCKET_BUFFER_SIZE: usize = 32 * 1024 * 1024;
-const SOCKET_TTL: u32 = 255;
 const MAX_MERGED_PACKET_SIZE: usize = 1200;
-pub const LITENETLIB_INITIAL_MTU: usize = 1024;
-// The LiteNetLib client accepts this ladder. Grow only after it echoes our exact probe.
-const LITENETLIB_MTU_STEPS: [usize; 6] = [1024, 1164, 1392, 1404, 1424, 1432];
 const MTU_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_MTU_PROBE_ATTEMPTS: u8 = 4;
-pub const LITENETLIB_CHANNELED_HEADER_SIZE: usize = 4;
-pub const LITENETLIB_FRAGMENT_HEADER_SIZE: usize = 6;
-pub const LITENETLIB_FRAGMENTED_HEADER_SIZE: usize =
-    LITENETLIB_CHANNELED_HEADER_SIZE + LITENETLIB_FRAGMENT_HEADER_SIZE;
-pub const RELIABLE_FRAGMENT_PAYLOAD_SIZE: usize =
-    LITENETLIB_INITIAL_MTU - LITENETLIB_FRAGMENTED_HEADER_SIZE;
-
 /// Reliable window refill cadence. This is the throughput ceiling: a peer can move at most
 /// `DEFAULT_WINDOW_SIZE` messages per channel per pass, so the aggregate reliable rate is
 /// `DEFAULT_WINDOW_SIZE / RELIABLE_DISPATCH_INTERVAL` per peer per channel. The previous
@@ -326,95 +331,6 @@ impl UnreliablePacket for (u8, Bytes) {
     #[inline]
     fn interval_patch(&self) -> Option<(usize, u8)> {
         None
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum PacketProperty {
-    Unreliable = 0,
-    Channeled = 1,
-    Ack = 2,
-    Ping = 3,
-    Pong = 4,
-    ConnectRequest = 5,
-    ConnectAccept = 6,
-    Disconnect = 7,
-    UnconnectedMessage = 8,
-    MtuCheck = 9,
-    MtuOk = 10,
-    Broadcast = 11,
-    Merged = 12,
-    ShutdownOk = 13,
-    PeerNotFound = 14,
-    InvalidProtocol = 15,
-    NatMessage = 16,
-    Empty = 17,
-    CompactMerged = 18,
-}
-
-impl PacketProperty {
-    /// Lookup table for the 5-bit property field. Values above `CompactMerged` stay `None`.
-    /// The original match also compiled without an indirect jump in the Rust 1.99.0 probe;
-    /// compare optimized callers and measurements before assuming this table is faster.
-    const FROM_BYTE_TABLE: [Option<Self>; 32] = {
-        let mut table = [None; 32];
-        table[Self::Unreliable as u8 as usize] = Some(Self::Unreliable);
-        table[Self::Channeled as u8 as usize] = Some(Self::Channeled);
-        table[Self::Ack as u8 as usize] = Some(Self::Ack);
-        table[Self::Ping as u8 as usize] = Some(Self::Ping);
-        table[Self::Pong as u8 as usize] = Some(Self::Pong);
-        table[Self::ConnectRequest as u8 as usize] = Some(Self::ConnectRequest);
-        table[Self::ConnectAccept as u8 as usize] = Some(Self::ConnectAccept);
-        table[Self::Disconnect as u8 as usize] = Some(Self::Disconnect);
-        table[Self::UnconnectedMessage as u8 as usize] = Some(Self::UnconnectedMessage);
-        table[Self::MtuCheck as u8 as usize] = Some(Self::MtuCheck);
-        table[Self::MtuOk as u8 as usize] = Some(Self::MtuOk);
-        table[Self::Broadcast as u8 as usize] = Some(Self::Broadcast);
-        table[Self::Merged as u8 as usize] = Some(Self::Merged);
-        table[Self::ShutdownOk as u8 as usize] = Some(Self::ShutdownOk);
-        table[Self::PeerNotFound as u8 as usize] = Some(Self::PeerNotFound);
-        table[Self::InvalidProtocol as u8 as usize] = Some(Self::InvalidProtocol);
-        table[Self::NatMessage as u8 as usize] = Some(Self::NatMessage);
-        table[Self::Empty as u8 as usize] = Some(Self::Empty);
-        table[Self::CompactMerged as u8 as usize] = Some(Self::CompactMerged);
-        table
-    };
-
-    pub fn from_byte(value: u8) -> Option<Self> {
-        Self::FROM_BYTE_TABLE[(value & 0x1f) as usize]
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum DeliveryMethod {
-    ReliableUnordered = 0,
-    Sequenced = 1,
-    ReliableOrdered = 2,
-    ReliableSequenced = 3,
-    Unreliable = 4,
-}
-
-impl DeliveryMethod {
-    pub fn from_channel_id(channel_id: u8) -> Self {
-        match channel_id % 4 {
-            0 => Self::ReliableUnordered,
-            1 => Self::Sequenced,
-            2 => Self::ReliableOrdered,
-            _ => Self::ReliableSequenced,
-        }
-    }
-
-    pub fn channel_id(channel: u8, delivery: Self) -> u8 {
-        channel * 4
-            + match delivery {
-                Self::ReliableUnordered => 0,
-                Self::Sequenced => 1,
-                Self::ReliableOrdered => 2,
-                Self::ReliableSequenced => 3,
-                Self::Unreliable => 1,
-            }
     }
 }
 
@@ -854,11 +770,8 @@ impl MtuProbeState {
     fn accept_response(&mut self, bytes: &[u8], connection_number: u8) -> Option<usize> {
         let (mtu, token) = self.pending?;
         if bytes.len() != mtu
-            || bytes[0] != (PacketProperty::MtuOk as u8 | (connection_number << 5))
-            || bytes[1..5] != (mtu as i32).to_le_bytes()
+            || !wire::valid_mtu_packet(bytes, connection_number, PacketProperty::MtuOk)
             || bytes[5..13] != token.to_le_bytes()
-            || bytes[13..mtu - 4].iter().any(|&byte| byte != 0)
-            || bytes[mtu - 4..] != (mtu as i32).to_le_bytes()
         {
             return None;
         }
@@ -3308,14 +3221,6 @@ fn unpack_single_merged_packet(merged: &[u8]) -> Vec<u8> {
     merged[3..3 + size].to_vec()
 }
 
-/// Compact-merge framing flags. The tag byte carries LONG_LENGTH (u16 length
-/// follows) or a single u8 length, RAW_PACKET (the entry is a complete
-/// LiteNetLib packet replayed verbatim) or an Unreliable payload whose 2-byte
-/// header is stripped, plus a 6-bit channel for non-raw entries.
-const COMPACT_LONG_LENGTH_FLAG: u8 = 0x80;
-const COMPACT_RAW_PACKET_FLAG: u8 = 0x40;
-const COMPACT_CHANNEL_MASK: u8 = 0x3f;
-
 /// Header bytes (tag + length) for one compact Unreliable entry.
 fn compact_entry_header_len(payload_len: usize) -> usize {
     if payload_len <= u8::MAX as usize {
@@ -3353,20 +3258,6 @@ fn compact_unreliable_entry(packet: &[u8]) -> Option<(u8, &[u8])> {
         return None;
     }
     Some((channel, &packet[2..]))
-}
-
-/// Classify a fully built Channeled/Ack packet as a raw compact entry.
-/// Both decoders require raw payloads to be at least 4 bytes (the LiteNetLib
-/// channeled header) with a long-form length if and only if the packet
-/// exceeds 255 bytes.
-fn compact_raw_entry(packet: &[u8]) -> Option<&[u8]> {
-    if packet.len() < LITENETLIB_CHANNELED_HEADER_SIZE || packet.len() > u16::MAX as usize {
-        return None;
-    }
-    match PacketProperty::from_byte(packet[0]) {
-        Some(PacketProperty::Channeled) | Some(PacketProperty::Ack) => Some(packet),
-        _ => None,
-    }
 }
 
 fn push_compact_raw_entry(output: &mut Vec<u8>, packet: &[u8]) {
@@ -4185,11 +4076,10 @@ async fn dispatch_wire_frame(
         }
         PacketProperty::Ack => {
             if let Some(peer) = active_peer {
-                if !is_valid_ack_packet(bytes) {
-                    return Ok(());
+                if let Some(ack) = parse_ack_header(bytes) {
+                    *peer.last_seen.lock() = Instant::now();
+                    apply_ack(peer, ack, Some(&handle.stats));
                 }
-                *peer.last_seen.lock() = Instant::now();
-                process_ack(peer, bytes, Some(&handle.stats));
             }
         }
         PacketProperty::Channeled | PacketProperty::Unreliable => {
@@ -5554,6 +5444,13 @@ fn next_sequenced_channel_sequence(
     *sequence
 }
 
+#[cfg(test)]
+fn process_ack(peer: &PeerState, bytes: &[u8], stats: Option<&TransportStats>) {
+    if let Some(ack) = parse_ack_header(bytes) {
+        apply_ack(peer, ack, stats);
+    }
+}
+
 /// Apply an incoming ACK window.
 ///
 /// Any in-flight packet the ACK covers is released, wherever it sits in the channel's deque.
@@ -5562,25 +5459,14 @@ fn next_sequenced_channel_sequence(
 /// unacknowledged forever, every later ACK would compare negative against it, and the send
 /// window would deadlock permanently. The window is at most `DEFAULT_WINDOW_SIZE` deep, so
 /// scanning it is cheap -- and it is per channel, unlike the previous whole-peer scan.
-fn process_ack(peer: &PeerState, bytes: &[u8], stats: Option<&TransportStats>) {
-    if bytes.len() < LITENETLIB_CHANNELED_HEADER_SIZE {
-        return cold_rejected_ack();
-    }
-    let channel_id = bytes[3];
-    let sequenced = channel_id % 4 == DeliveryMethod::ReliableSequenced as u8;
-    let expected_size = if sequenced {
-        LITENETLIB_CHANNELED_HEADER_SIZE
-    } else {
-        LITENETLIB_CHANNELED_HEADER_SIZE + (DEFAULT_WINDOW_SIZE - 1) / 8 + 2
-    };
-    if bytes.len() != expected_size {
-        return cold_rejected_ack();
-    }
-    let ack_window_start = u16::from_le_bytes([bytes[1], bytes[2]]);
-    if sequenced {
-        if ack_window_start >= MAX_SEQUENCE {
-            return cold_rejected_ack();
-        }
+fn apply_ack(peer: &PeerState, ack: AckHeader<'_>, stats: Option<&TransportStats>) {
+    let AckHeader {
+        channel_id,
+        window_start: ack_window_start,
+        bits: ack_bits,
+        ..
+    } = ack;
+    if ack_bits.is_empty() {
         let mut pending = peer.pending_reliable.lock();
         let Some(queue) = pending.get_mut(&channel_id) else {
             return cold_rejected_ack();
@@ -5608,42 +5494,19 @@ fn process_ack(peer: &PeerState, bytes: &[u8], stats: Option<&TransportStats>) {
         }
         return;
     }
-    let ack_bits = &bytes[4..];
     let mut pending = peer.pending_reliable.lock();
     let Some(queue) = pending.get_mut(&channel_id) else {
         drop(pending);
         cold_ack_unknown_channel(stats);
         return;
     };
-    // LiteNetLib `ReliableChannel.ProcessAck` bounds check, reproduced exactly: the ACK's
-    // window start has to be a legal sequence and has to sit within one window *ahead* of our
-    // own oldest unacknowledged packet. Anything else is a stale or forged ACK and is dropped
-    // whole, rather than partially believed.
-    if ack_window_start >= MAX_SEQUENCE {
+    let oldest = queue.front().map_or(0, |item| item.sequence);
+    let Some(filter) = AckBitmapFilter::new(oldest, ack_window_start, ack_bits) else {
         return cold_rejected_ack();
-    }
-    let local_window_start = queue.front().map(|item| item.sequence).unwrap_or(0);
-    let window_rel = relative_sequence(local_window_start, ack_window_start);
-    if window_rel < 0 || window_rel as usize >= DEFAULT_WINDOW_SIZE {
-        return;
-    }
-    let mut released = 0usize;
-    queue.retain(|item| {
-        // C# stops walking pending sequences once they are beyond this ACK window. Without
-        // this bound, an old ACK for bits 0..9 would also release sequences 128..137 because
-        // the absolute 128-bit bitmap aliases them.
-        let relative = relative_sequence(item.sequence, ack_window_start);
-        // ACK bits are *absolute*: bit `sequence % DEFAULT_WINDOW_SIZE`, not an offset from
-        // `window_start`. That is what LiteNetLib does on both sides, and the window start is
-        // only the bounds check above. Modulo-128 is a bijection across any 128 consecutive
-        // sequences, so within the window a set bit identifies exactly one sequence.
-        let acknowledged = relative < DEFAULT_WINDOW_SIZE as i32
-            && ack_bit(ack_bits, item.sequence as usize % DEFAULT_WINDOW_SIZE);
-        if acknowledged {
-            released += 1;
-        }
-        !acknowledged
-    });
+    };
+    let before = queue.len();
+    queue.retain(|item| !filter.acknowledges(item.sequence));
+    let released = before - queue.len();
     if queue.is_empty() {
         pending.remove(&channel_id);
     }
@@ -5676,14 +5539,6 @@ fn cold_ack_unknown_channel(stats: Option<&TransportStats>) {
     }
 }
 
-#[inline]
-fn ack_bit(ack_bits: &[u8], bit: usize) -> bool {
-    ack_bits
-        .get(bit / 8)
-        .map(|byte| (byte & (1 << (bit % 8))) != 0)
-        .unwrap_or(false)
-}
-
 fn queue_ack(peer: &PeerState, channel_id: u8, sequence: u16) {
     if sequence >= MAX_SEQUENCE {
         return;
@@ -5695,7 +5550,7 @@ fn queue_ack(peer: &PeerState, channel_id: u8, sequence: u16) {
         // wire, and the peer rejects an ACK whose window start is not within one window of its
         // own oldest unacknowledged packet -- so this has to match the C# exactly.
         window_start: 0,
-        bits: vec![0; (DEFAULT_WINDOW_SIZE - 1) / 8 + 2],
+        bits: vec![0; ACK_BITMAP_SIZE],
         dirty: false,
     });
 
@@ -5887,20 +5742,8 @@ async fn send_pong(
     connection_number: u8,
     sequence: u16,
 ) -> Result<()> {
-    let mut writer = NetWriter::with_capacity(11);
-    writer.put_u8(PacketProperty::Pong as u8 | (connection_number << 5));
-    writer.put_u16(sequence);
-    writer.put_i64(dotnet_utc_ticks());
-    handle
-        .send_control_reply(writer.as_slice(), remote_addr)
-        .await
-}
-
-fn build_ping_packet(connection_number: u8, sequence: u16) -> Vec<u8> {
-    let mut writer = NetWriter::with_capacity(3);
-    writer.put_u8(PacketProperty::Ping as u8 | (connection_number << 5));
-    writer.put_u16(sequence);
-    writer.into_vec()
+    let pong = build_pong_packet(connection_number, sequence);
+    handle.send_control_reply(&pong, remote_addr).await
 }
 
 async fn send_mtu_ok(
@@ -5924,17 +5767,14 @@ async fn process_merged_packet(
     bytes: &[u8],
     peer: &Arc<PeerState>,
 ) -> Result<()> {
-    if !is_well_formed_merged(bytes) {
+    let Some(entries) = iter_merged(bytes) else {
         return Ok(());
-    }
-    let mut entries = &bytes[1..];
-    while !entries.is_empty() && !peer.read_gate.is_closed() {
-        let size = usize::from(u16::from_le_bytes([entries[0], entries[1]]));
-        let packet = &entries[2..2 + size];
-        entries = &entries[2 + size..];
-        if !is_nested_merged_packet(packet)
-            && !dispatch_server_info(handle, tx, remote_addr, packet)?
-        {
+    };
+    for packet in entries {
+        if peer.read_gate.is_closed() {
+            break;
+        }
+        if !dispatch_server_info(handle, tx, remote_addr, packet)? {
             dispatch_inner_wire_frame(handle, tx, remote_addr, packet, peer).await?;
         }
     }
@@ -5967,97 +5807,6 @@ async fn dispatch_inner_wire_frame(
     .await
 }
 
-fn is_nested_merged_packet(bytes: &[u8]) -> bool {
-    bytes.first().is_some_and(|header| {
-        matches!(
-            PacketProperty::from_byte(*header),
-            Some(PacketProperty::Merged | PacketProperty::CompactMerged)
-        )
-    })
-}
-
-fn is_well_formed_merged(bytes: &[u8]) -> bool {
-    let mut position = 1usize;
-    let mut valid_packets = 0usize;
-    while position < bytes.len() {
-        if bytes.len() - position < 2 {
-            return false;
-        }
-        let size = u16::from_le_bytes([bytes[position], bytes[position + 1]]) as usize;
-        position += 2;
-        if size == 0 || size > bytes.len() - position {
-            return false;
-        }
-        let packet = &bytes[position..position + size];
-        if !is_nested_merged_packet(packet) {
-            if !is_valid_merged_packet(packet) {
-                return false;
-            }
-            valid_packets += 1;
-        }
-        position += size;
-    }
-    valid_packets > 0
-}
-
-enum CompactEntry<'a> {
-    Raw(&'a [u8]),
-    Unreliable(u8, &'a [u8]),
-}
-
-fn next_compact_entry<'a>(entries: &mut &'a [u8]) -> Option<CompactEntry<'a>> {
-    let (&tag, tail) = entries.split_first()?;
-    let (len, rest) = if tag & COMPACT_LONG_LENGTH_FLAG != 0 {
-        let (length, rest) = tail.split_at_checked(2)?;
-        let len = usize::from(u16::from_le_bytes([length[0], length[1]]));
-        if len <= u8::MAX as usize {
-            return None;
-        }
-        (len, rest)
-    } else {
-        let (&len, rest) = tail.split_first()?;
-        (usize::from(len), rest)
-    };
-    let (payload, rest) = rest.split_at_checked(len)?;
-    let channel = tag & COMPACT_CHANNEL_MASK;
-    let entry = if tag & COMPACT_RAW_PACKET_FLAG != 0 {
-        if channel != 0 || compact_raw_entry(payload).is_none() {
-            return None;
-        }
-        CompactEntry::Raw(payload)
-    } else {
-        CompactEntry::Unreliable(channel, payload)
-    };
-    *entries = rest;
-    Some(entry)
-}
-
-fn is_well_formed_compact_merged(bytes: &[u8]) -> bool {
-    let Some(mut entries) = bytes.get(1..).filter(|tail| !tail.is_empty()) else {
-        return false;
-    };
-    while !entries.is_empty() {
-        if next_compact_entry(&mut entries).is_none() {
-            return false;
-        }
-    }
-    true
-}
-
-fn is_valid_ack_packet(bytes: &[u8]) -> bool {
-    if bytes.len() < LITENETLIB_CHANNELED_HEADER_SIZE {
-        return false;
-    }
-    let channel_id = bytes[3];
-    let sequenced = channel_id % 4 == DeliveryMethod::ReliableSequenced as u8;
-    let expected_size = if sequenced {
-        LITENETLIB_CHANNELED_HEADER_SIZE
-    } else {
-        LITENETLIB_CHANNELED_HEADER_SIZE + (DEFAULT_WINDOW_SIZE - 1) / 8 + 2
-    };
-    bytes.len() == expected_size && u16::from_le_bytes([bytes[1], bytes[2]]) < MAX_SEQUENCE
-}
-
 fn is_valid_ping(bytes: &[u8]) -> bool {
     bytes.len() == 3
 }
@@ -6066,17 +5815,10 @@ fn is_valid_pong(bytes: &[u8]) -> bool {
     bytes.len() == 11
 }
 
+#[inline]
 fn is_valid_mtu_check(bytes: &[u8], connection_number: u8) -> bool {
-    let Some(&size) = LITENETLIB_MTU_STEPS
-        .iter()
-        .find(|&&size| bytes.len() == size)
-    else {
-        return false;
-    };
-    bytes[0] == (PacketProperty::MtuCheck as u8 | (connection_number << 5))
-        && bytes[1..5] == (size as i32).to_le_bytes()
-        && bytes[13..size - 4].iter().all(|&byte| byte == 0)
-        && bytes[size - 4..] == (size as i32).to_le_bytes()
+    LITENETLIB_MTU_STEPS.contains(&bytes.len())
+        && wire::validate_mtu_probe(bytes, connection_number)
 }
 
 async fn process_compact_merged_packet(
@@ -6087,44 +5829,32 @@ async fn process_compact_merged_packet(
     bytes: &[u8],
     peer: &Arc<PeerState>,
 ) -> Result<()> {
-    if !matches_connection(handle, peer, connection_number) || !is_well_formed_compact_merged(bytes)
-    {
+    if !matches_connection(handle, peer, connection_number) {
         return Ok(());
     }
-    let mut entries = &bytes[1..];
-    while !peer.read_gate.is_closed() {
-        match next_compact_entry(&mut entries) {
-            Some(CompactEntry::Raw(packet)) => {
+    let Some(entries) = iter_compact_merged(bytes) else {
+        return Ok(());
+    };
+    for entry in entries {
+        if peer.read_gate.is_closed() {
+            break;
+        }
+        match entry {
+            CompactEntry::Raw(packet) => {
                 dispatch_inner_wire_frame(handle, tx, remote_addr, packet, peer).await?
             }
-            Some(CompactEntry::Unreliable(channel, payload)) => {
-                dispatch_message(handle, tx, peer, MessageFrame::unreliable(channel, payload))
-                    .await?
+            CompactEntry::Unreliable(channel, payload) => {
+                *peer.last_seen.lock() = Instant::now();
+                dispatch_lossy_message(
+                    handle,
+                    tx,
+                    peer,
+                    MessageFrame::unreliable(channel, payload),
+                )?
             }
-            None => break,
         }
     }
     Ok(())
-}
-
-fn is_valid_merged_packet(bytes: &[u8]) -> bool {
-    let Some(property) = bytes
-        .first()
-        .and_then(|header| PacketProperty::from_byte(*header))
-    else {
-        return false;
-    };
-    let header_size = match property {
-        PacketProperty::Unreliable => 2,
-        PacketProperty::Channeled | PacketProperty::Ack => 4,
-        PacketProperty::Ping => 3,
-        PacketProperty::Pong => 11,
-        PacketProperty::ConnectRequest => 18,
-        PacketProperty::ConnectAccept => 15,
-        PacketProperty::Disconnect => 9,
-        _ => 1,
-    };
-    bytes.len() >= header_size
 }
 
 async fn timeout_loop(handle: TransportHandle, tx: mpsc::Sender<ServerEvent>) {
@@ -6761,29 +6491,6 @@ fn peer_send_turn(
         }
     }
     true
-}
-
-/// Compare LiteNetLib sequence numbers across the wrapping sequence space.
-pub fn relative_sequence(seq: u16, expected: u16) -> i32 {
-    let seq = seq as i32;
-    let expected = expected as i32;
-    let diff = seq - expected;
-    if diff <= -((MAX_SEQUENCE / 2) as i32) {
-        diff + MAX_SEQUENCE as i32
-    } else if diff >= (MAX_SEQUENCE / 2) as i32 {
-        diff - MAX_SEQUENCE as i32
-    } else {
-        diff
-    }
-}
-
-/// LiteNetLib connection and pong timestamps use .NET UTC ticks.
-pub fn dotnet_utc_ticks() -> i64 {
-    const TICKS_AT_UNIX_EPOCH: i64 = 621_355_968_000_000_000;
-    let unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    TICKS_AT_UNIX_EPOCH + unix.as_secs() as i64 * 10_000_000 + (unix.subsec_nanos() / 100) as i64
 }
 
 pub fn any_addr(port: u16) -> SocketAddr {
@@ -7883,11 +7590,11 @@ mod tests {
             1,
             0,
         ];
-        assert!(is_well_formed_merged(&valid_merged));
-        assert!(!is_well_formed_merged(&valid_merged[..5]));
+        assert!(iter_merged(&valid_merged).is_some());
+        assert!(iter_merged(&valid_merged[..5]).is_none());
         let valid_compact = [PacketProperty::CompactMerged as u8, channels::CHAT, 1, 0x42];
-        assert!(is_well_formed_compact_merged(&valid_compact));
-        assert!(!is_well_formed_compact_merged(&valid_compact[..3]));
+        assert!(iter_compact_merged(&valid_compact).is_some());
+        assert!(iter_compact_merged(&valid_compact[..3]).is_none());
     }
 
     #[tokio::test]

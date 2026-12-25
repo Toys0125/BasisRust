@@ -1,10 +1,12 @@
 //! Reliable admission, send-window accounting and session completion fences.
+#[cfg(test)]
+use super::reliable_window_capacity;
 use super::{
-    relative_sequence, DeliveryMethod, OutgoingReliable, PeerSession, PeerState, PendingReliable,
-    ReliableFragment, TransportHandle, TransportStats, DEFAULT_WINDOW_SIZE,
-    LITENETLIB_CHANNELED_HEADER_SIZE, LITENETLIB_FRAGMENTED_HEADER_SIZE,
-    MAX_INCOMING_FRAGMENT_PARTS, MAX_PENDING_RELIABLE_PER_PEER, MAX_QUEUED_RELIABLE_BYTES_PER_PEER,
-    MAX_QUEUED_RELIABLE_PACKETS_PER_PEER, MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES,
+    DeliveryMethod, OutgoingReliable, PeerSession, PeerState, PendingReliable, ReliableFragment,
+    TransportHandle, TransportStats, LITENETLIB_CHANNELED_HEADER_SIZE,
+    LITENETLIB_FRAGMENTED_HEADER_SIZE, MAX_INCOMING_FRAGMENT_PARTS, MAX_PENDING_RELIABLE_PER_PEER,
+    MAX_QUEUED_RELIABLE_BYTES_PER_PEER, MAX_QUEUED_RELIABLE_PACKETS_PER_PEER,
+    MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES,
 };
 #[cfg(test)]
 use std::collections::VecDeque;
@@ -167,18 +169,6 @@ pub(super) fn is_reliable_delivery(delivery: DeliveryMethod) -> bool {
             | DeliveryMethod::ReliableOrdered
             | DeliveryMethod::ReliableSequenced
     )
-}
-
-/// Number of new sequence values that fit before the LiteNetLib send-window span reaches 128.
-/// The oldest unacknowledged packet, not the number of outstanding packets, anchors the window:
-/// an ACK for sequence 1 cannot make room for sequence 128 while sequence 0 is still missing.
-pub(super) fn reliable_window_capacity(next_sequence: u16, oldest_unacked: Option<u16>) -> usize {
-    let window_start = oldest_unacked.unwrap_or(next_sequence);
-    let span = relative_sequence(next_sequence, window_start);
-    if !(0..=DEFAULT_WINDOW_SIZE as i32).contains(&span) {
-        return 0;
-    }
-    DEFAULT_WINDOW_SIZE - span as usize
 }
 
 #[cfg(test)]
