@@ -201,25 +201,6 @@ fn dense_voice_enabled(transport: &TransportHandle) -> bool {
     cfg!(target_os = "linux") && transport.compact_merge_send()
 }
 
-#[cfg(test)]
-fn admit_upload(
-    peers: &DashMap<PeerId, ConnectedPeer>,
-    budget: &upload_budget::UploadBudget,
-    peer: PeerId,
-    session: &PeerSession,
-    bytes: usize,
-    delivery: DeliveryMethod,
-) -> bool {
-    let bucket = peers.get(&peer).and_then(|connected| {
-        connected
-            .session
-            .as_ref()
-            .filter(|current| current.same_connection(session))
-            .map(|_| connected.upload_bucket.clone())
-    });
-    bucket.is_some_and(|bucket| budget.admit(&bucket, bytes, delivery))
-}
-
 pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> {
     let voice = Arc::new(VoiceInbox::default());
     let avatars = Arc::new(Mutex::new(HashMap::<PeerId, AvatarPending>::new()));
@@ -356,40 +337,32 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
                 *channel,
                 channels::VOICE | channels::VOICE_LARGE | channels::SHOUT_VOICE
             );
-            if (!is_voice && !is_avatar_input(event)) || !upload_budget::best_effort(*delivery) {
+            let is_avatar = is_avatar_input(event);
+            if (!is_voice && !is_avatar) || !upload_budget::best_effort(*delivery) {
                 // Reliable data uses the async handler, including explicit disconnect
                 // on admission rejection. It must not be silently coalesced here.
                 return false;
             }
-            if is_voice || is_avatar_input(event) {
-                statistics.inbound_packets.fetch_add(1, Ordering::Relaxed);
-            }
-            if is_avatar_input(event) {
+            statistics.inbound_packets.fetch_add(1, Ordering::Relaxed);
+            if is_avatar {
                 statistics.avatar_received.fetch_add(1, Ordering::Relaxed);
             }
-            // Do not allocate queues for unauthenticated senders.
-            let Some(upload_bucket) = authenticated.get(peer).and_then(|connected| {
-                connected
-                    .session
-                    .as_ref()
-                    .filter(|current| current.same_connection(&session))
-                    .map(|_| connected.upload_bucket.clone())
-            }) else {
-                if is_voice {
-                    statistics.voice_rejected.fetch_add(1, Ordering::Relaxed);
-                }
-                if is_avatar_input(event) {
-                    statistics.avatar_rejected.fetch_add(1, Ordering::Relaxed);
-                }
-                return true;
-            };
             if is_voice && (payload.is_empty() || payload.len() > MAX_VOICE_PAYLOAD) {
                 statistics.voice_rejected.fetch_add(1, Ordering::Relaxed);
                 return true;
             }
-            if !upload_budget.admit(&upload_bucket, payload.len(), *delivery) {
-                if is_avatar_input(event) {
+            // Do not allocate queues for unauthenticated or over-budget senders.
+            if let Err(reason) = upload_budget.admit_upload(
+                &authenticated,
+                *peer,
+                Some(&session),
+                payload.len(),
+                *delivery,
+            ) {
+                if is_avatar {
                     statistics.avatar_rejected.fetch_add(1, Ordering::Relaxed);
+                } else if reason == upload_budget::UploadRejection::StaleSession {
+                    statistics.voice_rejected.fetch_add(1, Ordering::Relaxed);
                 }
                 return true;
             }
@@ -893,14 +866,16 @@ mod tests {
         let inbox = VoiceInbox::default();
         let now = Instant::now();
         for sequence in 0..10 {
-            if admit_upload(
-                &peers,
-                &budget,
-                peer,
-                &session,
-                100,
-                DeliveryMethod::Unreliable,
-            ) {
+            if budget
+                .admit_upload(
+                    &peers,
+                    peer,
+                    Some(&session),
+                    100,
+                    DeliveryMethod::Unreliable,
+                )
+                .is_ok()
+            {
                 inbox.push(peer, input(&session, channels::VOICE, sequence, now));
             }
         }
@@ -914,22 +889,27 @@ mod tests {
         replacement.session = Some(replacement_session.clone());
         assert!(!Arc::ptr_eq(&old_bucket, &replacement.upload_bucket));
         peers.insert(peer, replacement);
-        assert!(!admit_upload(
-            &peers,
-            &budget,
-            peer,
-            &session,
-            1,
-            DeliveryMethod::Unreliable
-        ));
-        assert!(admit_upload(
-            &peers,
-            &budget,
-            peer,
-            &replacement_session,
-            200,
-            DeliveryMethod::Sequenced
-        ));
+        assert_eq!(
+            budget.admit_upload(
+                &peers,
+                peer,
+                Some(&session),
+                1,
+                DeliveryMethod::ReliableOrdered,
+            ),
+            Err(upload_budget::UploadRejection::StaleSession)
+        );
+        assert_eq!(budget.snapshot().rejected_messages, 8);
+        assert_eq!(budget.snapshot().reliable_rejections, 0);
+        budget
+            .admit_upload(
+                &peers,
+                peer,
+                Some(&replacement_session),
+                200,
+                DeliveryMethod::Sequenced,
+            )
+            .unwrap();
         assert_eq!(budget.snapshot().accepted_bytes, 400);
     }
 

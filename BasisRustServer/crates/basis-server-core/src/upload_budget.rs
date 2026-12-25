@@ -1,5 +1,6 @@
 //! Per-connection application upload admission, before coalescing or fanout.
 use super::*;
+use crate::benchmark_validation::Counter;
 
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
 pub const BURST_SECONDS: u64 = 2;
@@ -66,25 +67,23 @@ pub struct UploadBudgetSnapshot {
     pub image_exempt_bytes: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum UploadRejection {
+    StaleSession,
+    RateLimited,
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct UploadBudget {
     pub rate: AtomicU64,
-    #[cfg(any(feature = "benchmark-validation", test))]
-    accepted_messages: AtomicU64,
-    #[cfg(any(feature = "benchmark-validation", test))]
-    accepted_bytes: AtomicU64,
-    #[cfg(any(feature = "benchmark-validation", test))]
-    rejected_messages: AtomicU64,
-    #[cfg(any(feature = "benchmark-validation", test))]
-    rejected_bytes: AtomicU64,
-    #[cfg(any(feature = "benchmark-validation", test))]
-    reliable_rejections: AtomicU64,
-    #[cfg(any(feature = "benchmark-validation", test))]
-    oversized_reliable_messages: AtomicU64,
-    #[cfg(any(feature = "benchmark-validation", test))]
-    image_exempt_messages: AtomicU64,
-    #[cfg(any(feature = "benchmark-validation", test))]
-    image_exempt_bytes: AtomicU64,
+    accepted_messages: Counter,
+    accepted_bytes: Counter,
+    rejected_messages: Counter,
+    rejected_bytes: Counter,
+    reliable_rejections: Counter,
+    oversized_reliable_messages: Counter,
+    image_exempt_messages: Counter,
+    image_exempt_bytes: Counter,
 }
 
 #[cfg(not(any(feature = "benchmark-validation", test)))]
@@ -133,62 +132,69 @@ impl UploadBudget {
     pub fn new(rate: u64) -> Self {
         Self {
             rate: AtomicU64::new(rate),
-            #[cfg(any(feature = "benchmark-validation", test))]
-            accepted_messages: AtomicU64::new(0),
-            #[cfg(any(feature = "benchmark-validation", test))]
-            accepted_bytes: AtomicU64::new(0),
-            #[cfg(any(feature = "benchmark-validation", test))]
-            rejected_messages: AtomicU64::new(0),
-            #[cfg(any(feature = "benchmark-validation", test))]
-            rejected_bytes: AtomicU64::new(0),
-            #[cfg(any(feature = "benchmark-validation", test))]
-            reliable_rejections: AtomicU64::new(0),
-            #[cfg(any(feature = "benchmark-validation", test))]
-            oversized_reliable_messages: AtomicU64::new(0),
-            #[cfg(any(feature = "benchmark-validation", test))]
-            image_exempt_messages: AtomicU64::new(0),
-            #[cfg(any(feature = "benchmark-validation", test))]
-            image_exempt_bytes: AtomicU64::new(0),
+            ..Self::default()
         }
     }
 
-    pub fn admit(&self, bucket: &Mutex<Bucket>, bytes: usize, delivery: DeliveryMethod) -> bool {
+    /// Charge this connection before coalescing or fanout. A stale event must
+    /// neither spend a replacement's budget nor trigger its disconnection.
+    pub(super) fn admit_upload(
+        &self,
+        peers: &DashMap<PeerId, ConnectedPeer>,
+        peer: PeerId,
+        session: Option<&PeerSession>,
+        bytes: usize,
+        delivery: DeliveryMethod,
+    ) -> Result<(), UploadRejection> {
+        let bucket = peers
+            .get(&peer)
+            .and_then(|connected| {
+                let matches = match (session, connected.session.as_ref()) {
+                    (Some(expected), Some(current)) => current.same_connection(expected),
+                    (None, None) => true, // Sessionless application fixtures.
+                    _ => false,
+                };
+                matches.then(|| connected.upload_bucket.clone())
+            })
+            .ok_or(UploadRejection::StaleSession)?;
+        // Release the map guard before taking the per-connection lock.
+        self.admit(&bucket, bytes, delivery)
+            .then_some(())
+            .ok_or(UploadRejection::RateLimited)
+    }
+
+    fn admit(&self, bucket: &Mutex<Bucket>, bytes: usize, delivery: DeliveryMethod) -> bool {
         let rate = self.rate.load(Ordering::Relaxed);
+        let reliable = !best_effort(delivery);
         let allowed = bucket
             .lock()
-            .admit_at(rate, bytes, Instant::now(), !best_effort(delivery));
-        #[cfg(any(feature = "benchmark-validation", test))]
-        {
-            if allowed {
-                if rate != 0
-                    && !best_effort(delivery)
-                    && (bytes as u128) > u128::from(rate) * u128::from(BURST_SECONDS)
-                {
-                    self.oversized_reliable_messages
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                self.accepted_messages.fetch_add(1, Ordering::Relaxed);
-                self.accepted_bytes
-                    .fetch_add(bytes as u64, Ordering::Relaxed);
-            } else {
-                self.rejected_messages.fetch_add(1, Ordering::Relaxed);
-                self.rejected_bytes
-                    .fetch_add(bytes as u64, Ordering::Relaxed);
-                if !best_effort(delivery) {
-                    self.reliable_rejections.fetch_add(1, Ordering::Relaxed);
-                }
+            .admit_at(rate, bytes, Instant::now(), reliable);
+        if allowed {
+            if rate != 0
+                && reliable
+                && (bytes as u128) > u128::from(rate) * u128::from(BURST_SECONDS)
+            {
+                self.oversized_reliable_messages
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            self.accepted_messages.fetch_add(1, Ordering::Relaxed);
+            self.accepted_bytes
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+        } else {
+            self.rejected_messages.fetch_add(1, Ordering::Relaxed);
+            self.rejected_bytes
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+            if reliable {
+                self.reliable_rejections.fetch_add(1, Ordering::Relaxed);
             }
         }
         allowed
     }
 
-    pub fn exempt_image(&self, _bytes: usize) {
-        #[cfg(any(feature = "benchmark-validation", test))]
-        {
-            self.image_exempt_messages.fetch_add(1, Ordering::Relaxed);
-            self.image_exempt_bytes
-                .fetch_add(_bytes as u64, Ordering::Relaxed);
-        }
+    pub fn exempt_image(&self, bytes: usize) {
+        self.image_exempt_messages.fetch_add(1, Ordering::Relaxed);
+        self.image_exempt_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     #[cfg(any(feature = "benchmark-validation", test))]

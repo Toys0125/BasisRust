@@ -3436,26 +3436,26 @@ async fn handle_message(
             && is_image_scene_upload(state, &payload);
         if image {
             state.upload_budget.exempt_image(payload.len());
-        } else {
-            let bucket = state.authenticated_peers.get(&peer).and_then(|connected| {
-                let matches = match (session, connected.session.as_ref()) {
-                    (Some(expected), Some(current)) => current.same_connection(expected),
-                    (None, None) => true,
-                    _ => false,
-                };
-                matches.then(|| connected.upload_bucket.clone())
-            });
-            let Some(bucket) = bucket else {
-                return Ok(());
-            };
-            if !state.upload_budget.admit(&bucket, payload.len(), delivery) {
-                if !upload_budget::best_effort(delivery) {
-                    if let Some(session) = session {
-                        request_disconnect(state, session, "Application upload rate limit exceeded (MaxUploadBytesPerSecondPerPlayer)").await?;
-                    }
+        } else if let Err(reason) = state.upload_budget.admit_upload(
+            &state.authenticated_peers,
+            peer,
+            session,
+            payload.len(),
+            delivery,
+        ) {
+            if reason == upload_budget::UploadRejection::RateLimited
+                && !upload_budget::best_effort(delivery)
+            {
+                if let Some(session) = session {
+                    request_disconnect(
+                        state,
+                        session,
+                        "Application upload rate limit exceeded (MaxUploadBytesPerSecondPerPlayer)",
+                    )
+                    .await?;
                 }
-                return Ok(());
             }
+            return Ok(());
         }
     }
     match channel {
