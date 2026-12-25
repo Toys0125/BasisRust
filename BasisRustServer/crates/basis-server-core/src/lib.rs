@@ -13,6 +13,7 @@ mod gpu_distance;
 mod gpu_distance_backend;
 mod gpu_distance_types;
 mod gpu_policy;
+mod health;
 mod image_cache;
 mod image_governor;
 #[cfg(test)]
