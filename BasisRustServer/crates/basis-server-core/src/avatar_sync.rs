@@ -267,8 +267,6 @@ impl LazyQualityFrame {
 struct LazyDeltaFrame {
     current: Arc<LazyQualityFrame>,
     baseline: Arc<LazyQualityFrame>,
-    outbound_sequence: u8,
-    base_sequence: u8,
     deltas: [OnceLock<Option<PreSerializedDelta>>; 4],
     #[cfg(test)]
     init_counts: [AtomicU64; 4],
@@ -278,36 +276,28 @@ impl LazyDeltaFrame {
     fn new(
         current: Arc<LazyQualityFrame>,
         baseline: Arc<LazyQualityFrame>,
-        outbound_sequence: u8,
-        base_sequence: u8,
         high_delta: &[u8],
-        pool: &BytePool,
-        profiler: &BsrProfiler,
-    ) -> Result<Arc<Self>> {
-        let frame = Self {
-            current,
-            baseline,
-            outbound_sequence,
-            base_sequence,
-            deltas: std::array::from_fn(|_| OnceLock::new()),
-            #[cfg(test)]
-            init_counts: std::array::from_fn(|_| AtomicU64::new(0)),
-        };
-        let high_additional = frame
-            .current
-            .quality(pool, profiler, BitQuality::High)?
-            .map(|packet| packet.additional_data.as_ref())
-            .unwrap_or(&[]);
+    ) -> Arc<Self> {
+        debug_assert_eq!(current.source_quality, BitQuality::High);
+        debug_assert_eq!(baseline.source_quality, BitQuality::High);
         let high = pre_serialize_delta(
-            frame.current.peer_id,
-            outbound_sequence,
-            base_sequence,
+            current.peer_id,
+            current.outbound_sequence,
+            baseline.outbound_sequence,
             BitQuality::High,
             high_delta,
-            high_additional,
+            &current.additional_data,
         );
-        let _ = frame.deltas[BitQuality::High as usize].set(Some(high));
-        Ok(Arc::new(frame))
+        let deltas: [OnceLock<Option<PreSerializedDelta>>; 4] =
+            std::array::from_fn(|_| OnceLock::new());
+        let _ = deltas[BitQuality::High as usize].set(Some(high));
+        Arc::new(Self {
+            current,
+            baseline,
+            deltas,
+            #[cfg(test)]
+            init_counts: std::array::from_fn(|_| AtomicU64::new(0)),
+        })
     }
 
     fn quality(
@@ -341,8 +331,8 @@ impl LazyDeltaFrame {
                     .unwrap_or(&[]);
                 let delta = pre_serialize_delta(
                     self.current.peer_id,
-                    self.outbound_sequence,
-                    self.base_sequence,
+                    self.current.outbound_sequence,
+                    self.baseline.outbound_sequence,
                     quality,
                     &body,
                     additional_data,
@@ -375,35 +365,50 @@ fn validate_repack_preconditions(
 
 #[derive(Debug, Clone)]
 struct PlayerAvatarState {
-    #[cfg(test)]
-    peer_id: PeerId,
     incarnation: u64,
     small_id: bool,
     position: [f32; 3],
     generation: u64,
     last_inbound_sequence: u8,
-    outbound_sequence: u8,
-    has_received_first: bool,
-    #[cfg(test)]
-    qualities: [Option<PreSerializedQuality>; 4],
-    #[cfg(test)]
-    keyframe_qualities: [Option<PreSerializedQuality>; 4],
-    #[cfg(test)]
-    keyframe_payloads: [Option<Bytes>; 4],
-    #[cfg(test)]
-    deltas: [Option<PreSerializedDelta>; 4],
     keyframe_generation: u64,
-    keyframe_sequence: u8,
     last_keyframe: Instant,
     keyframe_stretch_shift: u8,
     small_delta_streak: u8,
-    current_is_keyframe: bool,
-    lazy_current: Option<Arc<LazyQualityFrame>>,
-    lazy_keyframe: Option<Arc<LazyQualityFrame>>,
-    lazy_deltas: Option<Arc<LazyDeltaFrame>>,
+    current: Arc<LazyQualityFrame>,
+    keyframe: Arc<LazyQualityFrame>,
+    deltas: Option<Arc<LazyDeltaFrame>>,
 }
 
 impl PlayerAvatarState {
+    fn new(
+        incarnation: u64,
+        position: [f32; 3],
+        generation: u64,
+        inbound_sequence: u8,
+        frame: Arc<LazyQualityFrame>,
+        now: Instant,
+    ) -> Self {
+        Self {
+            incarnation,
+            small_id: frame.peer_id <= u8::MAX as PeerId,
+            position,
+            generation,
+            last_inbound_sequence: inbound_sequence,
+            keyframe_generation: generation,
+            last_keyframe: now,
+            keyframe_stretch_shift: 0,
+            small_delta_streak: 0,
+            current: Arc::clone(&frame),
+            keyframe: frame,
+            deltas: None,
+        }
+    }
+
+    #[inline]
+    fn current_is_keyframe(&self) -> bool {
+        self.deltas.is_none()
+    }
+
     #[inline]
     fn current_quality(
         &self,
@@ -411,19 +416,7 @@ impl PlayerAvatarState {
         pool: &BytePool,
         profiler: &BsrProfiler,
     ) -> Option<&PreSerializedQuality> {
-        match self.lazy_current.as_ref() {
-            Some(frame) => frame.quality(pool, profiler, quality).ok().flatten(),
-            None => {
-                #[cfg(test)]
-                {
-                    self.qualities[quality as usize].as_ref()
-                }
-                #[cfg(not(test))]
-                {
-                    None
-                }
-            }
-        }
+        self.current.quality(pool, profiler, quality).ok().flatten()
     }
 
     #[inline]
@@ -433,19 +426,10 @@ impl PlayerAvatarState {
         pool: &BytePool,
         profiler: &BsrProfiler,
     ) -> Option<&PreSerializedQuality> {
-        match self.lazy_keyframe.as_ref() {
-            Some(frame) => frame.quality(pool, profiler, quality).ok().flatten(),
-            None => {
-                #[cfg(test)]
-                {
-                    self.keyframe_qualities[quality as usize].as_ref()
-                }
-                #[cfg(not(test))]
-                {
-                    None
-                }
-            }
-        }
+        self.keyframe
+            .quality(pool, profiler, quality)
+            .ok()
+            .flatten()
     }
 
     #[inline]
@@ -455,19 +439,60 @@ impl PlayerAvatarState {
         pool: &BytePool,
         profiler: &BsrProfiler,
     ) -> Option<&PreSerializedDelta> {
-        match self.lazy_deltas.as_ref() {
-            Some(frame) => frame.quality(pool, profiler, quality).ok().flatten(),
-            None => {
-                #[cfg(test)]
-                {
-                    self.deltas[quality as usize].as_ref()
+        self.deltas
+            .as_ref()?
+            .quality(pool, profiler, quality)
+            .ok()
+            .flatten()
+    }
+
+    fn advance_frame(
+        &mut self,
+        current: Arc<LazyQualityFrame>,
+        generation: u64,
+        config: &AvatarSyncConfig,
+        now: Instant,
+        pool: &BytePool,
+    ) {
+        let interval = effective_keyframe_interval_ms(config, self.keyframe_stretch_shift);
+        // High is the only source that can produce a High packet. Its captured
+        // payload is already the exact fixed-length slice needed for the delta.
+        let mut deltas = None;
+        if config.enable_delta_compression
+            && self.keyframe.source_quality == BitQuality::High
+            && current.source_quality == BitQuality::High
+            && now.duration_since(self.last_keyframe) < Duration::from_millis(interval.max(1))
+        {
+            let mut delta = pool.take(0);
+            match build_delta_into(
+                &self.keyframe.source_payload,
+                &current.source_payload,
+                BitQuality::High,
+                &mut delta,
+            ) {
+                Ok(len) if len < BitQuality::High.payload_len() => {
+                    update_keyframe_stretch(self, config, len);
+                    deltas = Some(LazyDeltaFrame::new(
+                        Arc::clone(&current),
+                        Arc::clone(&self.keyframe),
+                        &delta,
+                    ));
                 }
-                #[cfg(not(test))]
-                {
-                    None
+                Ok(_) | Err(_) => {
+                    self.keyframe_stretch_shift = 0;
+                    self.small_delta_streak = 0;
                 }
             }
+            pool.put(delta);
         }
+        if deltas.is_none() {
+            self.keyframe = Arc::clone(&current);
+            self.keyframe_generation = generation;
+            self.last_keyframe = now;
+        }
+        self.generation = generation;
+        self.deltas = deltas;
+        self.current = current;
     }
 }
 
@@ -910,8 +935,8 @@ impl<'a> SenderTemplates<'a> {
             let (kind, packet) = if let Some(packet) = packet {
                 (kind, packet)
             } else {
-                let newer =
-                    !sender.current_is_keyframe && sender.generation != sender.keyframe_generation;
+                let newer = !sender.current_is_keyframe()
+                    && sender.generation != sender.keyframe_generation;
                 if mode != 0 {
                     choice.baseline_after = Some(if newer {
                         NO_RECEIVER_BASELINE
@@ -1509,9 +1534,9 @@ impl AvatarSyncDiagnostics {
                 sender_id,
                 sender.generation,
                 sender.last_inbound_sequence,
-                sender.outbound_sequence,
+                sender.current.outbound_sequence,
                 sender.keyframe_generation,
-                sender.current_is_keyframe,
+                sender.current_is_keyframe(),
                 count.built_full,
                 count.built_delta,
                 count.queue_ok_full,
@@ -2054,8 +2079,7 @@ impl AvatarSyncSystem {
                 // A stale first arrival must not become the sequence reference for
                 // this burst. Wrapping sequence comparisons are not transitive.
                 if self.states.get(&peer_id).is_some_and(|state| {
-                    state.has_received_first
-                        && !newer_sequence(update.payload[0], state.last_inbound_sequence)
+                    !newer_sequence(update.payload[0], state.last_inbound_sequence)
                 }) {
                     drop(slot);
                     self.payload_pool.put(update.payload);
@@ -2642,38 +2666,19 @@ impl AvatarSyncSystem {
         }
 
         let process_start = Instant::now();
-        // Small bursts finish in a few hundred microseconds; waking the full Rayon pool
-        // costs more in futex/scheduling overhead than processing inline on the tick thread.
+        // Each sender belongs to one worker. Preserve order within a burst.
+        let process = |(peer_id, pending): (PeerId, PendingPoses)| {
+            let count = 1 + pending.earlier.len();
+            for update in pending.into_updates() {
+                self.commit_processed_update(process_pending_update(peer_id, update), config);
+            }
+            count
+        };
+        // Small bursts finish faster inline than waking the Rayon pool.
         let update_count = if updates.len() < 256 {
-            updates
-                .into_iter()
-                .map(|(peer_id, pending)| {
-                    let count = 1 + pending.earlier.len();
-                    for update in pending.into_updates() {
-                        self.commit_processed_update(
-                            process_pending_update(peer_id, update),
-                            config,
-                        );
-                    }
-                    count
-                })
-                .sum()
+            updates.into_iter().map(process).sum()
         } else {
-            // Each sender belongs to one worker. Preserve order within a burst.
-            updates
-                .into_par_iter()
-                .with_min_len(64)
-                .map(|(peer_id, pending)| {
-                    let count = 1 + pending.earlier.len();
-                    for update in pending.into_updates() {
-                        self.commit_processed_update(
-                            process_pending_update(peer_id, update),
-                            config,
-                        );
-                    }
-                    count
-                })
-                .sum()
+            updates.into_par_iter().with_min_len(64).map(process).sum()
         };
         self.profiler.add_phase_micros(
             BsrPhase::Process,
@@ -2689,88 +2694,47 @@ impl AvatarSyncSystem {
             return;
         }
         let generation = self.generation.fetch_add(1, Ordering::Relaxed);
-        let avatar_payload = &update.payload[1..1 + update.payload_len];
-        let additional_data = &update.payload[1 + update.payload_len..];
-        if let Some(mut current) = self.states.get_mut(&update.peer_id) {
-            if current.has_received_first
-                && !newer_sequence(update.inbound_sequence, current.last_inbound_sequence)
-            {
-                self.payload_pool.put(update.payload);
-                return;
-            }
-            let current = Arc::make_mut(&mut current);
-            current.last_inbound_sequence = update.inbound_sequence;
-            current.outbound_sequence = current.outbound_sequence.wrapping_add(1);
-            current.has_received_first = true;
-            current.position = update.position;
-            current.generation = generation;
-            if let Ok(frame) = LazyQualityFrame::new(
+        let frame = |sequence| {
+            LazyQualityFrame::new(
                 &self.profiler,
                 update.peer_id,
-                current.outbound_sequence,
+                sequence,
                 update.quality,
-                avatar_payload,
-                additional_data,
+                &update.payload[1..1 + update.payload_len],
+                &update.payload[1 + update.payload_len..],
                 config.strip_additional_data_at_low_quality,
-            ) {
-                let _ = update_lazy_outbound_delta_state(
-                    current,
-                    frame,
-                    generation,
-                    config,
-                    Instant::now(),
-                    &self.payload_pool,
-                    &self.profiler,
-                );
+            )
+        };
+        if let Some(mut existing) = self.states.get_mut(&update.peer_id) {
+            if newer_sequence(update.inbound_sequence, existing.last_inbound_sequence) {
+                if let Ok(frame) = frame(existing.current.outbound_sequence.wrapping_add(1)) {
+                    let state = Arc::make_mut(&mut existing);
+                    state.advance_frame(
+                        frame,
+                        generation,
+                        config,
+                        Instant::now(),
+                        &self.payload_pool,
+                    );
+                    state.last_inbound_sequence = update.inbound_sequence;
+                    state.position = update.position;
+                }
             }
+            drop(existing);
             self.payload_pool.put(update.payload);
             return;
         }
-
-        if let Ok(frame) = LazyQualityFrame::new(
-            &self.profiler,
-            update.peer_id,
-            0,
-            update.quality,
-            avatar_payload,
-            additional_data,
-            config.strip_additional_data_at_low_quality,
-        ) {
-            let now = Instant::now();
-            #[cfg(test)]
-            let qualities = lazy_frame_eager_view(&frame);
-            #[cfg(test)]
-            let keyframe_payloads = quality_payloads(&qualities);
+        if let Ok(frame) = frame(0) {
             self.states.insert(
                 update.peer_id,
-                Arc::new(PlayerAvatarState {
-                    #[cfg(test)]
-                    peer_id: update.peer_id,
-                    incarnation: update.incarnation,
-                    small_id: update.peer_id <= u8::MAX as u16,
-                    position: update.position,
+                Arc::new(PlayerAvatarState::new(
+                    update.incarnation,
+                    update.position,
                     generation,
-                    last_inbound_sequence: update.inbound_sequence,
-                    outbound_sequence: 0,
-                    has_received_first: true,
-                    #[cfg(test)]
-                    keyframe_qualities: qualities.clone(),
-                    #[cfg(test)]
-                    keyframe_payloads,
-                    #[cfg(test)]
-                    deltas: [None, None, None, None],
-                    keyframe_generation: generation,
-                    keyframe_sequence: 0,
-                    last_keyframe: now,
-                    keyframe_stretch_shift: 0,
-                    small_delta_streak: 0,
-                    current_is_keyframe: true,
-                    #[cfg(test)]
-                    qualities,
-                    lazy_current: Some(Arc::clone(&frame)),
-                    lazy_keyframe: Some(frame),
-                    lazy_deltas: None,
-                }),
+                    update.inbound_sequence,
+                    frame,
+                    Instant::now(),
+                )),
             );
         }
         self.payload_pool.put(update.payload);
@@ -3063,7 +3027,7 @@ impl AvatarSyncSystem {
             if let (Some(templates), Some(entries)) = (templates, &mut cohort_entries) {
                 let mode = if !config.enable_delta_compression || bypass_reduction {
                     0
-                } else if !sender_state.current_is_keyframe
+                } else if !sender_state.current_is_keyframe()
                     && tracking.baseline_keyframe_generation == sender_state.keyframe_generation
                     && tracking.baseline_quality == quality_index
                 {
@@ -3153,7 +3117,7 @@ impl AvatarSyncSystem {
 
             let delta_packet = if config.enable_delta_compression
                 && !bypass_reduction
-                && !sender_state.current_is_keyframe
+                && !sender_state.current_is_keyframe()
                 && baseline_keyframe_generation == sender_state.keyframe_generation
                 && baseline_quality == quality_index
                 && !*bundle_cache.prefer_full[quality_index as usize]
@@ -3190,7 +3154,7 @@ impl AvatarSyncSystem {
                 // real keyframe establishes a baseline both sides agree on.
                 let current_is_newer_than_keyframe = config.enable_delta_compression
                     && !bypass_reduction
-                    && !sender_state.current_is_keyframe
+                    && !sender_state.current_is_keyframe()
                     && sender_state.generation != sender_state.keyframe_generation;
                 let packet = if config.enable_delta_compression && !bypass_reduction {
                     if current_is_newer_than_keyframe {
@@ -3853,7 +3817,7 @@ fn prefer_full_poses(
     let start = now_ms as usize % peers.len();
     for step in 0..64 {
         let (_, state) = &peers[(start + step * peers.len() / 64) % peers.len()];
-        let Some(deltas) = state.lazy_deltas.as_ref() else {
+        let Some(deltas) = state.deltas.as_ref() else {
             continue;
         };
         let Some(frame) = deltas
@@ -4234,31 +4198,6 @@ fn process_pending_update(peer_id: PeerId, update: PendingAvatarUpdate) -> Proce
     }
 }
 
-#[cfg(test)]
-fn quality_payloads(qualities: &[Option<PreSerializedQuality>; 4]) -> [Option<Bytes>; 4] {
-    std::array::from_fn(|index| {
-        qualities[index].as_ref().and_then(|packet| {
-            let quality = match index {
-                0 => BitQuality::VeryLow,
-                1 => BitQuality::Low,
-                2 => BitQuality::Medium,
-                _ => BitQuality::High,
-            };
-            let end = 3 + quality.payload_len();
-            (packet.bytes_small.len() >= end).then(|| packet.bytes_small.slice(3..end))
-        })
-    })
-}
-
-#[cfg(test)]
-fn lazy_frame_eager_view(frame: &LazyQualityFrame) -> [Option<PreSerializedQuality>; 4] {
-    let mut qualities = [None, None, None, None];
-    if let Some(Ok(Some(packet))) = frame.qualities[frame.source_quality as usize].get() {
-        qualities[frame.source_quality as usize] = Some(packet.clone());
-    }
-    qualities
-}
-
 fn bit_quality_from_index(index: u8) -> BitQuality {
     match index {
         0 => BitQuality::VeryLow,
@@ -4300,226 +4239,6 @@ fn update_keyframe_stretch(
     }
 }
 
-#[cfg(test)]
-fn update_outbound_delta_state(
-    state: &mut PlayerAvatarState,
-    qualities: [Option<PreSerializedQuality>; 4],
-    generation: u64,
-    config: &AvatarSyncConfig,
-    now: Instant,
-) {
-    let current_payloads = quality_payloads(&qualities);
-    let keyframe_interval = effective_keyframe_interval_ms(config, state.keyframe_stretch_shift);
-    let mut is_keyframe = !config.enable_delta_compression
-        || state.keyframe_payloads[BitQuality::High as usize].is_none()
-        || now.duration_since(state.last_keyframe)
-            >= Duration::from_millis(keyframe_interval.max(1));
-
-    let high_delta = if !is_keyframe {
-        match (
-            state.keyframe_payloads[BitQuality::High as usize].as_ref(),
-            current_payloads[BitQuality::High as usize].as_ref(),
-        ) {
-            (Some(baseline), Some(current)) => {
-                match build_delta(baseline.as_ref(), current.as_ref(), BitQuality::High) {
-                    Ok(delta) if delta.len() < BitQuality::High.payload_len() => {
-                        update_keyframe_stretch(state, config, delta.len());
-                        Some(delta)
-                    }
-                    Ok(_) | Err(_) => {
-                        is_keyframe = true;
-                        state.keyframe_stretch_shift = 0;
-                        state.small_delta_streak = 0;
-                        None
-                    }
-                }
-            }
-            _ => {
-                is_keyframe = true;
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    if is_keyframe {
-        state.keyframe_qualities = qualities.clone();
-        state.keyframe_payloads = current_payloads;
-        state.deltas = [None, None, None, None];
-        state.keyframe_generation = generation;
-        state.keyframe_sequence = state.outbound_sequence;
-        state.last_keyframe = now;
-        state.current_is_keyframe = true;
-    } else {
-        state.deltas = build_delta_packets(
-            state.peer_id,
-            state.outbound_sequence,
-            state.keyframe_sequence,
-            &state.keyframe_payloads,
-            &current_payloads,
-            &qualities,
-            high_delta.as_deref(),
-        );
-        state.current_is_keyframe = false;
-    }
-    state.qualities = qualities;
-}
-
-fn update_lazy_outbound_delta_state(
-    state: &mut PlayerAvatarState,
-    current: Arc<LazyQualityFrame>,
-    generation: u64,
-    config: &AvatarSyncConfig,
-    now: Instant,
-    pool: &BytePool,
-    profiler: &BsrProfiler,
-) -> Result<()> {
-    let current_payload = current.payload(pool, profiler, BitQuality::High)?;
-    let keyframe_interval = effective_keyframe_interval_ms(config, state.keyframe_stretch_shift);
-    let mut is_keyframe = !config.enable_delta_compression
-        || state
-            .lazy_keyframe
-            .as_ref()
-            .and_then(|frame| {
-                frame
-                    .quality(pool, profiler, BitQuality::High)
-                    .ok()
-                    .flatten()
-            })
-            .is_none()
-        || now.duration_since(state.last_keyframe)
-            >= Duration::from_millis(keyframe_interval.max(1));
-
-    let mut high_delta = None;
-    if !is_keyframe {
-        let baseline = state
-            .lazy_keyframe
-            .as_ref()
-            .map(|frame| frame.payload(pool, profiler, BitQuality::High))
-            .transpose()?
-            .flatten();
-        match (baseline, current_payload) {
-            (Some(baseline), Some(current_payload)) => {
-                let mut delta = pool.take(0);
-                match build_delta_into(
-                    baseline.as_ref(),
-                    current_payload.as_ref(),
-                    BitQuality::High,
-                    &mut delta,
-                ) {
-                    Ok(len) if len < BitQuality::High.payload_len() => {
-                        update_keyframe_stretch(state, config, len);
-                        high_delta = Some(delta);
-                    }
-                    Ok(_) | Err(_) => {
-                        pool.put(delta);
-                        is_keyframe = true;
-                        state.keyframe_stretch_shift = 0;
-                        state.small_delta_streak = 0;
-                    }
-                }
-            }
-            _ => {
-                is_keyframe = true;
-            }
-        }
-    }
-
-    #[cfg(test)]
-    let current_qualities = lazy_frame_eager_view(&current);
-    if is_keyframe {
-        #[cfg(test)]
-        {
-            state.keyframe_qualities = current_qualities.clone();
-            state.keyframe_payloads = quality_payloads(&current_qualities);
-            state.deltas = [None, None, None, None];
-        }
-        state.lazy_keyframe = Some(Arc::clone(&current));
-        state.lazy_deltas = None;
-        state.keyframe_generation = generation;
-        state.keyframe_sequence = state.outbound_sequence;
-        state.last_keyframe = now;
-        state.current_is_keyframe = true;
-    } else {
-        let baseline = state
-            .lazy_keyframe
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("missing lazy keyframe frame"))?;
-        let Some(delta_buf) = high_delta else {
-            anyhow::bail!("missing High delta for non-keyframe");
-        };
-        let built = LazyDeltaFrame::new(
-            Arc::clone(&current),
-            baseline,
-            state.outbound_sequence,
-            state.keyframe_sequence,
-            &delta_buf,
-            pool,
-            profiler,
-        );
-        pool.put(delta_buf);
-        state.lazy_deltas = Some(built?);
-        #[cfg(test)]
-        {
-            state.deltas = [None, None, None, None];
-        }
-        state.current_is_keyframe = false;
-    }
-    #[cfg(test)]
-    {
-        state.qualities = current_qualities;
-    }
-    state.lazy_current = Some(current);
-    Ok(())
-}
-
-#[cfg(test)]
-fn build_delta_packets(
-    peer_id: PeerId,
-    outbound_sequence: u8,
-    base_sequence: u8,
-    baselines: &[Option<Bytes>; 4],
-    current: &[Option<Bytes>; 4],
-    qualities: &[Option<PreSerializedQuality>; 4],
-    reusable_high_delta: Option<&[u8]>,
-) -> [Option<PreSerializedDelta>; 4] {
-    std::array::from_fn(|index| {
-        let baseline = baselines[index].as_ref()?;
-        let current = current[index].as_ref()?;
-        let quality = match index {
-            0 => BitQuality::VeryLow,
-            1 => BitQuality::Low,
-            2 => BitQuality::Medium,
-            _ => BitQuality::High,
-        };
-        let body = if quality == BitQuality::High {
-            if let Some(delta) = reusable_high_delta {
-                std::borrow::Cow::Borrowed(delta)
-            } else {
-                std::borrow::Cow::Owned(
-                    build_delta(baseline.as_ref(), current.as_ref(), quality).ok()?,
-                )
-            }
-        } else {
-            std::borrow::Cow::Owned(build_delta(baseline.as_ref(), current.as_ref(), quality).ok()?)
-        };
-        let additional_data = qualities[index]
-            .as_ref()
-            .map(|packet| packet.additional_data.as_ref())
-            .unwrap_or(&[]);
-        Some(pre_serialize_delta(
-            peer_id,
-            outbound_sequence,
-            base_sequence,
-            quality,
-            body.as_ref(),
-            additional_data,
-        ))
-    })
-}
-
 fn pre_serialize_delta(
     peer_id: PeerId,
     outbound_sequence: u8,
@@ -4557,86 +4276,6 @@ fn pre_serialize_delta(
         bytes_small: Bytes::from(small),
         bytes_large: Bytes::from(large),
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-fn build_quality_packets(
-    pool: &BytePool,
-    profiler: &BsrProfiler,
-    peer_id: PeerId,
-    outbound_sequence: u8,
-    inbound_quality: BitQuality,
-    payload: &[u8],
-    additional_data: &[u8],
-    strip_additional_data_at_low_quality: bool,
-) -> Result<[Option<PreSerializedQuality>; 4]> {
-    let mut qualities: [Option<PreSerializedQuality>; 4] = [None, None, None, None];
-    match inbound_quality {
-        BitQuality::High => {
-            qualities[BitQuality::High as usize] = Some(pre_serialize(
-                peer_id,
-                outbound_sequence,
-                BitQuality::High,
-                payload,
-                additional_data,
-            ));
-            let mut medium = pool.take(BitQuality::Medium.payload_len());
-            let mut low = pool.take(BitQuality::Low.payload_len());
-            let mut very_low = pool.take(BitQuality::VeryLow.payload_len());
-            repack_high_to_lower_into(payload, BitQuality::Medium, &mut medium)?;
-            repack_high_to_lower_into(payload, BitQuality::Low, &mut low)?;
-            repack_high_to_lower_into(payload, BitQuality::VeryLow, &mut very_low)?;
-            qualities[BitQuality::Medium as usize] = Some(pre_serialize(
-                peer_id,
-                outbound_sequence,
-                BitQuality::Medium,
-                &medium,
-                additional_data,
-            ));
-            let low_additional = if strip_additional_data_at_low_quality {
-                &[][..]
-            } else {
-                additional_data
-            };
-            qualities[BitQuality::Low as usize] = Some(pre_serialize(
-                peer_id,
-                outbound_sequence,
-                BitQuality::Low,
-                &low,
-                low_additional,
-            ));
-            qualities[BitQuality::VeryLow as usize] = Some(pre_serialize(
-                peer_id,
-                outbound_sequence,
-                BitQuality::VeryLow,
-                &very_low,
-                low_additional,
-            ));
-            pool.put(medium);
-            pool.put(low);
-            pool.put(very_low);
-            profiler.add_pre_serializations(4);
-        }
-        other => {
-            let target_additional = if strip_additional_data_at_low_quality
-                && matches!(other, BitQuality::Low | BitQuality::VeryLow)
-            {
-                &[][..]
-            } else {
-                additional_data
-            };
-            qualities[other as usize] = Some(pre_serialize(
-                peer_id,
-                outbound_sequence,
-                other,
-                payload,
-                target_additional,
-            ));
-            profiler.add_pre_serializations(1);
-        }
-    }
-    Ok(qualities)
 }
 
 fn pre_serialize(
@@ -5440,22 +5079,27 @@ mod tests {
             register_test_peers(system, &peers);
             system.set_bypass_reduction(6, true);
         }
+        let start = Instant::now();
         for step in 1..=3u8 {
             for (id, state) in &mut peers {
                 let state = Arc::make_mut(state);
-                state.current_is_keyframe = step == 1;
-                state.generation = u64::from(step);
-                state.qualities = delta_test_qualities(*id, step, 0, true);
+                let frame = test_frame(*id, step, 0, true);
                 if step == 1 {
-                    state.keyframe_qualities = state.qualities.clone();
-                } else {
-                    state.deltas = reference_build_delta_packets(
-                        *id,
-                        step,
+                    *state = PlayerAvatarState::new(
+                        state.incarnation,
+                        state.position,
                         1,
-                        &delta_test_payloads(&state.keyframe_qualities),
-                        &delta_test_payloads(&state.qualities),
-                        &state.qualities,
+                        step,
+                        frame,
+                        start,
+                    );
+                } else {
+                    state.advance_frame(
+                        frame,
+                        u64::from(step),
+                        &config,
+                        start + Duration::from_millis(50 * u64::from(step)),
+                        &reference.payload_pool,
                     );
                 }
             }
@@ -5576,7 +5220,7 @@ mod tests {
                 assert_eq!(current.baseline_after, None);
                 assert_eq!(key.baseline_after, Some(sender.keyframe_generation));
                 let output = templates.resolve(PacketToken::new(key.template.unwrap(), 73));
-                let packet = sender.qualities[quality as usize].as_ref().unwrap();
+                let packet = sender.current_quality(quality, &pool, &profiler).unwrap();
                 let actual = PacketTemplate::full(packet, sender.small_id);
                 assert_eq!(output.original_channel, actual.channel);
                 assert_eq!(output.payload.as_ptr(), actual.bytes.as_ptr());
@@ -5957,7 +5601,7 @@ mod tests {
         assert_eq!(system.stats().pending_updates, 3);
         assert_eq!(system.process_pending_updates(&config), 3);
         assert_eq!(system.states.get(&1).unwrap().last_inbound_sequence, 2);
-        assert_eq!(system.states.get(&1).unwrap().outbound_sequence, 1);
+        assert_eq!(system.states.get(&1).unwrap().current.outbound_sequence, 1);
         assert_eq!(system.stats().pending_buffered, 1);
         assert_eq!(system.stats().pending_replacements, 0);
         for seq in 3..=3 + MAX_PENDING_POSES as u8 {
@@ -5970,6 +5614,34 @@ mod tests {
             system.states.get(&1).unwrap().last_inbound_sequence,
             3 + MAX_PENDING_POSES as u8
         );
+    }
+
+    #[test]
+    fn inline_and_parallel_drains_preserve_each_senders_wrapping_burst() {
+        let config = receiver_build_test_config();
+        let mut pose = vec![0; 1 + BitQuality::High.payload_len()];
+        for count in [255, 256] {
+            let system = AvatarSyncSystem::new(config.clone());
+            for id in 0..count {
+                system.register_player(id);
+                for sequence in [254, 255, 0, 1] {
+                    pose[0] = sequence;
+                    system
+                        .upsert_from_channel_payload(id, channels::PLAYER_AVATAR_HIGH, &pose)
+                        .unwrap();
+                }
+            }
+            assert_eq!(
+                system.process_pending_updates(&config),
+                usize::from(count) * 4
+            );
+            assert!(system.pending.is_empty());
+            for id in 0..count {
+                let state = system.states.get(&id).unwrap();
+                assert_eq!(state.last_inbound_sequence, 1);
+                assert_eq!(state.current.outbound_sequence, 3);
+            }
+        }
     }
 
     #[test]
@@ -6079,16 +5751,7 @@ mod tests {
             .collect::<Vec<_>>();
         Arc::make_mut(&mut peers.iter_mut().find(|(id, _)| *id == 2).unwrap().1).position =
             [100.0, 0.0, 0.0];
-        let frame = Arc::clone(
-            peers
-                .iter()
-                .find(|(id, _)| *id == 2)
-                .unwrap()
-                .1
-                .lazy_current
-                .as_ref()
-                .unwrap(),
-        );
+        let frame = Arc::clone(&peers.iter().find(|(id, _)| *id == 2).unwrap().1.current);
         let (ready_tx, ready_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         // Hold an actual lazy quality initialization while the receiver waits on it.
@@ -6236,18 +5899,17 @@ mod tests {
         let replacement = Arc::make_mut(&mut peers[1].1);
         replacement.incarnation += 1;
         replacement.generation += 1;
-        replacement.lazy_current = Some(
-            LazyQualityFrame::new(
-                &system.profiler,
-                2,
-                0,
-                BitQuality::Low,
-                &vec![0; BitQuality::Low.payload_len()],
-                &[],
-                true,
-            )
-            .unwrap(),
-        );
+        replacement.current = LazyQualityFrame::new(
+            &system.profiler,
+            2,
+            0,
+            BitQuality::Low,
+            &vec![0; BitQuality::Low.payload_len()],
+            &[],
+            true,
+        )
+        .unwrap();
+        replacement.keyframe = Arc::clone(&replacement.current);
         register_test_peers(&system, &peers);
         assert!(membership_test_batch(&system, &peers, None).is_none());
         let row = row.lock();
@@ -6744,74 +6406,72 @@ mod tests {
         }
     }
 
-    fn reference_build_delta_packets(
-        peer_id: PeerId,
-        outbound_sequence: u8,
-        base_sequence: u8,
-        baselines: &[Option<Bytes>; 4],
-        current: &[Option<Bytes>; 4],
-        qualities: &[Option<PreSerializedQuality>; 4],
-    ) -> [Option<PreSerializedDelta>; 4] {
-        std::array::from_fn(|index| {
-            let baseline = baselines[index].as_ref()?;
-            let current = current[index].as_ref()?;
-            let quality = match index {
-                0 => BitQuality::VeryLow,
-                1 => BitQuality::Low,
-                2 => BitQuality::Medium,
-                _ => BitQuality::High,
-            };
-            let body = build_delta(baseline.as_ref(), current.as_ref(), quality).ok()?;
-            let additional_data = qualities[index]
-                .as_ref()
-                .map(|packet| packet.additional_data.as_ref())
-                .unwrap_or(&[]);
-            Some(pre_serialize_delta(
-                peer_id,
-                outbound_sequence,
-                base_sequence,
-                quality,
-                &body,
-                additional_data,
-            ))
-        })
+    fn test_frame(peer_id: PeerId, sequence: u8, value: u8, extras: bool) -> Arc<LazyQualityFrame> {
+        LazyQualityFrame::new(
+            &BsrProfiler::new(false),
+            peer_id,
+            sequence,
+            BitQuality::High,
+            &vec![value; BitQuality::High.payload_len()],
+            if extras { &[0] } else { &[] },
+            true,
+        )
+        .unwrap()
     }
 
-    fn delta_test_qualities(
+    // Independent unpooled reference for wire comparisons. No alternate state
+    // machine or packet storage is needed on the production type.
+    fn reference_qualities(
         peer_id: PeerId,
         sequence: u8,
-        payload_byte: u8,
-        with_additional_data: bool,
+        source: BitQuality,
+        payload: &[u8],
+        additional: &[u8],
+        strip: bool,
     ) -> [Option<PreSerializedQuality>; 4] {
         std::array::from_fn(|index| {
-            let quality = match index {
-                0 => BitQuality::VeryLow,
-                1 => BitQuality::Low,
-                2 => BitQuality::Medium,
-                _ => BitQuality::High,
-            };
-            let payload = vec![payload_byte; quality.payload_len()];
-            let additional = if with_additional_data {
-                if matches!(quality, BitQuality::Low | BitQuality::VeryLow) {
-                    Vec::new()
-                } else {
-                    vec![0]
-                }
+            let quality = bit_quality_from_index(index as u8);
+            let mut repacked;
+            let payload = if quality == source {
+                payload
+            } else if source == BitQuality::High {
+                repacked = vec![0; quality.payload_len()];
+                repack_high_to_lower_into(payload, quality, &mut repacked).unwrap();
+                &repacked
             } else {
-                Vec::new()
+                return None;
             };
-            Some(pre_serialize(
-                peer_id,
-                sequence,
-                quality,
-                &payload,
-                &additional,
-            ))
+            let extra = if strip && matches!(quality, BitQuality::VeryLow | BitQuality::Low) {
+                &[][..]
+            } else {
+                additional
+            };
+            Some(pre_serialize(peer_id, sequence, quality, payload, extra))
         })
     }
 
-    fn delta_test_payloads(qualities: &[Option<PreSerializedQuality>; 4]) -> [Option<Bytes>; 4] {
-        quality_payloads(qualities)
+    fn reference_deltas(
+        peer_id: PeerId,
+        sequence: u8,
+        base_sequence: u8,
+        baseline: &[Option<PreSerializedQuality>; 4],
+        current: &[Option<PreSerializedQuality>; 4],
+    ) -> [Option<PreSerializedDelta>; 4] {
+        std::array::from_fn(|index| {
+            let quality = bit_quality_from_index(index as u8);
+            let range = 3..3 + quality.payload_len();
+            let before = &baseline[index].as_ref()?.bytes_small[range.clone()];
+            let packet = current[index].as_ref()?;
+            let delta = build_delta(before, &packet.bytes_small[range], quality).unwrap();
+            Some(pre_serialize_delta(
+                peer_id,
+                sequence,
+                base_sequence,
+                quality,
+                &delta,
+                &packet.additional_data,
+            ))
+        })
     }
 
     fn receiver_build_test_peers(
@@ -6831,49 +6491,29 @@ mod tests {
                     .iter()
                     .find_map(|(id, generation)| (*id == peer_id).then_some(*generation))
                     .unwrap_or(1);
-                let qualities = std::array::from_fn(|index| {
-                    let quality = match index {
-                        0 => BitQuality::VeryLow,
-                        1 => BitQuality::Low,
-                        2 => BitQuality::Medium,
-                        _ => BitQuality::High,
-                    };
-                    let payload = (0..quality.payload_len())
-                        .map(|offset| (offset as u8).wrapping_mul(31).wrapping_add(peer_id as u8))
-                        .collect::<Vec<_>>();
-                    Some(pre_serialize(
-                        peer_id,
-                        generation as u8,
-                        quality,
-                        &payload,
-                        &[],
-                    ))
-                });
+                let payload = (0..BitQuality::High.payload_len())
+                    .map(|offset| (offset as u8).wrapping_mul(31).wrapping_add(peer_id as u8))
+                    .collect::<Vec<_>>();
+                let frame = LazyQualityFrame::new(
+                    &BsrProfiler::new(false),
+                    peer_id,
+                    generation as u8,
+                    BitQuality::High,
+                    &payload,
+                    &[],
+                    true,
+                )
+                .unwrap();
                 (
                     peer_id,
-                    Arc::new(PlayerAvatarState {
-                        peer_id,
-                        incarnation: 1,
-                        small_id: peer_id <= u8::MAX as PeerId,
-                        position: [peer_id as f32, 0.0, 0.0],
+                    Arc::new(PlayerAvatarState::new(
+                        1,
+                        [peer_id as f32, 0.0, 0.0],
                         generation,
-                        last_inbound_sequence: generation as u8,
-                        outbound_sequence: generation as u8,
-                        has_received_first: true,
-                        qualities: qualities.clone(),
-                        keyframe_qualities: qualities,
-                        keyframe_payloads: [None, None, None, None],
-                        deltas: [None, None, None, None],
-                        keyframe_generation: generation,
-                        keyframe_sequence: generation as u8,
-                        last_keyframe: Instant::now(),
-                        keyframe_stretch_shift: 0,
-                        small_delta_streak: 0,
-                        current_is_keyframe: true,
-                        lazy_current: None,
-                        lazy_keyframe: None,
-                        lazy_deltas: None,
-                    }),
+                        generation as u8,
+                        frame,
+                        Instant::now(),
+                    )),
                 )
             })
             .collect()
@@ -7103,8 +6743,7 @@ mod tests {
         let profiler = BsrProfiler::new(false);
         let payload = vec![0u8; BitQuality::High.payload_len()];
         let additional = [1, 0, 3, 9, 1, 2, 3];
-        let packets = build_quality_packets(
-            &pool,
+        let frame = LazyQualityFrame::new(
             &profiler,
             12,
             7,
@@ -7114,34 +6753,18 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(
-            packets[BitQuality::High as usize]
-                .as_ref()
-                .unwrap()
-                .channel_small,
-            channels::PLAYER_AVATAR_HIGH_ADDITIONAL
-        );
-        assert_eq!(
-            packets[BitQuality::Medium as usize]
-                .as_ref()
-                .unwrap()
-                .channel_small,
-            channels::PLAYER_AVATAR_MEDIUM_ADDITIONAL
-        );
-        assert_eq!(
-            packets[BitQuality::Low as usize]
-                .as_ref()
-                .unwrap()
-                .channel_small,
-            channels::PLAYER_AVATAR_LOW
-        );
-        assert_eq!(
-            packets[BitQuality::VeryLow as usize]
-                .as_ref()
-                .unwrap()
-                .channel_small,
-            channels::PLAYER_AVATAR_VERY_LOW
-        );
+        for (quality, channel) in [
+            (BitQuality::High, channels::PLAYER_AVATAR_HIGH_ADDITIONAL),
+            (
+                BitQuality::Medium,
+                channels::PLAYER_AVATAR_MEDIUM_ADDITIONAL,
+            ),
+            (BitQuality::Low, channels::PLAYER_AVATAR_LOW),
+            (BitQuality::VeryLow, channels::PLAYER_AVATAR_VERY_LOW),
+        ] {
+            let packet = frame.quality(&pool, &profiler, quality).unwrap().unwrap();
+            assert_eq!(packet.channel_small, channel);
+        }
     }
 
     #[test]
@@ -7168,17 +6791,14 @@ mod tests {
                     let payload = (0..source_quality.payload_len())
                         .map(|index| (index as u8).wrapping_mul(17).wrapping_add(31))
                         .collect::<Vec<_>>();
-                    let eager = build_quality_packets(
-                        &pool,
-                        &profiler,
+                    let eager = reference_qualities(
                         peer_id,
                         251,
                         source_quality,
                         &payload,
                         &additional,
                         strip,
-                    )
-                    .unwrap();
+                    );
                     let lazy = LazyQualityFrame::new(
                         &profiler,
                         peer_id,
@@ -7247,59 +6867,25 @@ mod tests {
             false,
         )
         .unwrap();
-        let eager_baseline = build_quality_packets(
-            &pool,
-            &profiler,
+        let eager_baseline = reference_qualities(
             300,
             77,
             BitQuality::High,
             &baseline_payload,
             &additional,
             false,
-        )
-        .unwrap();
-        let eager_current = build_quality_packets(
-            &pool,
-            &profiler,
+        );
+        let eager_current = reference_qualities(
             300,
             78,
             BitQuality::High,
             &current_payload,
             &additional,
             false,
-        )
-        .unwrap();
-        let baseline_payloads = quality_payloads(&eager_baseline);
-        let current_payloads = quality_payloads(&eager_current);
-        let high = build_delta(
-            baseline_payloads[BitQuality::High as usize]
-                .as_ref()
-                .unwrap(),
-            current_payloads[BitQuality::High as usize]
-                .as_ref()
-                .unwrap(),
-            BitQuality::High,
-        )
-        .unwrap();
-        let expected = build_delta_packets(
-            300,
-            78,
-            77,
-            &baseline_payloads,
-            &current_payloads,
-            &eager_current,
-            Some(&high),
         );
-        let lazy = LazyDeltaFrame::new(
-            Arc::clone(&current),
-            Arc::clone(&baseline),
-            78,
-            77,
-            &high,
-            &pool,
-            &profiler,
-        )
-        .unwrap();
+        let high = build_delta(&baseline_payload, &current_payload, BitQuality::High).unwrap();
+        let expected = reference_deltas(300, 78, 77, &eager_baseline, &eager_current);
+        let lazy = LazyDeltaFrame::new(Arc::clone(&current), Arc::clone(&baseline), &high);
         for quality in [
             BitQuality::VeryLow,
             BitQuality::Low,
@@ -7329,27 +6915,9 @@ mod tests {
             false,
         )
         .unwrap();
-        let later_high = build_delta(
-            baseline_payloads[BitQuality::High as usize]
-                .as_ref()
-                .unwrap(),
-            &later
-                .payload(&pool, &profiler, BitQuality::High)
-                .unwrap()
-                .unwrap(),
-            BitQuality::High,
-        )
-        .unwrap();
-        let later_deltas = LazyDeltaFrame::new(
-            Arc::clone(&later),
-            baseline,
-            79,
-            77,
-            &later_high,
-            &pool,
-            &profiler,
-        )
-        .unwrap();
+        let later_high =
+            build_delta(&baseline_payload, &later.source_payload, BitQuality::High).unwrap();
+        let later_deltas = LazyDeltaFrame::new(Arc::clone(&later), baseline, &later_high);
         assert_eq!(
             lazy.quality(&pool, &profiler, BitQuality::Low)
                 .unwrap()
@@ -7410,13 +6978,8 @@ mod tests {
         let old_delta = LazyDeltaFrame::new(
             Arc::clone(&old_current),
             Arc::clone(&old_baseline),
-            255,
-            254,
             &old_high_delta,
-            &pool,
-            &profiler,
-        )
-        .unwrap();
+        );
         assert!(old_delta.deltas[BitQuality::Low as usize].get().is_none());
 
         // Replacement/keyframe materialization and reuse do not mutate old
@@ -7454,39 +7017,23 @@ mod tests {
             .unwrap()
             .clone();
 
-        let eager_old_baseline = build_quality_packets(
-            &pool,
-            &profiler,
+        let eager_old_baseline = reference_qualities(
             42,
             254,
             BitQuality::High,
             &old_baseline_payload,
             &additional,
             false,
-        )
-        .unwrap();
-        let eager_old_current = build_quality_packets(
-            &pool,
-            &profiler,
+        );
+        let eager_old_current = reference_qualities(
             42,
             255,
             BitQuality::High,
             &old_current_payload,
             &additional,
             false,
-        )
-        .unwrap();
-        let baseline_payloads = quality_payloads(&eager_old_baseline);
-        let current_payloads = quality_payloads(&eager_old_current);
-        let expected_old = build_delta_packets(
-            42,
-            255,
-            254,
-            &baseline_payloads,
-            &current_payloads,
-            &eager_old_current,
-            Some(&old_high_delta),
         );
+        let expected_old = reference_deltas(42, 255, 254, &eager_old_baseline, &eager_old_current);
 
         // First demand is deliberately cold and happens after both replacement
         // and ID reuse. It must still use the old sequence, additional data,
@@ -7702,198 +7249,81 @@ mod tests {
     }
 
     #[test]
-    fn lazy_state_trace_matches_eager_keyframe_and_delta_transitions() {
+    fn lazy_state_trace_preserves_keyframes_deltas_and_captured_strip_policy() {
         let pool = BytePool::new();
         let profiler = BsrProfiler::new(false);
-        let mut config = receiver_build_test_config();
-        config.enable_delta_compression = true;
-        config.delta_keyframe_interval_ms = 500;
-        config.delta_keyframe_max_interval_ms = 500;
+        let mut config = AvatarSyncConfig {
+            enable_delta_compression: true,
+            delta_keyframe_max_interval_ms: 500,
+            ..receiver_build_test_config()
+        };
         let start = Instant::now();
         let additional = [1, 0, 1, 4, 22];
-        let make_payload = |seed: u8| {
-            (0..BitQuality::High.payload_len())
-                .map(|index| (index as u8).wrapping_mul(19).wrapping_add(seed))
-                .collect::<Vec<_>>()
+        let mut payload: Vec<_> = (0..BitQuality::High.payload_len())
+            .map(|index| (index as u8).wrapping_mul(19).wrapping_add(8))
+            .collect();
+        let frame = |seq, data: &[u8], strip| {
+            LazyQualityFrame::new(
+                &profiler,
+                42,
+                seq,
+                BitQuality::High,
+                data,
+                &additional,
+                strip,
+            )
+            .unwrap()
         };
-        let initial_payload = make_payload(8);
-        let initial_frame = LazyQualityFrame::new(
-            &profiler,
-            42,
-            20,
-            BitQuality::High,
-            &initial_payload,
-            &additional,
-            true,
-        )
-        .unwrap();
-        let initial_eager = build_quality_packets(
-            &pool,
-            &profiler,
-            42,
-            20,
-            BitQuality::High,
-            &initial_payload,
-            &additional,
-            true,
-        )
-        .unwrap();
-        let make_state = |qualities: [Option<PreSerializedQuality>; 4],
-                          current_frame: Option<Arc<LazyQualityFrame>>,
-                          keyframe_frame: Option<Arc<LazyQualityFrame>>| {
-            let payloads = quality_payloads(&qualities);
-            PlayerAvatarState {
-                peer_id: 42,
-                incarnation: 1,
-                small_id: true,
-                position: [0.0; 3],
-                generation: 1,
-                last_inbound_sequence: 20,
-                outbound_sequence: 20,
-                has_received_first: true,
-                qualities: qualities.clone(),
-                keyframe_qualities: qualities,
-                keyframe_payloads: payloads,
-                deltas: [None, None, None, None],
-                keyframe_generation: 1,
-                keyframe_sequence: 20,
-                last_keyframe: start,
-                keyframe_stretch_shift: 0,
-                small_delta_streak: 0,
-                current_is_keyframe: true,
-                lazy_current: current_frame,
-                lazy_keyframe: keyframe_frame,
-                lazy_deltas: None,
-            }
-        };
-        let mut lazy_state = make_state(
-            lazy_frame_eager_view(&initial_frame),
-            Some(Arc::clone(&initial_frame)),
-            Some(Arc::clone(&initial_frame)),
-        );
-        let mut eager_state = make_state(initial_eager, None, None);
-
-        let mut second_payload = initial_payload.clone();
-        second_payload[12] ^= 0x01;
-        second_payload[85] ^= 0x02;
-        let second_frame = LazyQualityFrame::new(
-            &profiler,
-            42,
-            21,
-            BitQuality::High,
-            &second_payload,
-            &additional,
-            true,
-        )
-        .unwrap();
-        let second_eager = build_quality_packets(
-            &pool,
-            &profiler,
-            42,
-            21,
-            BitQuality::High,
-            &second_payload,
-            &additional,
-            true,
-        )
-        .unwrap();
-        // The later config change must not alter policy captured for this frame.
+        let baseline = reference_qualities(42, 20, BitQuality::High, &payload, &additional, true);
+        let initial = frame(20, &payload, true);
+        let mut state = PlayerAvatarState::new(1, [0.0; 3], 1, 20, initial.clone(), start);
+        payload[12] ^= 1;
+        payload[85] ^= 2;
+        let second = frame(21, &payload, true);
+        let full = reference_qualities(42, 21, BitQuality::High, &payload, &additional, true);
+        let deltas = reference_deltas(42, 21, 20, &baseline, &full);
+        // Changing the setting after capture must not change this frame's bytes.
         config.strip_additional_data_at_low_quality = false;
-        let second_time = start + Duration::from_millis(100);
-        update_lazy_outbound_delta_state(
-            &mut lazy_state,
-            second_frame,
+        state.advance_frame(
+            second,
             2,
             &config,
-            second_time,
+            start + Duration::from_millis(100),
             &pool,
-            &profiler,
-        )
-        .unwrap();
-        update_outbound_delta_state(&mut eager_state, second_eager, 2, &config, second_time);
-        assert_eq!(
-            lazy_state.current_is_keyframe,
-            eager_state.current_is_keyframe
         );
-        assert_eq!(
-            lazy_state.keyframe_generation,
-            eager_state.keyframe_generation
-        );
-        assert_eq!(lazy_state.keyframe_sequence, eager_state.keyframe_sequence);
-        assert_eq!(lazy_state.last_keyframe, eager_state.last_keyframe);
-        for quality in [
-            BitQuality::VeryLow,
-            BitQuality::Low,
-            BitQuality::Medium,
-            BitQuality::High,
-        ] {
+        assert!(!state.current_is_keyframe());
+        assert!(Arc::ptr_eq(&state.keyframe, &initial));
+        assert_eq!(state.keyframe_generation, 1);
+        assert_eq!(state.keyframe.outbound_sequence, 20);
+        assert_eq!(state.last_keyframe, start);
+        for q in 0..4 {
+            let quality = bit_quality_from_index(q);
             assert_eq!(
-                lazy_state
-                    .lazy_current
-                    .as_ref()
-                    .unwrap()
-                    .quality(&pool, &profiler, quality)
-                    .unwrap(),
-                eager_state.qualities[quality as usize].as_ref()
+                state.current_quality(quality, &pool, &profiler),
+                full[q as usize].as_ref()
             );
             assert_eq!(
-                lazy_state
-                    .lazy_deltas
-                    .as_ref()
-                    .unwrap()
-                    .quality(&pool, &profiler, quality)
-                    .unwrap(),
-                eager_state.deltas[quality as usize].as_ref()
+                state.delta_quality(quality, &pool, &profiler),
+                deltas[q as usize].as_ref()
             );
         }
 
-        let mut third_payload = second_payload.clone();
-        third_payload[63] ^= 0x04;
-        let third_frame = LazyQualityFrame::new(
-            &profiler,
-            42,
-            22,
-            BitQuality::High,
-            &third_payload,
-            &additional,
-            false,
-        )
-        .unwrap();
-        let third_eager = build_quality_packets(
-            &pool,
-            &profiler,
-            42,
-            22,
-            BitQuality::High,
-            &third_payload,
-            &additional,
-            false,
-        )
-        .unwrap();
+        payload[63] ^= 4;
+        let next = frame(22, &payload, false);
         let keyframe_time = start + Duration::from_millis(600);
-        update_lazy_outbound_delta_state(
-            &mut lazy_state,
-            third_frame,
-            3,
-            &config,
-            keyframe_time,
-            &pool,
-            &profiler,
-        )
-        .unwrap();
-        update_outbound_delta_state(&mut eager_state, third_eager, 3, &config, keyframe_time);
+        state.advance_frame(next.clone(), 3, &config, keyframe_time, &pool);
+        assert!(state.current_is_keyframe());
+        assert!(Arc::ptr_eq(&state.keyframe, &next));
+        assert_eq!(state.keyframe_generation, 3);
+        assert_eq!(state.keyframe.outbound_sequence, 22);
+        assert_eq!(state.last_keyframe, keyframe_time);
         assert_eq!(
-            lazy_state.current_is_keyframe,
-            eager_state.current_is_keyframe
+            state
+                .keyframe_quality(BitQuality::Low, &pool, &profiler)
+                .unwrap()
+                .additional_data,
+            &additional[..]
         );
-        assert!(lazy_state.current_is_keyframe);
-        assert_eq!(
-            lazy_state.keyframe_generation,
-            eager_state.keyframe_generation
-        );
-        assert_eq!(lazy_state.keyframe_sequence, eager_state.keyframe_sequence);
-        assert_eq!(lazy_state.last_keyframe, eager_state.last_keyframe);
-        assert!(lazy_state.lazy_deltas.is_none());
     }
 
     #[test]
@@ -7924,173 +7354,128 @@ mod tests {
 
     #[test]
     fn reused_high_delta_matches_recomputed_packet_bytes() {
-        for (peer_id, base_sequence, outbound_sequence, base_byte, current_byte, additional) in [
+        let pool = BytePool::new();
+        let profiler = BsrProfiler::new(false);
+        for (id, base_seq, seq, base_byte, value, extras) in [
             (42, 255, 0, 0, 0, false),
             (300, 17, 18, 0, 1, true),
             (65_000, 128, 129, 0x55, 0xa1, true),
         ] {
-            let baseline_qualities =
-                delta_test_qualities(peer_id, base_sequence, base_byte, additional);
-            let current_qualities =
-                delta_test_qualities(peer_id, outbound_sequence, current_byte, additional);
-            let mut baselines = delta_test_payloads(&baseline_qualities);
-            let mut current = delta_test_payloads(&current_qualities);
-            // Missing non-High qualities preserve the all-or-nothing behavior for those slots.
-            if peer_id == 300 {
-                baselines[BitQuality::Low as usize] = None;
-                current[BitQuality::Medium as usize] = None;
-            }
-            let high_delta = build_delta(
-                baselines[BitQuality::High as usize].as_ref().unwrap(),
-                current[BitQuality::High as usize].as_ref().unwrap(),
+            let baseline = test_frame(id, base_seq, base_byte, extras);
+            let current = test_frame(id, seq, value, extras);
+            let reference = |frame: &LazyQualityFrame| {
+                reference_qualities(
+                    id,
+                    frame.outbound_sequence,
+                    BitQuality::High,
+                    &frame.source_payload,
+                    &frame.additional_data,
+                    true,
+                )
+            };
+            let expected = reference_deltas(
+                id,
+                seq,
+                base_seq,
+                &reference(&baseline),
+                &reference(&current),
+            );
+            let high = build_delta(
+                &baseline.source_payload,
+                &current.source_payload,
                 BitQuality::High,
             )
             .unwrap();
-
-            let expected = reference_build_delta_packets(
-                peer_id,
-                outbound_sequence,
-                base_sequence,
-                &baselines,
-                &current,
-                &current_qualities,
-            );
-            let actual = build_delta_packets(
-                peer_id,
-                outbound_sequence,
-                base_sequence,
-                &baselines,
-                &current,
-                &current_qualities,
-                Some(&high_delta),
-            );
-            for (expected, actual) in expected.iter().zip(&actual) {
+            let lazy = LazyDeltaFrame::new(current, baseline, &high);
+            for (index, packet) in expected.iter().enumerate() {
+                let quality = bit_quality_from_index(index as u8);
                 assert_eq!(
-                    expected.as_ref().map(|packet| packet.bytes_small.as_ref()),
-                    actual.as_ref().map(|packet| packet.bytes_small.as_ref()),
-                );
-                assert_eq!(
-                    expected.as_ref().map(|packet| packet.bytes_large.as_ref()),
-                    actual.as_ref().map(|packet| packet.bytes_large.as_ref()),
+                    lazy.quality(&pool, &profiler, quality).unwrap(),
+                    packet.as_ref()
                 );
             }
+        }
+    }
 
-            // A malformed lower-quality baseline still drops only that slot.
-            let mut malformed_baseline = baselines.clone();
-            malformed_baseline[BitQuality::Medium as usize] = Some(Bytes::from_static(&[0, 1, 2]));
-            let expected = reference_build_delta_packets(
-                peer_id,
-                outbound_sequence,
-                base_sequence,
-                &malformed_baseline,
-                &current,
-                &current_qualities,
-            );
-            let actual = build_delta_packets(
-                peer_id,
-                outbound_sequence,
-                base_sequence,
-                &malformed_baseline,
-                &current,
-                &current_qualities,
-                Some(&high_delta),
-            );
-            assert!(expected[BitQuality::Medium as usize].is_none());
-            assert!(actual[BitQuality::Medium as usize].is_none());
-            for (expected, actual) in expected.iter().zip(&actual) {
-                assert_eq!(
-                    expected.as_ref().map(|packet| packet.bytes_small.as_ref()),
-                    actual.as_ref().map(|packet| packet.bytes_small.as_ref()),
-                );
-            }
-
-            // A missing High baseline has no reusable delta and follows the old recompute path.
-            let mut missing_high = baselines.clone();
-            missing_high[BitQuality::High as usize] = None;
-            assert_eq!(
-                reference_build_delta_packets(
-                    peer_id,
-                    outbound_sequence,
-                    base_sequence,
-                    &missing_high,
-                    &current,
-                    &current_qualities,
-                )
-                .map(|packet| packet.map(|p| (p.bytes_small, p.bytes_large))),
-                build_delta_packets(
-                    peer_id,
-                    outbound_sequence,
-                    base_sequence,
-                    &missing_high,
-                    &current,
-                    &current_qualities,
-                    None,
-                )
-                .map(|packet| packet.map(|p| (p.bytes_small, p.bytes_large))),
-            );
+    #[test]
+    fn malformed_or_missing_lower_quality_drops_only_its_delta() {
+        let pool = BytePool::new();
+        let profiler = BsrProfiler::new(false);
+        let baseline = test_frame(300, 17, 0, true);
+        let current = test_frame(300, 18, 1, true);
+        baseline.qualities[BitQuality::Medium as usize]
+            .set(Ok(Some(pre_serialize(
+                300,
+                17,
+                BitQuality::Medium,
+                &[0, 1, 2],
+                &[],
+            ))))
+            .unwrap();
+        current.qualities[BitQuality::Low as usize]
+            .set(Ok(None))
+            .unwrap();
+        let high = build_delta(
+            &baseline.source_payload,
+            &current.source_payload,
+            BitQuality::High,
+        )
+        .unwrap();
+        let lazy = LazyDeltaFrame::new(current, baseline, &high);
+        for quality in [BitQuality::Low, BitQuality::Medium] {
+            assert!(lazy.quality(&pool, &profiler, quality).unwrap().is_none());
+        }
+        for quality in [BitQuality::High, BitQuality::VeryLow] {
+            assert!(lazy.quality(&pool, &profiler, quality).unwrap().is_some());
         }
     }
 
     #[test]
     fn high_delta_reuse_keeps_stretch_and_keyframe_transitions() {
-        let mut config = receiver_build_test_config();
-        config.enable_delta_compression = true;
-        let now = Instant::now();
-        let baseline_qualities = delta_test_qualities(42, 10, 0, false);
-        let baseline_payloads = delta_test_payloads(&baseline_qualities);
-        let make_state = |keyframe_payloads: [Option<Bytes>; 4],
-                          last_keyframe: Instant,
-                          keyframe_stretch_shift,
-                          small_delta_streak| PlayerAvatarState {
-            peer_id: 42,
-            incarnation: 1,
-            small_id: true,
-            position: [0.0; 3],
-            generation: 1,
-            last_inbound_sequence: 10,
-            outbound_sequence: 10,
-            has_received_first: true,
-            qualities: baseline_qualities.clone(),
-            keyframe_qualities: baseline_qualities.clone(),
-            keyframe_payloads,
-            deltas: [None, None, None, None],
-            keyframe_generation: 1,
-            keyframe_sequence: 10,
-            last_keyframe,
-            keyframe_stretch_shift,
-            small_delta_streak,
-            current_is_keyframe: true,
-            lazy_current: None,
-            lazy_keyframe: None,
-            lazy_deltas: None,
+        let config = AvatarSyncConfig {
+            enable_delta_compression: true,
+            ..receiver_build_test_config()
         };
+        let pool = BytePool::new();
+        let profiler = BsrProfiler::new(false);
+        let now = Instant::now();
+        let baseline = test_frame(42, 10, 0, false);
+        let identical = test_frame(42, 11, 0, false);
+        let run = |base: Arc<LazyQualityFrame>, current, last_keyframe, shift, streak| {
+            let mut state = PlayerAvatarState::new(1, [0.0; 3], 1, 10, base, last_keyframe);
+            state.keyframe_stretch_shift = shift;
+            state.small_delta_streak = streak;
+            state.advance_frame(current, 2, &config, now, &pool);
+            state
+        };
+        let small = run(baseline.clone(), identical.clone(), now, 0, 3);
+        assert!(!small.current_is_keyframe());
+        assert_eq!(
+            (small.keyframe_stretch_shift, small.small_delta_streak),
+            (1, 0)
+        );
+        assert!(small
+            .delta_quality(BitQuality::High, &pool, &profiler)
+            .is_some());
 
-        let mut small_delta_state = make_state(baseline_payloads.clone(), now, 0, 3);
-        let identical = delta_test_qualities(42, 11, 0, false);
-        update_outbound_delta_state(&mut small_delta_state, identical.clone(), 2, &config, now);
-        assert!(!small_delta_state.current_is_keyframe);
-        assert_eq!(small_delta_state.keyframe_stretch_shift, 1);
-        assert_eq!(small_delta_state.small_delta_streak, 0);
-        assert!(small_delta_state.deltas[BitQuality::High as usize].is_some());
-
-        let mut large_delta_state = make_state(baseline_payloads.clone(), now, 2, 3);
-        let changed = delta_test_qualities(42, 12, u8::MAX, false);
-        let large_high_delta = build_delta(
-            baseline_payloads[BitQuality::High as usize]
-                .as_ref()
-                .unwrap(),
-            delta_test_payloads(&changed)[BitQuality::High as usize]
-                .as_ref()
-                .unwrap(),
-            BitQuality::High,
-        )
-        .unwrap();
-        assert!(large_high_delta.len() > SMALL_HIGH_DELTA_BYTES);
-        assert!(large_high_delta.len() < BitQuality::High.payload_len());
-        update_outbound_delta_state(&mut large_delta_state, changed.clone(), 3, &config, now);
-        assert!(!large_delta_state.current_is_keyframe);
-        assert_eq!(large_delta_state.keyframe_stretch_shift, 0);
-        assert_eq!(large_delta_state.small_delta_streak, 0);
+        let changed = test_frame(42, 12, u8::MAX, false);
+        let delta_len = |frame: &LazyQualityFrame| {
+            build_delta(
+                &baseline.source_payload,
+                &frame.source_payload,
+                BitQuality::High,
+            )
+            .unwrap()
+            .len()
+        };
+        assert!(delta_len(&changed) > SMALL_HIGH_DELTA_BYTES);
+        assert!(delta_len(&changed) < BitQuality::High.payload_len());
+        let large = run(baseline.clone(), changed, now, 2, 3);
+        assert!(!large.current_is_keyframe());
+        assert_eq!(
+            (large.keyframe_stretch_shift, large.small_delta_streak),
+            (0, 0)
+        );
 
         let mut seed = 0x1357_9bdfu32;
         let noisy_high: Vec<_> = (0..BitQuality::High.payload_len())
@@ -8099,48 +7484,42 @@ mod tests {
                 (seed >> 24) as u8
             })
             .collect();
-        let noisy_high_delta = build_delta(
-            baseline_payloads[BitQuality::High as usize]
-                .as_ref()
-                .unwrap(),
-            &noisy_high,
-            BitQuality::High,
+        let noisy =
+            LazyQualityFrame::new(&profiler, 42, 13, BitQuality::High, &noisy_high, &[], true)
+                .unwrap();
+        assert!(delta_len(&noisy) >= BitQuality::High.payload_len());
+        let oversized = run(baseline.clone(), noisy, now, 2, 3);
+        assert!(oversized.current_is_keyframe());
+        assert_eq!(
+            (
+                oversized.keyframe_stretch_shift,
+                oversized.small_delta_streak
+            ),
+            (0, 0)
+        );
+        assert_eq!(oversized.keyframe.outbound_sequence, 13);
+
+        let low = LazyQualityFrame::new(
+            &profiler,
+            42,
+            10,
+            BitQuality::Low,
+            &vec![0; BitQuality::Low.payload_len()],
+            &[],
+            true,
         )
         .unwrap();
-        assert!(noisy_high_delta.len() >= BitQuality::High.payload_len());
-        let mut oversized_current = changed;
-        oversized_current[BitQuality::High as usize] =
-            Some(pre_serialize(42, 13, BitQuality::High, &noisy_high, &[]));
-        let mut oversized_delta_state = make_state(baseline_payloads.clone(), now, 2, 3);
-        update_outbound_delta_state(
-            &mut oversized_delta_state,
-            oversized_current,
-            4,
-            &config,
-            now,
+        let missing = run(low, identical.clone(), now, 1, 2);
+        assert!(missing.current_is_keyframe());
+        assert_eq!(
+            (missing.keyframe_stretch_shift, missing.small_delta_streak),
+            (1, 2)
         );
-        assert!(oversized_delta_state.current_is_keyframe);
-        assert_eq!(oversized_delta_state.keyframe_stretch_shift, 0);
-        assert_eq!(oversized_delta_state.small_delta_streak, 0);
-        assert_eq!(oversized_delta_state.keyframe_sequence, 10);
-
-        let mut missing_baseline_state = make_state([None, None, None, None], now, 1, 2);
-        update_outbound_delta_state(
-            &mut missing_baseline_state,
-            identical.clone(),
-            4,
-            &config,
-            now,
-        );
-        assert!(missing_baseline_state.current_is_keyframe);
-        assert_eq!(missing_baseline_state.keyframe_stretch_shift, 1);
-        assert_eq!(missing_baseline_state.small_delta_streak, 2);
 
         let due_time = now - Duration::from_millis(config.delta_keyframe_interval_ms);
-        let mut due_keyframe_state = make_state(baseline_payloads, due_time, 0, 2);
-        update_outbound_delta_state(&mut due_keyframe_state, identical, 5, &config, now);
-        assert!(due_keyframe_state.current_is_keyframe);
-        assert_eq!(due_keyframe_state.keyframe_sequence, 10);
+        let due = run(baseline, identical, due_time, 0, 2);
+        assert!(due.current_is_keyframe());
+        assert_eq!(due.keyframe.outbound_sequence, 11);
     }
 
     #[test]
