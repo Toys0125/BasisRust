@@ -1,6 +1,7 @@
 use super::*;
 use crate::avatar_sync::{
-    filter_fixed_mtu_oversized_sends, reduction_policy,
+    flush::filter_fixed_mtu_oversized_sends,
+    reduction_policy,
     tests::{receiver_build_test_config, receiver_build_test_peers_from_ids, register_test_peers},
     AvatarBundleCache, AvatarSyncConfig, AvatarSyncSystem, OutboundAvatarBatch, OutboundAvatarSend,
     ReceiverBuildScratch,
