@@ -27,6 +27,12 @@ use linux_udp::send_raw_dontwait;
 mod unreliable;
 pub use unreliable::clear_current_thread_send_scratch;
 mod lifecycle;
+mod peer;
+pub use peer::PeerSession;
+use peer::PeerState;
+mod session_gate;
+pub use session_gate::PeerSessionReadLease;
+use session_gate::SessionReadGate;
 mod pre_auth;
 mod reliable_send;
 #[cfg(test)]
@@ -153,13 +159,13 @@ struct OrderedAdmissionQueues {
 impl Drop for OrderedAdmissionPermit {
     fn drop(&mut self) {
         if self.critical {
-            decrement_admission_counter(&self.peer.ordered_admission.critical);
+            decrement_admission_counter(&self.peer.receive.ordered_admission.critical);
             decrement_admission_counter(&self.state.critical_total);
         } else {
             decrement_admission_counter(
-                &self.peer.ordered_admission.regular_lanes[self.channel as usize],
+                &self.peer.receive.ordered_admission.regular_lanes[self.channel as usize],
             );
-            decrement_admission_counter(&self.peer.ordered_admission.regular);
+            decrement_admission_counter(&self.peer.receive.ordered_admission.regular);
             decrement_admission_counter(&self.state.regular_total);
         }
     }
@@ -200,28 +206,31 @@ impl OrderedAdmissionState {
                 .limits
                 .critical_per_peer
                 .min(self.limits.critical_per_lane);
-            if !try_increment_admission_counter(&peer.ordered_admission.critical, peer_limit) {
+            if !try_increment_admission_counter(
+                &peer.receive.ordered_admission.critical,
+                peer_limit,
+            ) {
                 return None;
             }
             if !try_increment_admission_counter(&self.critical_total, self.limits.critical_capacity)
             {
-                decrement_admission_counter(&peer.ordered_admission.critical);
+                decrement_admission_counter(&peer.receive.ordered_admission.critical);
                 return None;
             }
         } else {
-            let lane = &peer.ordered_admission.regular_lanes[channel as usize];
+            let lane = &peer.receive.ordered_admission.regular_lanes[channel as usize];
             if !try_increment_admission_counter(lane, self.limits.per_lane) {
                 return None;
             }
             if !try_increment_admission_counter(
-                &peer.ordered_admission.regular,
+                &peer.receive.ordered_admission.regular,
                 self.limits.per_peer,
             ) {
                 decrement_admission_counter(lane);
                 return None;
             }
             if !try_increment_admission_counter(&self.regular_total, self.limits.regular_capacity) {
-                decrement_admission_counter(&peer.ordered_admission.regular);
+                decrement_admission_counter(&peer.receive.ordered_admission.regular);
                 decrement_admission_counter(lane);
                 return None;
             }
@@ -505,188 +514,6 @@ impl ReliableDispatchWake {
 }
 
 #[derive(Debug)]
-struct PeerState {
-    id: PeerId,
-    addr: SocketAddr,
-    /// Fixed session-owned quota counters. The 64 regular lane counters are inline (~512 B).
-    ordered_admission: OrderedPeerAdmissionCounts,
-    connection_number: u8,
-    connect_time: i64,
-    last_seen: parking_lot::Mutex<Instant>,
-    read_gate: SessionReadGate,
-    inbound_seal: parking_lot::Mutex<sealed_inbound::InboundSeal>,
-    next_ping_sequence: AtomicU16,
-    next_reliable_sequence: parking_lot::Mutex<HashMap<u8, u16>>,
-    next_sequenced_sequence: parking_lot::Mutex<HashMap<u8, u16>>,
-    remote_sequenced_sequence: parking_lot::Mutex<HashMap<u8, u16>>,
-    remote_unordered_sequence: parking_lot::Mutex<HashMap<u8, UnorderedReceiveState>>,
-    /// Per-channel ordered receive cursors. The fixed 128-entry history lets an
-    /// already admitted duplicate be re-ACKed without ACKing an uncommitted old value.
-    remote_ordered_sequence: parking_lot::Mutex<HashMap<u8, OrderedReceiveState>>,
-    incoming_fragments: parking_lot::Mutex<IncomingFragmentState>,
-    ordered_reorder_active: AtomicBool,
-    reorder_usage: Arc<PeerReorderUsage>,
-    next_fragment_id: AtomicU16,
-    /// In-flight reliable packets grouped by channel id. Each channel is an ordered deque so
-    /// that (a) the number of unacknowledged packets is `len()` in O(1) instead of a
-    /// per-pass HashMap build, and (b) an ACK only has to pop from the front, turning ACK
-    /// processing from O(pending) into O(acked).
-    pending_reliable: parking_lot::Mutex<HashMap<u8, VecDeque<PendingReliable>>>,
-    /// Mirror of the total length of every `pending_reliable` queue. Kept as a counter so the
-    /// overflow guard and the status line stay O(1) instead of walking every in-flight packet.
-    pending_total: AtomicUsize,
-    /// Datagrams not yet accepted by the kernel. Kept per peer so one full socket send queue
-    /// cannot block dispatch to other peers or lose ACKs cleared while building the batch.
-    /// Both producers share `reliable_send_turn`; a blocked retry skips batch construction, so
-    /// this holds at most one batch, bounded by MAX_PENDING_RELIABLE_PER_PEER reliable packets
-    /// plus dirty ACKs for at most 256 channel IDs.
-    pending_datagrams: parking_lot::Mutex<VecDeque<StagedDatagram>>,
-    pending_datagram_bytes: AtomicUsize,
-    /// The dispatcher and retransmit loop share one peer send queue. A nonblocking try-lock
-    /// gives one loop exclusive ownership for a peer turn without making either loop wait.
-    reliable_send_turn: parking_lot::Mutex<()>,
-    /// Serializes reliable admission with completion-fence snapshots.
-    admitted_generation: AtomicU64,
-    outgoing_reliable: parking_lot::Mutex<HashMap<u8, VecDeque<OutgoingReliable>>>,
-    queued_reliable_bytes: AtomicUsize,
-    queued_reliable_packets: AtomicUsize,
-    outgoing_acks: parking_lot::Mutex<HashMap<u8, AckState>>,
-    /// Set whenever this peer has queued payloads, in-flight packets, or dirty ACKs. The
-    /// dispatch loop skips peers without it, so a settled server stops paying per-peer polling cost.
-    reliable_active: AtomicBool,
-    dispatch_wake: Arc<ReliableDispatchWake>,
-    confirmed_mtu: AtomicUsize,
-    mtu_probe: parking_lot::Mutex<MtuProbeState>,
-}
-
-#[derive(Debug, Default)]
-struct SessionReadGate {
-    state: parking_lot::Mutex<SessionReadGateState>,
-    closed: AtomicBool,
-    drained: Notify,
-    ordered_cleanup_pending: AtomicBool,
-    ordered_callback_active: AtomicBool,
-    #[cfg(test)]
-    before_ordered_commit: parking_lot::Mutex<Option<Arc<std::sync::Barrier>>>,
-}
-
-#[derive(Debug, Default)]
-struct SessionReadGateState {
-    closed: bool,
-    cleanup_claimed: bool,
-    readers: usize,
-}
-
-impl SessionReadGate {
-    fn with_open<T>(
-        &self,
-        is_current: impl FnOnce() -> bool,
-        action: impl FnOnce() -> T,
-    ) -> Option<T> {
-        let gate = self.state.lock();
-        if gate.closed || !is_current() {
-            return None;
-        }
-        Some(action())
-    }
-
-    #[cfg(test)]
-    fn wait_before_ordered_commit(&self) {
-        let barrier = self.before_ordered_commit.lock().clone();
-        if let Some(barrier) = barrier {
-            barrier.wait();
-            barrier.wait();
-        }
-    }
-
-    fn try_acquire(&self, peer: PeerId, state: &Arc<PeerState>) -> Option<PeerSessionReadLease> {
-        let mut gate = self.state.lock();
-        if gate.closed {
-            return None;
-        }
-        gate.readers += 1;
-        Some(PeerSessionReadLease {
-            session: PeerSession {
-                peer,
-                state: state.clone(),
-            },
-        })
-    }
-
-    fn close_admission(&self) {
-        let drained = {
-            let mut gate = self.state.lock();
-            gate.closed = true;
-            self.closed.store(true, Ordering::Release);
-            gate.readers == 0
-        };
-        if drained {
-            self.drained.notify_waiters();
-        }
-    }
-
-    fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
-    }
-
-    fn close_and_claim_cleanup(&self) -> bool {
-        let drained = {
-            let mut gate = self.state.lock();
-            gate.closed = true;
-            self.closed.store(true, Ordering::Release);
-            if gate.cleanup_claimed {
-                return false;
-            }
-            gate.cleanup_claimed = true;
-            gate.readers == 0
-        };
-        if drained {
-            self.drained.notify_waiters();
-        }
-        true
-    }
-
-    async fn wait_for_readers(&self) {
-        loop {
-            let notified = self.drained.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.state.lock().readers == 0 {
-                return;
-            }
-            notified.await;
-        }
-    }
-}
-
-/// A lease protects one connection incarnation while asynchronous message handling runs.
-/// Dropping it releases the session's read-side lifecycle count.
-pub struct PeerSessionReadLease {
-    session: PeerSession,
-}
-
-impl PeerSessionReadLease {
-    pub fn session(&self) -> &PeerSession {
-        &self.session
-    }
-}
-
-impl Drop for PeerSessionReadLease {
-    fn drop(&mut self) {
-        let gate = &self.session.state.read_gate;
-        let drained = {
-            let mut state = gate.state.lock();
-            debug_assert!(state.readers > 0);
-            state.readers -= 1;
-            state.closed && state.readers == 0
-        };
-        if drained {
-            gate.drained.notify_waiters();
-        }
-    }
-}
-
-#[derive(Debug)]
 struct MtuProbeState {
     next_step: usize,
     attempts: u8,
@@ -764,92 +591,6 @@ fn try_send_mtu_probe(
     }
 }
 
-impl PeerState {
-    #[inline]
-    pub(crate) fn mark_reliable_active(&self) {
-        self.reliable_active.store(true, Ordering::Release);
-        self.dispatch_wake.wake();
-    }
-
-    #[inline]
-    fn mark_ordered_reorder_active(&self) {
-        self.ordered_reorder_active.store(true, Ordering::Release);
-        self.dispatch_wake.wake();
-    }
-
-    fn total_pending(&self) -> usize {
-        self.pending_total.load(Ordering::Relaxed)
-    }
-
-    fn total_queued(&self) -> usize {
-        self.outgoing_reliable
-            .lock()
-            .values()
-            .map(VecDeque::len)
-            .sum()
-    }
-
-    /// Clear `reliable_active` once nothing is queued, in flight, or waiting to be ACKed.
-    /// Keep all producer locks held through the clear so a concurrent producer either becomes
-    /// visible here or sets the flag again after publishing its work.
-    fn refresh_reliable_active(&self) {
-        let datagrams = self.pending_datagrams.lock();
-        if !datagrams.is_empty() {
-            return;
-        }
-        let pending = self.pending_reliable.lock();
-        if pending.values().any(|queue| !queue.is_empty()) {
-            return;
-        }
-        let outgoing = self.outgoing_reliable.lock();
-        if outgoing.values().any(|queue| !queue.is_empty()) {
-            return;
-        }
-        let acks = self.outgoing_acks.lock();
-        if acks.values().any(|ack| ack.dirty) {
-            return;
-        }
-        self.reliable_active.store(false, Ordering::Release);
-    }
-
-    fn clear_ordered_reorder(&self) {
-        self.read_gate.close_admission();
-        self.read_gate
-            .ordered_cleanup_pending
-            .store(true, Ordering::Release);
-        self.flush_ordered_reorder_cleanup();
-    }
-
-    fn flush_ordered_reorder_cleanup(&self) {
-        loop {
-            if !self
-                .read_gate
-                .ordered_cleanup_pending
-                .load(Ordering::Acquire)
-            {
-                return;
-            }
-            let Some(mut receive) = self.remote_ordered_sequence.try_lock() else {
-                // The ordered receive guard flushes this flag after dropping its cursor.
-                return;
-            };
-            if !self
-                .read_gate
-                .ordered_cleanup_pending
-                .swap(false, Ordering::AcqRel)
-            {
-                return;
-            }
-            receive.clear();
-            *self.incoming_fragments.lock() = IncomingFragmentState::default();
-            self.ordered_reorder_active.store(false, Ordering::Release);
-            drop(receive);
-            // A concurrent close can set the flag while the cursor is held. Loop once more
-            // so that a request cannot be stranded between the final check and unlock.
-        }
-    }
-}
-
 /// Owns the ordered receive cursor and services cleanup requested reentrantly by a callback
 /// after releasing the cursor. Cleanup never waits for a callback or spawns a background task.
 struct OrderedReceiveGuard<'a> {
@@ -861,7 +602,7 @@ impl<'a> OrderedReceiveGuard<'a> {
     fn lock(peer: &'a PeerState) -> Self {
         Self {
             peer,
-            receive: Some(peer.remote_ordered_sequence.lock()),
+            receive: Some(peer.receive.remote_ordered_sequence.lock()),
         }
     }
 
@@ -897,7 +638,7 @@ impl<'a> OrderedReceiveGuard<'a> {
                 state: expected.clone(),
             },
         );
-        self.receive = Some(expected.remote_ordered_sequence.lock());
+        self.receive = Some(expected.receive.remote_ordered_sequence.lock());
         drop(callback_guard);
         consumed
     }
@@ -1504,37 +1245,6 @@ struct TestHooks {
     stale_connection_count: AtomicUsize,
 }
 
-/// An incarnation of a connection, so queued work cannot target a reused peer ID.
-#[derive(Debug, Clone)]
-pub struct PeerSession {
-    peer: PeerId,
-    state: Arc<PeerState>,
-}
-
-impl PeerSession {
-    /// Configured or negotiated datagram size for this connection.
-    pub fn mtu(&self) -> usize {
-        self.state.confirmed_mtu.load(Ordering::Relaxed)
-    }
-
-    pub fn same_connection(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.state, &other.state)
-    }
-
-    pub fn peer_id(&self) -> PeerId {
-        self.peer
-    }
-
-    pub fn try_read_lease(&self) -> Option<PeerSessionReadLease> {
-        self.state.read_gate.try_acquire(self.peer, &self.state)
-    }
-
-    pub async fn wait_for_read_leases(&self) {
-        self.state.read_gate.close_admission();
-        self.state.read_gate.wait_for_readers().await;
-    }
-}
-
 /// Return true when a message was consumed. Implementations must never block on capacity.
 pub type RealtimeHandler = dyn Fn(&ServerEvent, PeerSession) -> bool + Send + Sync;
 
@@ -1840,9 +1550,9 @@ impl TransportHandle {
         let Some(_send_turn) = try_peer_send_turn(&session.state) else {
             return false;
         };
-        let datagrams = session.state.pending_datagrams.lock();
-        let pending = session.state.pending_reliable.lock();
-        let outgoing = session.state.outgoing_reliable.lock();
+        let datagrams = session.state.send.pending_datagrams.lock();
+        let pending = session.state.send.pending_reliable.lock();
+        let outgoing = session.state.send.outgoing_reliable.lock();
         datagrams.is_empty()
             && pending.values().all(VecDeque::is_empty)
             && outgoing.values().all(VecDeque::is_empty)
@@ -1895,7 +1605,7 @@ impl TransportHandle {
     pub fn peer_mtu(&self, peer: PeerId) -> usize {
         self.peers
             .get(&peer)
-            .map(|state| state.confirmed_mtu.load(Ordering::Relaxed))
+            .map(|state| state.control.confirmed_mtu.load(Ordering::Relaxed))
             .unwrap_or(self.initial_mtu)
     }
 
@@ -1943,12 +1653,14 @@ impl TransportHandle {
         for peer in peers {
             snapshot.reliable_pending += peer.total_pending();
             snapshot.reliable_queued = snapshot.reliable_queued.and_then(|total| {
-                peer.outgoing_reliable
+                peer.send
+                    .outgoing_reliable
                     .try_lock()
                     .map(|queues| total + queues.values().map(VecDeque::len).sum::<usize>())
             });
             snapshot.pending_datagrams = snapshot.pending_datagrams.and_then(|total| {
-                peer.pending_datagrams
+                peer.send
+                    .pending_datagrams
                     .try_lock()
                     .map(|queue| total + queue.len())
             });
@@ -2257,7 +1969,7 @@ impl TransportHandle {
     }
 
     pub fn activate_sealed_inbound(&self, session: &PeerSession, key: &[u8; 32]) -> bool {
-        self.is_current_session(session) && session.state.inbound_seal.lock().activate(key)
+        self.is_current_session(session) && session.state.control.inbound_seal.lock().activate(key)
     }
 
     /// Gives an in-process test proxy a cipher for inspecting and faulting real
@@ -2270,7 +1982,7 @@ impl TransportHandle {
     ) -> Option<chacha20poly1305::ChaCha20Poly1305> {
         let peer_id = *self.by_addr.get(&remote_addr)?;
         let peer = self.peers.get(&peer_id)?;
-        let seal = peer.inbound_seal.lock();
+        let seal = peer.control.inbound_seal.lock();
         match &*seal {
             sealed_inbound::InboundSeal::Active { cipher, .. } => Some(cipher.clone()),
             _ => None,
@@ -2292,44 +2004,20 @@ impl TransportHandle {
             let id = self.allocate_peer_id()?;
             self.timeout_scan_end
                 .fetch_max(usize::from(id) + 1, Ordering::Relaxed);
-            let state = Arc::new(PeerState {
+            let inbound_seal = if sealed {
+                sealed_inbound::InboundSeal::AwaitingKey
+            } else {
+                sealed_inbound::InboundSeal::Plain
+            };
+            let state = Arc::new(PeerState::new(
                 id,
-                addr: request.remote_addr,
-                ordered_admission: OrderedPeerAdmissionCounts::default(),
-                connection_number: request.connection_number,
-                connect_time: request.connect_time,
-                last_seen: parking_lot::Mutex::new(Instant::now()),
-                read_gate: SessionReadGate::default(),
-                inbound_seal: parking_lot::Mutex::new(if sealed {
-                    sealed_inbound::InboundSeal::AwaitingKey
-                } else {
-                    sealed_inbound::InboundSeal::Plain
-                }),
-                next_ping_sequence: AtomicU16::new(0),
-                next_reliable_sequence: parking_lot::Mutex::new(HashMap::new()),
-                next_sequenced_sequence: parking_lot::Mutex::new(HashMap::new()),
-                remote_sequenced_sequence: parking_lot::Mutex::new(HashMap::new()),
-                remote_unordered_sequence: parking_lot::Mutex::new(HashMap::new()),
-                remote_ordered_sequence: parking_lot::Mutex::new(HashMap::new()),
-                incoming_fragments: parking_lot::Mutex::new(IncomingFragmentState::default()),
-                ordered_reorder_active: AtomicBool::new(false),
-                reorder_usage: Arc::new(PeerReorderUsage::default()),
-                next_fragment_id: AtomicU16::new(0),
-                pending_reliable: parking_lot::Mutex::new(HashMap::new()),
-                pending_total: AtomicUsize::new(0),
-                pending_datagrams: parking_lot::Mutex::new(VecDeque::new()),
-                pending_datagram_bytes: AtomicUsize::new(0),
-                reliable_send_turn: parking_lot::Mutex::new(()),
-                admitted_generation: AtomicU64::new(0),
-                outgoing_reliable: parking_lot::Mutex::new(HashMap::new()),
-                queued_reliable_bytes: AtomicUsize::new(0),
-                queued_reliable_packets: AtomicUsize::new(0),
-                outgoing_acks: parking_lot::Mutex::new(HashMap::new()),
-                reliable_active: AtomicBool::new(false),
-                dispatch_wake: Arc::clone(&self.reliable_dispatch_wake),
-                confirmed_mtu: AtomicUsize::new(self.initial_mtu),
-                mtu_probe: parking_lot::Mutex::new(MtuProbeState::new(Instant::now())),
-            });
+                request.remote_addr,
+                request.connection_number,
+                request.connect_time,
+                self.initial_mtu,
+                inbound_seal,
+                Arc::clone(&self.reliable_dispatch_wake),
+            ));
             self.by_addr.insert(request.remote_addr, id);
             self.peers.insert(id, state.clone());
             (id, PeerSession { peer: id, state })
@@ -2553,7 +2241,7 @@ impl TransportHandle {
 
         for packet in build_send_datagrams(
             state.connection_number,
-            state.confirmed_mtu.load(Ordering::Relaxed),
+            state.control.confirmed_mtu.load(Ordering::Relaxed),
             self.compact_merge_send(),
             outbound,
         ) {
@@ -2684,9 +2372,9 @@ fn build_queued_reliable_packet(
     outgoing: OutgoingReliable,
 ) -> BuiltPacket {
     let sequence = if channel_id % 4 == DeliveryMethod::ReliableSequenced as u8 {
-        next_sequenced_channel_sequence(&state.next_reliable_sequence, channel_id)
+        next_sequenced_channel_sequence(&state.send.next_reliable_sequence, channel_id)
     } else {
-        next_channel_sequence(&state.next_reliable_sequence, channel_id)
+        next_channel_sequence(&state.send.next_reliable_sequence, channel_id)
     };
     let header_size = if outgoing.fragment.is_some() {
         LITENETLIB_FRAGMENTED_HEADER_SIZE
@@ -2843,13 +2531,13 @@ fn try_dispatch_sync_datagram(
     let Some(peer) = connected_peer(handle, remote_addr, (header >> 5) & 3) else {
         return Ok(true);
     };
-    let Some(opened) = peer.inbound_seal.lock().open_in_place(bytes) else {
+    let Some(opened) = peer.control.inbound_seal.lock().open_in_place(bytes) else {
         return Ok(true);
     };
     if property == PacketProperty::Pong {
         receive_pong(&peer, opened);
     } else if let Some(frame) = parse_message_packet(property, opened) {
-        *peer.last_seen.lock() = Instant::now();
+        *peer.control.last_seen.lock() = Instant::now();
         dispatch_lossy_message(handle, tx, &peer, frame)?;
     }
     Ok(true)
@@ -2869,7 +2557,7 @@ fn connected_peer(
 #[inline]
 fn receive_pong(peer: &PeerState, bytes: &[u8]) {
     if is_valid_pong(bytes) {
-        *peer.last_seen.lock() = Instant::now();
+        *peer.control.last_seen.lock() = Instant::now();
     }
 }
 
@@ -2972,7 +2660,7 @@ async fn dispatch_async_datagram(
     };
 
     let opened = match active_peer.as_ref() {
-        Some(peer) => peer.inbound_seal.lock().open_in_place(bytes),
+        Some(peer) => peer.control.inbound_seal.lock().open_in_place(bytes),
         None => Some(&*bytes),
     };
     let Some(bytes) = opened else { return Ok(()) };
@@ -3094,7 +2782,7 @@ async fn dispatch_wire_frame(
             if !is_valid_ping(bytes) {
                 return Ok(());
             }
-            *peer.last_seen.lock() = Instant::now();
+            *peer.control.last_seen.lock() = Instant::now();
             let sequence = u16::from_le_bytes([bytes[1], bytes[2]]);
             send_pong(handle, remote_addr, connection_number, sequence).await?;
         }
@@ -3111,18 +2799,19 @@ async fn dispatch_wire_frame(
             if !is_valid_mtu_check(bytes, peer.connection_number) {
                 return Ok(());
             }
-            *peer.last_seen.lock() = Instant::now();
+            *peer.control.last_seen.lock() = Instant::now();
             send_mtu_ok(handle, remote_addr, bytes).await?;
         }
         PacketProperty::MtuOk => {
             if let Some(peer) = active_peer {
                 if let Some(mtu) = peer
+                    .control
                     .mtu_probe
                     .lock()
                     .accept_response(bytes, peer.connection_number)
                 {
-                    peer.confirmed_mtu.store(mtu, Ordering::Relaxed);
-                    *peer.last_seen.lock() = Instant::now();
+                    peer.control.confirmed_mtu.store(mtu, Ordering::Relaxed);
+                    *peer.control.last_seen.lock() = Instant::now();
                 }
             }
         }
@@ -3148,7 +2837,7 @@ async fn dispatch_wire_frame(
         PacketProperty::Ack => {
             if let Some(peer) = active_peer {
                 if let Some(ack) = parse_ack_header(bytes) {
-                    *peer.last_seen.lock() = Instant::now();
+                    *peer.control.last_seen.lock() = Instant::now();
                     apply_ack(peer, ack, Some(&handle.stats));
                 }
             }
@@ -3251,7 +2940,7 @@ async fn dispatch_message(
     if is_reliable_delivery(delivery) && sequence >= MAX_SEQUENCE {
         return Ok(());
     }
-    *peer.last_seen.lock() = Instant::now();
+    *peer.control.last_seen.lock() = Instant::now();
     let make_event = || frame.event(peer);
     let result = match delivery {
         DeliveryMethod::ReliableOrdered => admit_reliable_ordered(
@@ -3319,7 +3008,7 @@ async fn dispatch_reliable_sequenced(
                 .event_full_count
                 .fetch_add(1, Ordering::Relaxed);
             let ack_sequence = {
-                let mut sequences = peer.remote_sequenced_sequence.lock();
+                let mut sequences = peer.receive.remote_sequenced_sequence.lock();
                 let current = sequences.get(&channel_id).copied().unwrap_or_default();
                 if relative_sequence(sequence, current) <= 0 {
                     current
@@ -3422,13 +3111,13 @@ fn admit_reliable_ordered(
             let ServerEvent::Message { payload, .. } = event else {
                 return Ok(());
             };
-            let mut incoming = peer.incoming_fragments.lock();
+            let mut incoming = peer.receive.incoming_fragments.lock();
             let Some(budget) = incoming
                 .take_completion_budget(channel_id, fragment)
                 .or_else(|| {
                     handle
                         .reorder_budget
-                        .try_reserve(&peer.reorder_usage, payload.len())
+                        .try_reserve(&peer.receive.reorder_usage, payload.len())
                 })
             else {
                 if handle.extended_statistics_enabled() {
@@ -3446,7 +3135,7 @@ fn admit_reliable_ordered(
                 payload,
                 budget,
                 &handle.reorder_budget,
-                &peer.reorder_usage,
+                &peer.receive.reorder_usage,
                 &buffered_parts,
             );
             drop(incoming);
@@ -3567,7 +3256,8 @@ fn admit_reliable_ordered(
                 }
             }
             let has_buffered = receive.values().any(|state| !state.future.is_empty());
-            peer.ordered_reorder_active
+            peer.receive
+                .ordered_reorder_active
                 .store(has_buffered, Ordering::Release);
             return Ok(());
         }
@@ -3599,7 +3289,8 @@ fn admit_reliable_ordered(
                 MAX_ORDERED_DRAIN_PER_PEER_PER_PASS,
             )?;
             let has_buffered = receive.values().any(|state| !state.future.is_empty());
-            peer.ordered_reorder_active
+            peer.receive
+                .ordered_reorder_active
                 .store(has_buffered, Ordering::Release);
         }
     } else if distance > 0 && distance as usize <= MAX_ORDERED_REORDER_AHEAD {
@@ -3623,7 +3314,7 @@ fn admit_reliable_ordered(
         };
         let Some(budget) = handle
             .reorder_budget
-            .try_reserve(&peer.reorder_usage, payload.len())
+            .try_reserve(&peer.receive.reorder_usage, payload.len())
         else {
             #[cfg(test)]
             handle
@@ -3850,13 +3541,13 @@ fn drain_ordered_state<'a>(
                 break;
             };
             let buffered_parts = buffered_fragment_parts(receive, channel_id, fragment);
-            match peer.incoming_fragments.lock().insert(
+            match peer.receive.incoming_fragments.lock().insert(
                 channel_id,
                 fragment,
                 retained.payload,
                 budget,
                 &handle.reorder_budget,
-                &peer.reorder_usage,
+                &peer.receive.reorder_usage,
                 &buffered_parts,
             ) {
                 Ok(None) => {
@@ -3992,7 +3683,7 @@ fn drain_ordered_peer(
         .read_gate
         .ordered_callback_active
         .load(Ordering::Acquire)
-        || !peer.ordered_reorder_active.load(Ordering::Acquire)
+        || !peer.receive.ordered_reorder_active.load(Ordering::Acquire)
         || !handle.is_current_peer_state(peer_id, peer)
     {
         return Ok(0);
@@ -4030,7 +3721,8 @@ fn drain_ordered_peer(
         remaining -= count;
     }
     let has_buffered = receive.values().any(|state| !state.future.is_empty());
-    peer.ordered_reorder_active
+    peer.receive
+        .ordered_reorder_active
         .store(has_buffered, Ordering::Release);
     Ok(drained)
 }
@@ -4049,7 +3741,7 @@ fn admit_reliable_unordered(
     if !handle.is_current_peer_state(peer_id, peer) {
         return Ok(());
     }
-    let mut receive = peer.remote_unordered_sequence.lock();
+    let mut receive = peer.receive.remote_unordered_sequence.lock();
     if peer.read_gate.is_closed() || !handle.is_current_peer_state(peer_id, peer) {
         return Ok(());
     }
@@ -4091,13 +3783,13 @@ fn admit_reliable_unordered(
         else {
             return Ok(());
         };
-        let mut incoming = peer.incoming_fragments.lock();
+        let mut incoming = peer.receive.incoming_fragments.lock();
         let Some(budget) = incoming
             .take_completion_budget(channel_id, fragment)
             .or_else(|| {
                 handle
                     .reorder_budget
-                    .try_reserve(&peer.reorder_usage, payload.len())
+                    .try_reserve(&peer.receive.reorder_usage, payload.len())
             })
         else {
             return Ok(());
@@ -4108,7 +3800,7 @@ fn admit_reliable_unordered(
             payload,
             budget,
             &handle.reorder_budget,
-            &peer.reorder_usage,
+            &peer.receive.reorder_usage,
             &[],
         );
         drop(incoming);
@@ -4423,7 +4115,7 @@ fn build_outbound_packet(
         DeliveryMethod::Sequenced => {
             let channel_id = DeliveryMethod::channel_id(channel, delivery);
             let sequence =
-                next_sequenced_channel_sequence(&state.next_sequenced_sequence, channel_id);
+                next_sequenced_channel_sequence(&state.send.next_sequenced_sequence, channel_id);
             let mut writer = NetWriter::with_capacity(payload.len() + 4);
             writer.put_u8(PacketProperty::Channeled as u8 | (state.connection_number << 5));
             writer.put_u16(sequence);
@@ -4438,7 +4130,7 @@ fn build_outbound_packet(
         }
         _ => {
             let channel_id = DeliveryMethod::channel_id(channel, delivery);
-            let sequence = next_channel_sequence(&state.next_reliable_sequence, channel_id);
+            let sequence = next_channel_sequence(&state.send.next_reliable_sequence, channel_id);
             let mut writer = NetWriter::with_capacity(payload.len() + 4);
             writer.put_u8(PacketProperty::Channeled as u8 | (state.connection_number << 5));
             writer.put_u16(sequence);
@@ -4495,7 +4187,7 @@ fn apply_ack(peer: &PeerState, ack: AckHeader<'_>, stats: Option<&TransportStats
         ..
     } = ack;
     if ack_bits.is_empty() {
-        let mut pending = peer.pending_reliable.lock();
+        let mut pending = peer.send.pending_reliable.lock();
         let Some(queue) = pending.get_mut(&channel_id) else {
             return cold_rejected_ack();
         };
@@ -4513,7 +4205,9 @@ fn apply_ack(peer: &PeerState, ack: AckHeader<'_>, stats: Option<&TransportStats
             pending.remove(&channel_id);
         }
         drop(pending);
-        peer.pending_total.fetch_sub(released, Ordering::Relaxed);
+        peer.send
+            .pending_total
+            .fetch_sub(released, Ordering::Relaxed);
         if let Some(stats) = stats.filter(|stats| stats.extended_enabled.load(Ordering::Relaxed)) {
             stats.reliable_acks_received.fetch_add(1, Ordering::Relaxed);
             stats
@@ -4522,7 +4216,7 @@ fn apply_ack(peer: &PeerState, ack: AckHeader<'_>, stats: Option<&TransportStats
         }
         return;
     }
-    let mut pending = peer.pending_reliable.lock();
+    let mut pending = peer.send.pending_reliable.lock();
     let Some(queue) = pending.get_mut(&channel_id) else {
         drop(pending);
         cold_ack_unknown_channel(stats);
@@ -4546,7 +4240,9 @@ fn apply_ack(peer: &PeerState, ack: AckHeader<'_>, stats: Option<&TransportStats
             .fetch_add(released as u64, Ordering::Relaxed);
     }
     if released > 0 {
-        peer.pending_total.fetch_sub(released, Ordering::Relaxed);
+        peer.send
+            .pending_total
+            .fetch_sub(released, Ordering::Relaxed);
     }
 }
 
@@ -4571,7 +4267,7 @@ fn queue_ack(peer: &PeerState, channel_id: u8, sequence: u16) {
     if sequence >= MAX_SEQUENCE {
         return;
     }
-    let mut acks = peer.outgoing_acks.lock();
+    let mut acks = peer.receive.outgoing_acks.lock();
     let ack = acks.entry(channel_id).or_insert_with(|| AckState {
         // LiteNetLib starts `_remoteWindowStart` and the ACK's sequence field at 0 and only
         // ever moves them by sliding. Seeding from the first packet seen would differ on the
@@ -4624,7 +4320,7 @@ fn queue_reliable_sequenced_ack(
     if sequence >= MAX_SEQUENCE {
         return None;
     }
-    let mut sequences = peer.remote_sequenced_sequence.lock();
+    let mut sequences = peer.receive.remote_sequenced_sequence.lock();
     let current = sequences.entry(channel_id).or_insert(0);
     let is_new = relative_sequence(sequence, *current) > 0;
     if is_new {
@@ -4872,7 +4568,7 @@ async fn process_compact_merged_packet(
                 dispatch_inner_wire_frame(handle, tx, remote_addr, packet, peer).await?
             }
             CompactEntry::Unreliable(channel, payload) => {
-                *peer.last_seen.lock() = Instant::now();
+                *peer.control.last_seen.lock() = Instant::now();
                 dispatch_lossy_message(
                     handle,
                     tx,
@@ -4915,7 +4611,7 @@ async fn timeout_loop(handle: TransportHandle, tx: mpsc::Sender<ServerEvent>) {
             // Clone only expired sessions. Retirement rechecks both the incarnation
             // and its last activity after reserving capacity.
             let expired = handle.peers.get(&peer_id).and_then(|peer| {
-                let idle = now.saturating_duration_since(*peer.last_seen.lock());
+                let idle = now.saturating_duration_since(*peer.control.last_seen.lock());
                 (idle > handle.disconnect_timeout).then(|| PeerSession {
                     peer: peer_id,
                     state: peer.clone(),
@@ -4992,7 +4688,11 @@ async fn reliable_dispatch_loop(handle: TransportHandle, tx: mpsc::Sender<Server
         active_last_pass = !peers.is_empty();
         for (peer_id, peer_state) in peers.iter() {
             let peer_id = *peer_id;
-            if peer_state.ordered_reorder_active.load(Ordering::Acquire) {
+            if peer_state
+                .receive
+                .ordered_reorder_active
+                .load(Ordering::Acquire)
+            {
                 match drain_ordered_peer(
                     &handle,
                     &tx,
@@ -5033,7 +4733,7 @@ async fn reliable_dispatch_loop(handle: TransportHandle, tx: mpsc::Sender<Server
             let connection_number = peer_state.connection_number;
             builder.reset(
                 connection_number,
-                peer_state.confirmed_mtu.load(Ordering::Relaxed),
+                peer_state.control.confirmed_mtu.load(Ordering::Relaxed),
             );
             if !retry_peer_datagrams(peer_state, &handle, addr) {
                 continue;
@@ -5043,7 +4743,7 @@ async fn reliable_dispatch_loop(handle: TransportHandle, tx: mpsc::Sender<Server
             //    quiet channel costs one bool check instead of a packet rebuild.
             {
                 built_acks.clear();
-                let mut acks = peer_state.outgoing_acks.lock();
+                let mut acks = peer_state.receive.outgoing_acks.lock();
                 acks.retain(|channel_id, ack| {
                     if !ack.dirty {
                         return true;
@@ -5068,18 +4768,19 @@ async fn reliable_dispatch_loop(handle: TransportHandle, tx: mpsc::Sender<Server
             // HashMap built by walking every in-flight packet of the peer.
             newly_queued.clear();
             {
-                let pending = peer_state.pending_reliable.lock();
-                let mut outgoing = peer_state.outgoing_reliable.lock();
+                let pending = peer_state.send.pending_reliable.lock();
+                let mut outgoing = peer_state.send.outgoing_reliable.lock();
                 // Keep the datagram batch in one-to-one correspondence with tracked in-flight
                 // packets. Without an aggregate budget, 128 slots from every channel could be
                 // moved here before record_pending_reliable evicts past its per-peer cap.
                 let mut remaining = MAX_PENDING_RELIABLE_PER_PEER
-                    .saturating_sub(peer_state.pending_total.load(Ordering::Relaxed));
+                    .saturating_sub(peer_state.send.pending_total.load(Ordering::Relaxed));
                 for (channel_id, queue) in outgoing.iter_mut() {
                     if remaining == 0 {
                         break;
                     }
                     let next_sequence = peer_state
+                        .send
                         .next_reliable_sequence
                         .lock()
                         .get(channel_id)
@@ -5109,9 +4810,11 @@ async fn reliable_dispatch_loop(handle: TransportHandle, tx: mpsc::Sender<Server
                     .map(|(_, payload)| payload.payload.len())
                     .sum::<usize>();
                 peer_state
+                    .send
                     .queued_reliable_bytes
                     .fetch_sub(released_bytes, Ordering::Relaxed);
                 peer_state
+                    .send
                     .queued_reliable_packets
                     .fetch_sub(newly_queued.len(), Ordering::Relaxed);
                 for (channel_id, payload) in newly_queued.drain(..) {
@@ -5131,11 +4834,12 @@ async fn reliable_dispatch_loop(handle: TransportHandle, tx: mpsc::Sender<Server
 
             // 3. Nothing queued and nothing in flight: stop being visited.
             if peer_state
+                .send
                 .outgoing_reliable
                 .lock()
                 .values()
                 .all(|queue| queue.is_empty())
-                && peer_state.pending_total.load(Ordering::Relaxed) == 0
+                && peer_state.send.pending_total.load(Ordering::Relaxed) == 0
             {
                 peer_state.refresh_reliable_active();
             }
@@ -5156,7 +4860,7 @@ fn snapshot_active_peers(
     snapshot.clear();
     for peer in peers.iter() {
         let state = peer.value();
-        if state.ordered_reorder_active.load(Ordering::Acquire)
+        if state.receive.ordered_reorder_active.load(Ordering::Acquire)
             || state.reliable_active.load(Ordering::Acquire)
         {
             snapshot.push((*peer.key(), Arc::clone(state)));
@@ -5201,7 +4905,7 @@ async fn reliable_maintenance_loop(handle: TransportHandle) {
             // pending token between preparation and send bookkeeping.
             if handle.discover_mtu {
                 let _ = try_send_mtu_probe(
-                    &mut peer.mtu_probe.lock(),
+                    &mut peer.control.mtu_probe.lock(),
                     now,
                     connection_number,
                     |probe| handle.try_send_raw_to(probe, addr),
@@ -5209,7 +4913,7 @@ async fn reliable_maintenance_loop(handle: TransportHandle) {
             }
             builder.reset(
                 connection_number,
-                peer.confirmed_mtu.load(Ordering::Relaxed),
+                peer.control.confirmed_mtu.load(Ordering::Relaxed),
             );
             let Some(_send_turn) = try_peer_send_turn(&peer) else {
                 continue;
@@ -5220,7 +4924,7 @@ async fn reliable_maintenance_loop(handle: TransportHandle) {
 
             if peer.reliable_active.load(Ordering::Acquire) {
                 retransmits.clear();
-                let mut pending = peer.pending_reliable.lock();
+                let mut pending = peer.send.pending_reliable.lock();
                 for queue in pending.values_mut() {
                     for item in queue.iter_mut() {
                         if now.duration_since(item.last_sent) >= RELIABLE_RETRANSMIT_AFTER {
@@ -5257,11 +4961,14 @@ fn send_keepalive_pings(handle: &TransportHandle, builder: &mut MergedDatagramBu
         if !retry_peer_datagrams(&peer, handle, addr) {
             continue;
         }
-        let sequence = peer.next_ping_sequence.fetch_add(1, Ordering::Relaxed);
+        let sequence = peer
+            .control
+            .next_ping_sequence
+            .fetch_add(1, Ordering::Relaxed);
         let packet = build_ping_packet(peer.connection_number, sequence);
         builder.reset(
             peer.connection_number,
-            peer.confirmed_mtu.load(Ordering::Relaxed),
+            peer.control.confirmed_mtu.load(Ordering::Relaxed),
         );
         builder.push(&packet);
         builder.flush_for_peer(&peer, handle, addr);
@@ -5283,7 +4990,7 @@ impl StagedDatagram {
             return;
         }
         let sent_at = Instant::now();
-        let mut pending = peer.pending_reliable.lock();
+        let mut pending = peer.send.pending_reliable.lock();
         let mut mark = |frame: &[u8]| {
             let Some(([tag, lo, hi, channel], _)) = frame.split_first_chunk::<4>() else {
                 return;
@@ -5405,8 +5112,8 @@ fn retry_peer_datagrams(peer: &PeerState, handle: &TransportHandle, addr: Socket
 }
 
 fn append_pending_datagrams(peer: &PeerState, datagrams: impl IntoIterator<Item = StagedDatagram>) {
-    let mut pending = peer.pending_datagrams.lock();
-    let mut bytes = peer.pending_datagram_bytes.load(Ordering::Relaxed);
+    let mut pending = peer.send.pending_datagrams.lock();
+    let mut bytes = peer.send.pending_datagram_bytes.load(Ordering::Relaxed);
     for datagram in datagrams {
         if pending.len() >= MAX_PENDING_DATAGRAMS_PER_PEER
             || bytes.saturating_add(datagram.bytes.len()) > MAX_PENDING_DATAGRAM_BYTES_PER_PEER
@@ -5418,23 +5125,25 @@ fn append_pending_datagrams(peer: &PeerState, datagrams: impl IntoIterator<Item 
         bytes += datagram.bytes.len();
         pending.push_back(datagram);
     }
-    peer.pending_datagram_bytes.store(bytes, Ordering::Relaxed);
+    peer.send
+        .pending_datagram_bytes
+        .store(bytes, Ordering::Relaxed);
 }
 
 fn try_peer_send_turn(peer: &PeerState) -> Option<parking_lot::MutexGuard<'_, ()>> {
-    peer.reliable_send_turn.try_lock()
+    peer.send.reliable_send_turn.try_lock()
 }
 
 fn peer_send_turn(
     peer: &PeerState,
     mut try_send: impl FnMut(&StagedDatagram) -> Result<bool>,
 ) -> bool {
-    let mut pending = peer.pending_datagrams.lock();
+    let mut pending = peer.send.pending_datagrams.lock();
     while let Some(datagram) = pending.front() {
         match try_send(datagram) {
             Ok(true) | Err(_) => {
                 if let Some(datagram) = pending.pop_front() {
-                    let _ = peer.pending_datagram_bytes.try_update(
+                    let _ = peer.send.pending_datagram_bytes.try_update(
                         Ordering::Relaxed,
                         Ordering::Relaxed,
                         |bytes| Some(bytes.saturating_sub(datagram.bytes.len())),

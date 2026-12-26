@@ -19,7 +19,7 @@ async fn invalid_fragment_retires_session_and_publishes_cleanup_event() {
     let channel_id = DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableOrdered);
 
     // Retain unrelated reorder data so retirement also proves its budget is released.
-    peer.remote_ordered_sequence.lock().insert(
+    peer.receive.remote_ordered_sequence.lock().insert(
         channel_id,
         OrderedReceiveState {
             future: HashMap::from([(
@@ -29,14 +29,16 @@ async fn invalid_fragment_retires_session_and_publishes_cleanup_event() {
                     fragment: None,
                     _budgets: vec![handle
                         .reorder_budget
-                        .try_reserve(&peer.reorder_usage, 8)
+                        .try_reserve(&peer.receive.reorder_usage, 8)
                         .unwrap()],
                 },
             )]),
             ..OrderedReceiveState::default()
         },
     );
-    peer.ordered_reorder_active.store(true, Ordering::Release);
+    peer.receive
+        .ordered_reorder_active
+        .store(true, Ordering::Release);
     assert_eq!(handle.reorder_budget_snapshot().retained_packets, 1);
 
     let fragment_packet = |sequence: u16, total: u16| {
@@ -235,7 +237,7 @@ async fn reliable_ordered_fragments_reassemble_after_udp_reordering_and_retry_fu
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let retained_complete = {
-                let receive = peer.remote_ordered_sequence.lock();
+                let receive = peer.receive.remote_ordered_sequence.lock();
                 receive.get(&channel_id).is_some_and(|state| {
                     state.expected == final_sequence
                         && state
@@ -253,7 +255,7 @@ async fn reliable_ordered_fragments_reassemble_after_udp_reordering_and_retry_fu
     .await
     .expect("full queue should retain completed message at expected sequence");
     assert!(ack_bit(
-        &peer.outgoing_acks.lock()[&channel_id].bits,
+        &peer.receive.outgoing_acks.lock()[&channel_id].bits,
         final_sequence as usize % DEFAULT_WINDOW_SIZE
     ));
 
@@ -269,7 +271,7 @@ async fn reliable_ordered_fragments_reassemble_after_udp_reordering_and_retry_fu
         matches!(event, ServerEvent::Message { payload: received, delivery: DeliveryMethod::ReliableOrdered, .. } if received.as_ref() == payload)
     );
     assert_eq!(handle.reorder_budget_snapshot().retained_packets, 0);
-    assert!(peer.incoming_fragments.lock().assemblies.is_empty());
+    assert!(peer.receive.incoming_fragments.lock().assemblies.is_empty());
     handle.shutdown();
 }
 
@@ -368,23 +370,25 @@ fn reliable_fragment_sender_matches_receiver_message_bounds() {
         &vec![1; MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES],
     );
     let channel_id = DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableOrdered);
-    let outgoing = peer.outgoing_reliable.lock();
+    let outgoing = peer.send.outgoing_reliable.lock();
     assert_eq!(outgoing[&channel_id].len(), MAX_INCOMING_FRAGMENT_PARTS);
     assert!(outgoing[&channel_id]
         .iter()
         .all(|packet| packet.fragment.is_some()));
     drop(outgoing);
 
-    peer.outgoing_reliable.lock().clear();
-    peer.queued_reliable_bytes.store(0, Ordering::Relaxed);
-    peer.queued_reliable_packets.store(0, Ordering::Relaxed);
+    peer.send.outgoing_reliable.lock().clear();
+    peer.send.queued_reliable_bytes.store(0, Ordering::Relaxed);
+    peer.send
+        .queued_reliable_packets
+        .store(0, Ordering::Relaxed);
     assert!(!enqueue_reliable_payload(
         &peer,
         channels::CHAT,
         DeliveryMethod::ReliableOrdered,
         &vec![1; MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES + 1],
     ));
-    assert!(!peer.outgoing_reliable.lock().contains_key(&channel_id));
+    assert!(!peer.send.outgoing_reliable.lock().contains_key(&channel_id));
 }
 
 #[tokio::test]
@@ -399,7 +403,8 @@ async fn ordered_fragment_capacity_pressure_is_retryable() {
     let channel_id = DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableOrdered);
     let budget = &handle.reorder_budget;
     for id in 0..MAX_INCOMING_FRAGMENT_ASSEMBLIES as u16 {
-        peer.incoming_fragments
+        peer.receive
+            .incoming_fragments
             .lock()
             .insert(
                 channel_id,
@@ -409,9 +414,9 @@ async fn ordered_fragment_capacity_pressure_is_retryable() {
                     total: 2,
                 },
                 Bytes::from_static(b"x"),
-                budget.try_reserve(&peer.reorder_usage, 1).unwrap(),
+                budget.try_reserve(&peer.receive.reorder_usage, 1).unwrap(),
                 budget,
-                &peer.reorder_usage,
+                &peer.receive.reorder_usage,
                 &[],
             )
             .unwrap();
@@ -432,10 +437,14 @@ async fn ordered_fragment_capacity_pressure_is_retryable() {
         total: 2,
     });
     admit_reliable_ordered(&handle, &tx, peer.id, &peer, channel_id, 0, event, fragment).unwrap();
-    assert_eq!(peer.remote_ordered_sequence.lock()[&channel_id].expected, 0);
-    assert!(!peer.outgoing_acks.lock().contains_key(&channel_id));
+    assert_eq!(
+        peer.receive.remote_ordered_sequence.lock()[&channel_id].expected,
+        0
+    );
+    assert!(!peer.receive.outgoing_acks.lock().contains_key(&channel_id));
 
-    peer.incoming_fragments
+    peer.receive
+        .incoming_fragments
         .lock()
         .insert(
             channel_id,
@@ -445,15 +454,18 @@ async fn ordered_fragment_capacity_pressure_is_retryable() {
                 total: 2,
             },
             Bytes::from_static(b"y"),
-            budget.try_reserve(&peer.reorder_usage, 1).unwrap(),
+            budget.try_reserve(&peer.receive.reorder_usage, 1).unwrap(),
             budget,
-            &peer.reorder_usage,
+            &peer.receive.reorder_usage,
             &[],
         )
         .unwrap();
     admit_reliable_ordered(&handle, &tx, peer.id, &peer, channel_id, 0, event, fragment).unwrap();
-    assert_eq!(peer.remote_ordered_sequence.lock()[&channel_id].expected, 1);
-    assert!(peer.outgoing_acks.lock()[&channel_id].dirty);
+    assert_eq!(
+        peer.receive.remote_ordered_sequence.lock()[&channel_id].expected,
+        1
+    );
+    assert!(peer.receive.outgoing_acks.lock()[&channel_id].dirty);
 }
 
 #[tokio::test]
@@ -536,6 +548,7 @@ async fn ordered_fragment_reserves_completion_reorder_capacity_globally_and_per_
                         .unwrap();
                     let blocked_peer = if global { &other } else { &peer };
                     assert!(!blocked_peer
+                        .receive
                         .outgoing_acks
                         .lock()
                         .get(&blocked_channel)
@@ -594,6 +607,7 @@ async fn unordered_fragment_reordering_cannot_pin_sender_window_before_earlier_m
         &vec![0x22; 100 * RELIABLE_FRAGMENT_PAYLOAD_SIZE],
     );
     let queued = sender
+        .send
         .outgoing_reliable
         .lock()
         .get_mut(&channel_id)
@@ -611,6 +625,7 @@ async fn unordered_fragment_reordering_cannot_pin_sender_window_before_earlier_m
         .await
         .unwrap();
     assert!(!peer
+        .receive
         .outgoing_acks
         .lock()
         .get(&channel_id)
@@ -636,9 +651,12 @@ async fn unordered_fragment_reordering_cannot_pin_sender_window_before_earlier_m
         events.recv().await,
         Some(ServerEvent::Message { .. })
     ));
-    assert!(ack_bit(&peer.outgoing_acks.lock()[&channel_id].bits, 0));
     assert!(ack_bit(
-        &peer.outgoing_acks.lock()[&channel_id].bits,
+        &peer.receive.outgoing_acks.lock()[&channel_id].bits,
+        0
+    ));
+    assert!(ack_bit(
+        &peer.receive.outgoing_acks.lock()[&channel_id].bits,
         199 % DEFAULT_WINDOW_SIZE
     ));
     assert_eq!(handle.reorder_budget_snapshot().retained_packets, 0);
@@ -696,7 +714,7 @@ async fn fragment_reservations_prevent_channel_stalls_and_allow_128_parts() {
         .unwrap();
     }
     assert_eq!(
-        peer.incoming_fragments.lock().reserved_bytes,
+        peer.receive.incoming_fragments.lock().reserved_bytes,
         66 * part_bytes
     );
     for part in 0..64 {
@@ -709,16 +727,22 @@ async fn fragment_reservations_prevent_channel_stalls_and_allow_128_parts() {
         .await
         .unwrap();
     }
-    assert_eq!(peer.incoming_fragments.lock().assemblies.len(), 1);
-    assert!(!ack_bit(&peer.outgoing_acks.lock()[&chat_channel].bits, 0));
-    assert!(ack_bit(&peer.outgoing_acks.lock()[&chat_channel].bits, 1));
+    assert_eq!(peer.receive.incoming_fragments.lock().assemblies.len(), 1);
+    assert!(!ack_bit(
+        &peer.receive.outgoing_acks.lock()[&chat_channel].bits,
+        0
+    ));
+    assert!(ack_bit(
+        &peer.receive.outgoing_acks.lock()[&chat_channel].bits,
+        1
+    ));
 
     // The admitted assembly has reserved enough capacity to finish. Once complete, its
     // reservation is released and retransmitting the missing part unlocks the second.
     receive_part(scene_channel, 11, 65, &scene_payload[65 * part_bytes..])
         .await
         .unwrap();
-    assert_eq!(peer.incoming_fragments.lock().reserved_bytes, 0);
+    assert_eq!(peer.receive.incoming_fragments.lock().reserved_bytes, 0);
     assert!(matches!(
         events.recv().await,
         Some(ServerEvent::Message { payload, .. }) if payload.as_ref() == scene_payload
@@ -741,7 +765,7 @@ async fn fragment_reservations_prevent_channel_stalls_and_allow_128_parts() {
         events.recv().await,
         Some(ServerEvent::Message { payload, .. }) if payload.as_ref() == chat_payload
     ));
-    assert_eq!(peer.incoming_fragments.lock().reserved_bytes, 0);
+    assert_eq!(peer.receive.incoming_fragments.lock().reserved_bytes, 0);
 
     // Keep the normal sender/receiver maximum aligned: 128 initial-MTU fragments fit
     // within the byte budget and reassemble through the same receive path.
@@ -767,8 +791,8 @@ async fn fragment_reservations_prevent_channel_stalls_and_allow_128_parts() {
         events.recv().await,
         Some(ServerEvent::Message { payload, .. }) if payload.as_ref() == boundary_payload
     ));
-    assert!(peer.incoming_fragments.lock().assemblies.is_empty());
-    assert_eq!(peer.incoming_fragments.lock().reserved_bytes, 0);
+    assert!(peer.receive.incoming_fragments.lock().assemblies.is_empty());
+    assert_eq!(peer.receive.incoming_fragments.lock().reserved_bytes, 0);
 }
 
 #[test]
@@ -791,7 +815,7 @@ fn concurrent_fragment_starts_cannot_overbook_reservations_and_cleanup_releases_
                 .try_reserve(&peer_usage, payload.len())
                 .unwrap();
             barrier.wait();
-            peer.incoming_fragments.lock().insert(
+            peer.receive.incoming_fragments.lock().insert(
                 channel_id,
                 IncomingFragment {
                     id: worker as u16,
@@ -824,52 +848,30 @@ fn concurrent_fragment_starts_cannot_overbook_reservations_and_cleanup_releases_
             .count(),
         WORKERS - 1
     );
-    assert_eq!(peer.incoming_fragments.lock().assemblies.len(), 1);
-    assert_eq!(peer.incoming_fragments.lock().reserved_bytes, 66 * 1_014);
+    assert_eq!(peer.receive.incoming_fragments.lock().assemblies.len(), 1);
+    assert_eq!(
+        peer.receive.incoming_fragments.lock().reserved_bytes,
+        66 * 1_014
+    );
 
     drop(results);
     peer.clear_ordered_reorder();
-    assert!(peer.incoming_fragments.lock().assemblies.is_empty());
-    assert_eq!(peer.incoming_fragments.lock().reserved_bytes, 0);
+    assert!(peer.receive.incoming_fragments.lock().assemblies.is_empty());
+    assert_eq!(peer.receive.incoming_fragments.lock().reserved_bytes, 0);
     assert_eq!(peer_usage.retained_bytes.load(Ordering::Relaxed), 0);
 }
 
 #[test]
 fn oversized_reliable_payload_uses_litenetlib_fragments() {
-    let state = PeerState {
-        id: 7,
-        addr: "127.0.0.1:4296".parse().unwrap(),
-        ordered_admission: OrderedPeerAdmissionCounts::default(),
-        connection_number: 2,
-        connect_time: 123,
-        last_seen: parking_lot::Mutex::new(Instant::now()),
-        read_gate: SessionReadGate::default(),
-        inbound_seal: parking_lot::Mutex::new(sealed_inbound::InboundSeal::Plain),
-        next_ping_sequence: AtomicU16::new(0),
-        next_reliable_sequence: parking_lot::Mutex::new(HashMap::new()),
-        next_sequenced_sequence: parking_lot::Mutex::new(HashMap::new()),
-        remote_sequenced_sequence: parking_lot::Mutex::new(HashMap::new()),
-        remote_unordered_sequence: parking_lot::Mutex::new(HashMap::new()),
-        remote_ordered_sequence: parking_lot::Mutex::new(HashMap::new()),
-        incoming_fragments: parking_lot::Mutex::new(IncomingFragmentState::default()),
-        ordered_reorder_active: AtomicBool::new(false),
-        reorder_usage: Arc::new(PeerReorderUsage::default()),
-        next_fragment_id: AtomicU16::new(0),
-        pending_reliable: parking_lot::Mutex::new(HashMap::new()),
-        pending_total: AtomicUsize::new(0),
-        pending_datagrams: parking_lot::Mutex::new(VecDeque::new()),
-        pending_datagram_bytes: AtomicUsize::new(0),
-        reliable_send_turn: parking_lot::Mutex::new(()),
-        admitted_generation: AtomicU64::new(0),
-        outgoing_reliable: parking_lot::Mutex::new(HashMap::new()),
-        queued_reliable_bytes: AtomicUsize::new(0),
-        queued_reliable_packets: AtomicUsize::new(0),
-        outgoing_acks: parking_lot::Mutex::new(HashMap::new()),
-        reliable_active: AtomicBool::new(false),
-        dispatch_wake: Arc::new(ReliableDispatchWake::default()),
-        confirmed_mtu: AtomicUsize::new(LITENETLIB_INITIAL_MTU),
-        mtu_probe: parking_lot::Mutex::new(MtuProbeState::new(Instant::now())),
-    };
+    let state = PeerState::new(
+        7,
+        loopback_addr(4296),
+        2,
+        123,
+        LITENETLIB_INITIAL_MTU,
+        sealed_inbound::InboundSeal::Plain,
+        Arc::new(ReliableDispatchWake::default()),
+    );
     let payload = (0..RELIABLE_FRAGMENT_PAYLOAD_SIZE * 2 + 1)
         .map(|index| (index & 0xff) as u8)
         .collect::<Vec<_>>();
@@ -886,6 +888,7 @@ fn oversized_reliable_payload_uses_litenetlib_fragments() {
         DeliveryMethod::ReliableOrdered,
     );
     let queued = state
+        .send
         .outgoing_reliable
         .lock()
         .get_mut(&channel_id)

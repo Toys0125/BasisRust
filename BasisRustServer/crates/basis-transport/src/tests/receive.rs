@@ -218,12 +218,12 @@ async fn sync_dispatch_validates_pong_and_leaves_other_datagrams_for_async_dispa
     handle.by_addr.insert(addr, peer.id);
     handle.peers.insert(peer.id, peer.clone());
     let before = Instant::now() - Duration::from_millis(10);
-    *peer.last_seen.lock() = before;
+    *peer.control.last_seen.lock() = before;
     let mut pong = [PacketProperty::Pong as u8; 11];
     assert!(try_dispatch_sync_datagram(&handle, &tx, addr, &mut pong[..10]).unwrap());
-    assert_eq!(*peer.last_seen.lock(), before);
+    assert_eq!(*peer.control.last_seen.lock(), before);
     assert!(try_dispatch_sync_datagram(&handle, &tx, addr, &mut pong).unwrap());
-    assert!(*peer.last_seen.lock() > before);
+    assert!(*peer.control.last_seen.lock() > before);
     let mut ping = build_ping_packet(0, 42);
     assert!(!try_dispatch_sync_datagram(&handle, &tx, addr, &mut ping).unwrap());
     assert_eq!(ping, build_ping_packet(0, 42));
@@ -434,11 +434,13 @@ async fn saturated_events_do_not_block_udp_workers_and_reliable_packets_retry() 
     .await
     .expect("both reliable datagrams should reach admission while the queue is full");
     assert!(!peer
+        .receive
         .outgoing_acks
         .lock()
         .get(&reliable_channel)
         .is_some_and(|ack| ack_bit(&ack.bits, 0)));
     assert!(peer
+        .receive
         .outgoing_acks
         .lock()
         .get(&reliable_channel)
@@ -614,6 +616,7 @@ async fn saturated_events_do_not_block_udp_workers_and_reliable_packets_retry() 
     .await
     .expect("ReliableSequenced packet should reach full-queue admission");
     assert!(!peer
+        .receive
         .remote_sequenced_sequence
         .lock()
         .contains_key(&sequenced_channel));
@@ -752,7 +755,7 @@ async fn stale_connection_numbers_are_rejected_for_packets_and_wrappers() {
     // A delayed direct packet cannot refresh the replacement peer's liveness or
     // deliver its payload through a handler that looks up the current session.
     let old_seen = Instant::now() - Duration::from_secs(20);
-    *peer.last_seen.lock() = old_seen;
+    *peer.control.last_seen.lock() = old_seen;
     client
         .send_to(
             &[
@@ -768,7 +771,7 @@ async fn stale_connection_numbers_are_rejected_for_packets_and_wrappers() {
         .unwrap();
     stale_count += 1;
     wait_for_stale(stale_count).await;
-    assert_eq!(*peer.last_seen.lock(), old_seen);
+    assert_eq!(*peer.control.last_seen.lock(), old_seen);
     assert_eq!(delivered.load(Ordering::Relaxed), 0);
 
     let ordered_channel =
@@ -780,6 +783,7 @@ async fn stale_connection_numbers_are_rejected_for_packets_and_wrappers() {
     stale_count += 1;
     wait_for_stale(stale_count).await;
     assert!(!peer
+        .receive
         .remote_ordered_sequence
         .lock()
         .contains_key(&ordered_channel));
@@ -822,12 +826,12 @@ async fn stale_connection_numbers_are_rejected_for_packets_and_wrappers() {
     ack_bits[pending_bit / 8] |= 1 << (pending_bit % 8);
     let stale_ack = build_ack_packet(1, channel_id, 0, &ack_bits);
     let old_seen = Instant::now() - Duration::from_secs(20);
-    *peer.last_seen.lock() = old_seen;
+    *peer.control.last_seen.lock() = old_seen;
     client.send_to(&stale_ack, server_addr).await.unwrap();
     stale_count += 1;
     wait_for_stale(stale_count).await;
     assert_eq!(peer.total_pending(), 1);
-    assert_eq!(*peer.last_seen.lock(), old_seen);
+    assert_eq!(*peer.control.last_seen.lock(), old_seen);
     let current_ack = build_ack_packet(2, channel_id, 0, &ack_bits);
     client.send_to(&current_ack, server_addr).await.unwrap();
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -914,6 +918,7 @@ async fn stale_connection_numbers_are_rejected_for_packets_and_wrappers() {
     stale_count += 1;
     wait_for_stale(stale_count).await;
     assert!(!peer
+        .receive
         .remote_ordered_sequence
         .lock()
         .contains_key(&ordered_channel));

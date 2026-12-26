@@ -9,6 +9,7 @@ fn ack_releases_only_acknowledged_prefix_of_the_window() {
     let channel_id = DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableOrdered);
     for sequence in 0..10u16 {
         state
+            .send
             .pending_reliable
             .lock()
             .entry(channel_id)
@@ -19,7 +20,7 @@ fn ack_releases_only_acknowledged_prefix_of_the_window() {
                 bytes: vec![sequence as u8],
                 last_sent: Instant::now(),
             });
-        state.pending_total.fetch_add(1, Ordering::Relaxed);
+        state.send.pending_total.fetch_add(1, Ordering::Relaxed);
     }
 
     // Acknowledge sequences 0..=3 with the client's convention: `window_start` is the
@@ -33,7 +34,7 @@ fn ack_releases_only_acknowledged_prefix_of_the_window() {
     ack[1..3].copy_from_slice(&0u16.to_le_bytes());
     process_ack(&state, &ack, None);
 
-    let pending = state.pending_reliable.lock();
+    let pending = state.send.pending_reliable.lock();
     let queue = &pending[&channel_id];
     assert_eq!(
         queue.len(),
@@ -52,6 +53,7 @@ fn ack_out_of_order_does_not_release_newer_packets() {
     let channel_id = DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableOrdered);
     for sequence in 0..5u16 {
         state
+            .send
             .pending_reliable
             .lock()
             .entry(channel_id)
@@ -62,7 +64,7 @@ fn ack_out_of_order_does_not_release_newer_packets() {
                 bytes: vec![sequence as u8],
                 last_sent: Instant::now(),
             });
-        state.pending_total.fetch_add(1, Ordering::Relaxed);
+        state.send.pending_total.fetch_add(1, Ordering::Relaxed);
     }
 
     // An ACK for a sequence the peer has not reached yet must not disturb the window.
@@ -73,7 +75,7 @@ fn ack_out_of_order_does_not_release_newer_packets() {
     ack[1..3].copy_from_slice(&9u16.to_le_bytes());
     process_ack(&state, &ack, None);
 
-    assert_eq!(state.pending_reliable.lock()[&channel_id].len(), 5);
+    assert_eq!(state.send.pending_reliable.lock()[&channel_id].len(), 5);
 }
 
 #[test]
@@ -105,7 +107,8 @@ fn reliable_sequenced_ack_bytes_match_csharp_header_only_semantics() {
         "the C# rejects sequence values outside 0..32768"
     );
 
-    peer.remote_sequenced_sequence
+    peer.receive
+        .remote_sequenced_sequence
         .lock()
         .insert(channel_id, MAX_SEQUENCE - 1);
     assert_eq!(
@@ -140,14 +143,14 @@ fn reliable_sequenced_starts_at_one_and_ack_zero_cannot_retire_it() {
     let ack_zero = [PacketProperty::Ack as u8, 0, 0, channel_id];
     process_ack(&peer, &ack_zero, None);
     assert_eq!(
-        peer.pending_total.load(Ordering::Relaxed),
+        peer.send.pending_total.load(Ordering::Relaxed),
         1,
         "the receiver's initial ACK sequence 0 must not retire the first real update"
     );
 
     let ack_one = [PacketProperty::Ack as u8, 1, 0, channel_id];
     process_ack(&peer, &ack_one, None);
-    assert_eq!(peer.pending_total.load(Ordering::Relaxed), 0);
+    assert_eq!(peer.send.pending_total.load(Ordering::Relaxed), 0);
 
     let sequenced =
         build_outbound_packet(&peer, channels::CHAT, DeliveryMethod::Sequenced, &[0x33]);
@@ -173,7 +176,8 @@ fn dirty_ack_keeps_peer_reliable_active_until_it_is_flushed() {
         "dirty ACK work must keep the dispatch loop visiting this peer"
     );
 
-    peer.outgoing_acks
+    peer.receive
+        .outgoing_acks
         .lock()
         .get_mut(&channel_id)
         .unwrap()
@@ -188,7 +192,7 @@ fn pending_overflow_preserves_unacknowledged_packets() {
     let base = Instant::now();
 
     {
-        let mut pending = peer.pending_reliable.lock();
+        let mut pending = peer.send.pending_reliable.lock();
         for channel_id in 0..32u8 {
             let queue = pending.entry(channel_id).or_default();
             for sequence in 0..DEFAULT_WINDOW_SIZE as u16 {
@@ -203,16 +207,17 @@ fn pending_overflow_preserves_unacknowledged_packets() {
             }
         }
     }
-    peer.pending_total
+    peer.send
+        .pending_total
         .store(MAX_PENDING_RELIABLE_PER_PEER, Ordering::Relaxed);
 
     record_pending_reliable(&peer, 250, 0, vec![0xaa], None);
 
-    let pending = peer.pending_reliable.lock();
+    let pending = peer.send.pending_reliable.lock();
     let actual_total: usize = pending.values().map(VecDeque::len).sum();
     assert_eq!(actual_total, MAX_PENDING_RELIABLE_PER_PEER);
     assert_eq!(
-        peer.pending_total.load(Ordering::Relaxed),
+        peer.send.pending_total.load(Ordering::Relaxed),
         actual_total,
         "the O(1) counter must stay equal to the actual queue population"
     );
@@ -232,7 +237,7 @@ fn invalid_inbound_reliable_sequence_does_not_dirty_an_ack_window() {
     let peer = test_peer_state(20);
     let channel_id = DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableOrdered);
     queue_ack(&peer, channel_id, MAX_SEQUENCE);
-    assert!(peer.outgoing_acks.lock().is_empty());
+    assert!(peer.receive.outgoing_acks.lock().is_empty());
     assert!(!peer.reliable_active.load(Ordering::Acquire));
 }
 
@@ -249,6 +254,7 @@ fn a_single_dropped_ack_does_not_deadlock_the_window() {
     let channel_id = DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableOrdered);
     for sequence in 0..8u16 {
         state
+            .send
             .pending_reliable
             .lock()
             .entry(channel_id)
@@ -259,7 +265,7 @@ fn a_single_dropped_ack_does_not_deadlock_the_window() {
                 bytes: vec![sequence as u8],
                 last_sent: Instant::now(),
             });
-        state.pending_total.fetch_add(1, Ordering::Relaxed);
+        state.send.pending_total.fetch_add(1, Ordering::Relaxed);
     }
 
     // The C# client never observes sequence 0, but observes 1..=7, and its window slides
@@ -275,6 +281,7 @@ fn a_single_dropped_ack_does_not_deadlock_the_window() {
     process_ack(&state, &ack, None);
 
     let remaining = state
+        .send
         .pending_reliable
         .lock()
         .get(&channel_id)
@@ -284,7 +291,7 @@ fn a_single_dropped_ack_does_not_deadlock_the_window() {
         remaining, 1,
         "only the unacknowledged packet may remain; a dropped ACK must not stall the window"
     );
-    assert_eq!(state.pending_total.load(Ordering::Relaxed), 1);
+    assert_eq!(state.send.pending_total.load(Ordering::Relaxed), 1);
 }
 
 /// An ACK produced by the C# reference must release exactly the sequences it covers, once
@@ -302,6 +309,7 @@ fn csharp_reference_ack_releases_its_sequences_at_large_offsets() {
     // Only the tail is still in flight, because the earlier ACKs released the rest.
     for sequence in 195..=200u16 {
         state
+            .send
             .pending_reliable
             .lock()
             .entry(channel_id)
@@ -312,7 +320,7 @@ fn csharp_reference_ack_releases_its_sequences_at_large_offsets() {
                 bytes: vec![sequence as u8],
                 last_sent: Instant::now(),
             });
-        state.pending_total.fetch_add(1, Ordering::Relaxed);
+        state.send.pending_total.fetch_add(1, Ordering::Relaxed);
     }
 
     // The C# received everything except sequence 198.
@@ -332,6 +340,7 @@ fn csharp_reference_ack_releases_its_sequences_at_large_offsets() {
     process_ack(&state, &ack, None);
 
     let remaining = state
+        .send
         .pending_reliable
         .lock()
         .get(&channel_id)
@@ -360,7 +369,7 @@ fn outgoing_acks_match_the_csharp_reference_byte_for_byte() {
     }
     let (expected_start, expected_bits) = reference.encode_ack().unwrap();
     let packet = {
-        let acks = state.outgoing_acks.lock();
+        let acks = state.receive.outgoing_acks.lock();
         let ack = &acks[&channel_id];
         build_ack_packet(0, channel_id, ack.window_start, &ack.bits)
     };
@@ -390,7 +399,7 @@ fn outgoing_acks_match_golden_vectors_from_the_csharp() {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
     fn ack_for(state: &PeerState, channel_id: u8) -> String {
-        let acks = state.outgoing_acks.lock();
+        let acks = state.receive.outgoing_acks.lock();
         let ack = &acks[&channel_id];
         hex(&build_ack_packet(
             0,
@@ -483,6 +492,7 @@ fn decoding_matches_what_the_csharp_accepts() {
     fn queue(state: &PeerState, channel_id: u8, from: u16, to: u16) {
         for sequence in from..=to {
             state
+                .send
                 .pending_reliable
                 .lock()
                 .entry(channel_id)
@@ -493,11 +503,12 @@ fn decoding_matches_what_the_csharp_accepts() {
                     bytes: vec![sequence as u8],
                     last_sent: Instant::now(),
                 });
-            state.pending_total.fetch_add(1, Ordering::Relaxed);
+            state.send.pending_total.fetch_add(1, Ordering::Relaxed);
         }
     }
     fn remaining(state: &PeerState, channel_id: u8) -> usize {
         state
+            .send
             .pending_reliable
             .lock()
             .get(&channel_id)
@@ -538,7 +549,7 @@ fn decoding_matches_what_the_csharp_accepts() {
         },
     ]);
     {
-        let pending = hole.pending_reliable.lock();
+        let pending = hole.send.pending_reliable.lock();
         let drained =
             dequeue_reliable_window(128, &pending[&channel_id], &mut outgoing, usize::MAX);
         assert!(drained.is_empty());
@@ -550,7 +561,7 @@ fn decoding_matches_what_the_csharp_accepts() {
     }
     process_ack(&hole, &ack(channel_id, 0, 0, 127), None);
     {
-        let pending = hole.pending_reliable.lock();
+        let pending = hole.send.pending_reliable.lock();
         let drained = dequeue_reliable_window(128, &VecDeque::new(), &mut outgoing, usize::MAX);
         assert_eq!(
             drained.len(),
@@ -572,7 +583,7 @@ fn decoding_matches_what_the_csharp_accepts() {
     assert_eq!(reliable_window_capacity(128, Some(10)), 10);
     queue(&delayed, channel_id, 128, 137);
     process_ack(&delayed, &old_ack, None);
-    let pending = delayed.pending_reliable.lock();
+    let pending = delayed.send.pending_reliable.lock();
     let delayed_queue = &pending[&channel_id];
     assert!(delayed_queue.iter().any(|item| item.sequence == 128));
     assert!(delayed_queue.iter().any(|item| item.sequence == 137));
@@ -601,7 +612,7 @@ fn reliable_sequenced_ack_uses_header_only_and_retires_superseded_records() {
     let channel_id = DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableSequenced);
     let peer = test_peer_state(7);
     {
-        let mut pending = peer.pending_reliable.lock();
+        let mut pending = peer.send.pending_reliable.lock();
         pending.insert(
             channel_id,
             (8..=10)
@@ -614,15 +625,15 @@ fn reliable_sequenced_ack_uses_header_only_and_retires_superseded_records() {
                 .collect(),
         );
     }
-    peer.pending_total.store(3, Ordering::Relaxed);
+    peer.send.pending_total.store(3, Ordering::Relaxed);
 
     // LiteNetLib's reliable SequencedChannel ACK packet has only its 4-byte header. An ACK
     // for sequence 9 supersedes older updates but leaves already-sent newer sequence 10.
     let mut ack = vec![PacketProperty::Ack as u8, 9, 0, channel_id];
     process_ack(&peer, &ack, None);
-    assert_eq!(peer.pending_total.load(Ordering::Relaxed), 1);
+    assert_eq!(peer.send.pending_total.load(Ordering::Relaxed), 1);
     assert_eq!(
-        peer.pending_reliable.lock()[&channel_id]
+        peer.send.pending_reliable.lock()[&channel_id]
             .iter()
             .map(|item| item.sequence)
             .collect::<Vec<_>>(),
@@ -633,14 +644,14 @@ fn reliable_sequenced_ack_uses_header_only_and_retires_superseded_records() {
     // in-flight work, and an overlong ACK is rejected before window processing.
     ack[1..3].copy_from_slice(&11u16.to_le_bytes());
     process_ack(&peer, &ack, None);
-    assert_eq!(peer.pending_total.load(Ordering::Relaxed), 1);
+    assert_eq!(peer.send.pending_total.load(Ordering::Relaxed), 1);
     ack[1..3].copy_from_slice(&MAX_SEQUENCE.to_le_bytes());
     process_ack(&peer, &ack, None);
-    assert_eq!(peer.pending_total.load(Ordering::Relaxed), 1);
+    assert_eq!(peer.send.pending_total.load(Ordering::Relaxed), 1);
     ack[1..3].copy_from_slice(&10u16.to_le_bytes());
     ack.push(0);
     process_ack(&peer, &ack, None);
-    assert_eq!(peer.pending_total.load(Ordering::Relaxed), 1);
+    assert_eq!(peer.send.pending_total.load(Ordering::Relaxed), 1);
 }
 
 /// When a packet arrives from beyond the window, LiteNetLib slides the window by the
@@ -662,7 +673,7 @@ fn outgoing_ack_window_slides_exactly_like_the_csharp() {
     reference.process(jumped);
 
     let (expected_start, expected_bits) = reference.encode_ack().unwrap();
-    let acks = state.outgoing_acks.lock();
+    let acks = state.receive.outgoing_acks.lock();
     let ack = &acks[&channel_id];
     assert_eq!(ack.window_start, expected_start);
     assert_eq!(

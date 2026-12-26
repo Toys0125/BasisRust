@@ -44,7 +44,8 @@ async fn ordered_receive_retries_gaps_without_inverting_events_and_wraps() {
                 } if peer == peer_id && payload.as_ref() == [sequence as u8])
     };
     let ack_has = |sequence: u16| {
-        peer.outgoing_acks
+        peer.receive
+            .outgoing_acks
             .lock()
             .get(&channel_id)
             .is_some_and(|ack| ack_bit(&ack.bits, sequence as usize % DEFAULT_WINDOW_SIZE))
@@ -148,9 +149,13 @@ async fn ordered_receive_retries_gaps_without_inverting_events_and_wraps() {
     })
     .await
     .expect("uncommitted pre-wrap value should be rejected");
-    assert!(!peer.outgoing_acks.lock().contains_key(&wrap_channel));
+    assert!(!peer
+        .receive
+        .outgoing_acks
+        .lock()
+        .contains_key(&wrap_channel));
 
-    peer.remote_ordered_sequence.lock().insert(
+    peer.receive.remote_ordered_sequence.lock().insert(
         wrap_channel,
         OrderedReceiveState {
             expected: MAX_SEQUENCE - 1,
@@ -158,7 +163,7 @@ async fn ordered_receive_retries_gaps_without_inverting_events_and_wraps() {
             future: HashMap::new(),
         },
     );
-    peer.outgoing_acks.lock().insert(
+    peer.receive.outgoing_acks.lock().insert(
         wrap_channel,
         AckState {
             window_start: MAX_SEQUENCE - DEFAULT_WINDOW_SIZE as u16,
@@ -187,11 +192,13 @@ async fn ordered_receive_retries_gaps_without_inverting_events_and_wraps() {
         ));
     }
     assert!(peer
+        .receive
         .outgoing_acks
         .lock()
         .get(&wrap_channel)
         .is_some_and(|ack| ack_bit(&ack.bits, (MAX_SEQUENCE - 1) as usize % DEFAULT_WINDOW_SIZE)));
     assert!(peer
+        .receive
         .outgoing_acks
         .lock()
         .get(&wrap_channel)
@@ -233,7 +240,8 @@ async fn reliable_unordered_retries_full_queue_and_suppresses_duplicates() {
         bytes
     };
     let ack_has = |sequence: u16| {
-        peer.outgoing_acks
+        peer.receive
+            .outgoing_acks
             .lock()
             .get(&channel_id)
             .is_some_and(|ack| ack_bit(&ack.bits, sequence as usize % DEFAULT_WINDOW_SIZE))
@@ -276,7 +284,7 @@ async fn reliable_unordered_retries_full_queue_and_suppresses_duplicates() {
 
     let wrap_channel =
         DeliveryMethod::channel_id(channels::META_DATA, DeliveryMethod::ReliableUnordered);
-    peer.remote_unordered_sequence.lock().insert(
+    peer.receive.remote_unordered_sequence.lock().insert(
         wrap_channel,
         UnorderedReceiveState {
             expected: MAX_SEQUENCE - 1,

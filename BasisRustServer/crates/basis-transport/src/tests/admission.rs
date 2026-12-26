@@ -12,7 +12,12 @@ async fn ordered_realtime_handler_can_close_its_session_reentrantly() {
     handle.by_addr.insert(peer.addr, peer.id);
     let callback_handle = handle.clone();
     handle.set_realtime_handler(Some(Arc::new(move |_, session| {
-        assert!(session.state.remote_ordered_sequence.try_lock().is_some());
+        assert!(session
+            .state
+            .receive
+            .remote_ordered_sequence
+            .try_lock()
+            .is_some());
         assert!(callback_handle.close_session_admission(&session));
         true
     })));
@@ -88,7 +93,7 @@ async fn reentrant_session_close_releases_buffered_ordered_budget_after_cursor_u
         .await
         .unwrap();
     assert_eq!(handle.reorder_budget_snapshot().retained_packets, 1);
-    assert!(old_peer.remote_ordered_sequence.lock()[&channel_id]
+    assert!(old_peer.receive.remote_ordered_sequence.lock()[&channel_id]
         .future
         .contains_key(&1));
 
@@ -101,10 +106,10 @@ async fn reentrant_session_close_releases_buffered_ordered_budget_after_cursor_u
     .unwrap();
     assert!(old_peer.read_gate.is_closed());
     assert!(handle.peers.contains_key(&old_peer.id));
-    assert!(old_peer.remote_ordered_sequence.lock().is_empty());
+    assert!(old_peer.receive.remote_ordered_sequence.lock().is_empty());
     assert_eq!(handle.reorder_budget_snapshot().retained_packets, 0);
     assert!(!ack_bit(
-        &old_peer.outgoing_acks.lock()[&channel_id].bits,
+        &old_peer.receive.outgoing_acks.lock()[&channel_id].bits,
         0
     ));
 
@@ -131,9 +136,10 @@ async fn reentrant_session_close_releases_buffered_ordered_budget_after_cursor_u
         .await
         .unwrap();
     assert_eq!(handle.reorder_budget_snapshot().retained_packets, 1);
-    assert!(old_peer.remote_ordered_sequence.lock().is_empty());
+    assert!(old_peer.receive.remote_ordered_sequence.lock().is_empty());
     assert_eq!(
         old_peer
+            .receive
             .reorder_usage
             .retained_bytes
             .load(Ordering::Relaxed),
@@ -162,7 +168,12 @@ async fn concurrent_close_wins_before_final_ordered_commit_ack_and_event() {
     handle.peers.insert(old_peer.id, old_peer.clone());
     handle.by_addr.insert(old_peer.addr, old_peer.id);
     handle.set_realtime_handler(Some(Arc::new(|_, session| {
-        assert!(session.state.remote_ordered_sequence.try_lock().is_some());
+        assert!(session
+            .state
+            .receive
+            .remote_ordered_sequence
+            .try_lock()
+            .is_some());
         false
     })));
     let channel_id = DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableOrdered);
@@ -205,17 +216,18 @@ async fn concurrent_close_wins_before_final_ordered_commit_ack_and_event() {
         .unwrap();
 
     assert!(handle.peers.contains_key(&old_peer.id));
-    assert!(old_peer.remote_ordered_sequence.lock().is_empty());
+    assert!(old_peer.receive.remote_ordered_sequence.lock().is_empty());
     assert_eq!(handle.reorder_budget_snapshot().retained_packets, 0);
     assert_eq!(
         old_peer
+            .receive
             .reorder_usage
             .retained_bytes
             .load(Ordering::Relaxed),
         0
     );
     assert!(!ack_bit(
-        &old_peer.outgoing_acks.lock()[&channel_id].bits,
+        &old_peer.receive.outgoing_acks.lock()[&channel_id].bits,
         0
     ));
     assert!(events.try_recv().is_err());
@@ -274,9 +286,9 @@ async fn closed_ordered_receiver_preserves_live_session_and_other_routes() {
         DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableOrdered);
     let token = handle
         .reorder_budget
-        .try_reserve(&peer.reorder_usage, 8)
+        .try_reserve(&peer.receive.reorder_usage, 8)
         .unwrap();
-    peer.remote_ordered_sequence.lock().insert(
+    peer.receive.remote_ordered_sequence.lock().insert(
         ordered_channel,
         OrderedReceiveState {
             future: HashMap::from([(
@@ -290,17 +302,21 @@ async fn closed_ordered_receiver_preserves_live_session_and_other_routes() {
             ..OrderedReceiveState::default()
         },
     );
-    peer.ordered_reorder_active.store(true, Ordering::Release);
+    peer.receive
+        .ordered_reorder_active
+        .store(true, Ordering::Release);
     drop(ordered_rx);
 
     drain_ordered_peer(&handle, &tx, peer.id, &peer, 8)
         .expect("closed ordered receiver is isolated to its route");
     assert!(handle.is_current_peer_state(peer.id, &peer));
     assert!(!peer.read_gate.is_closed());
-    assert!(peer.ordered_reorder_active.load(Ordering::Acquire));
-    assert!(peer.remote_ordered_sequence.lock()[&ordered_channel]
-        .future
-        .contains_key(&0));
+    assert!(peer.receive.ordered_reorder_active.load(Ordering::Acquire));
+    assert!(
+        peer.receive.remote_ordered_sequence.lock()[&ordered_channel]
+            .future
+            .contains_key(&0)
+    );
     assert_eq!(handle.reorder_budget_snapshot().retained_packets, 1);
 
     // The session remains usable for a different delivery route, and closing one
@@ -365,7 +381,10 @@ async fn full_ordered_ingress_preserves_control_queue_and_retry_ack_state() {
     );
     assert_eq!(receive.expected, 1);
     assert!(!receive.is_committed(1));
-    assert!(!ack_bit(&peer.outgoing_acks.lock()[&channel_id].bits, 1));
+    assert!(!ack_bit(
+        &peer.receive.outgoing_acks.lock()[&channel_id].bits,
+        1
+    ));
     tx.try_send(ServerEvent::NetworkError("control still admitted".into()))
         .unwrap();
     assert!(matches!(
@@ -381,7 +400,10 @@ async fn full_ordered_ingress_preserves_control_queue_and_retry_ack_state() {
             .unwrap()
     );
     assert!(receive.is_committed(1));
-    assert!(ack_bit(&peer.outgoing_acks.lock()[&channel_id].bits, 1));
+    assert!(ack_bit(
+        &peer.receive.outgoing_acks.lock()[&channel_id].bits,
+        1
+    ));
     assert!(matches!(
         ordered.recv().await.map(|entry| entry.event),
         Some(ServerEvent::Message { .. })
@@ -449,7 +471,10 @@ async fn ordered_admission_withholds_ack_at_quota_and_releases_on_drop() {
     )
     .unwrap());
     assert_eq!(receive.expected, 1);
-    assert_eq!(peer.outgoing_acks.lock()[&channel_id].bits[0] & 2, 0);
+    assert_eq!(
+        peer.receive.outgoing_acks.lock()[&channel_id].bits[0] & 2,
+        0
+    );
     drop(first);
     assert!(deliver_ordered_event(
         &handle,
@@ -715,7 +740,7 @@ async fn critical_admission_limits_auth_per_peer_without_blocking_other_peers() 
     .unwrap());
     assert_eq!(first_receive.expected, 2);
     assert_eq!(
-        first_peer.outgoing_acks.lock()[&channel_id].bits[0] & (1 << 2),
+        first_peer.receive.outgoing_acks.lock()[&channel_id].bits[0] & (1 << 2),
         0
     );
 
@@ -803,7 +828,7 @@ async fn future_reorder_uses_reorder_budget_then_drains_after_admission_frees() 
     let first = regular.try_recv().unwrap();
     admit_reliable_ordered(&handle, &tx, 0, &peer, channel_id, 2, || event(2), None).unwrap();
     assert_eq!(
-        peer.remote_ordered_sequence.lock()[&channel_id]
+        peer.receive.remote_ordered_sequence.lock()[&channel_id]
             .future
             .len(),
         1
@@ -811,7 +836,7 @@ async fn future_reorder_uses_reorder_budget_then_drains_after_admission_frees() 
     drop(first);
     admit_reliable_ordered(&handle, &tx, 0, &peer, channel_id, 1, || event(1), None).unwrap();
     assert_eq!(
-        peer.remote_ordered_sequence.lock()[&channel_id]
+        peer.receive.remote_ordered_sequence.lock()[&channel_id]
             .future
             .len(),
         1
@@ -823,7 +848,7 @@ async fn future_reorder_uses_reorder_budget_then_drains_after_admission_frees() 
         matches!(drained.event, ServerEvent::Message { payload, .. } if payload.as_ref() == 2u16.to_le_bytes())
     );
     assert_eq!(
-        peer.remote_ordered_sequence.lock()[&channel_id]
+        peer.receive.remote_ordered_sequence.lock()[&channel_id]
             .future
             .len(),
         0
@@ -909,7 +934,13 @@ fn concurrent_ordered_reservations_respect_peer_lane_and_global_caps() {
     let peer = test_peer_state(0);
     let permits = race((0..8).map(|index| (peer.clone(), index as u8)).collect());
     assert!(permits.iter().filter(|permit| permit.is_some()).count() <= 2);
-    assert!(peer.ordered_admission.regular.load(Ordering::Relaxed) <= 2);
+    assert!(
+        peer.receive
+            .ordered_admission
+            .regular
+            .load(Ordering::Relaxed)
+            <= 2
+    );
     drop(permits);
 
     let lane_peer = test_peer_state(1);
@@ -920,7 +951,8 @@ fn concurrent_ordered_reservations_respect_peer_lane_and_global_caps() {
     );
     assert!(permits.iter().filter(|permit| permit.is_some()).count() <= 2);
     assert_eq!(
-        lane_peer.ordered_admission.regular_lanes[channels::CHAT as usize].load(Ordering::Relaxed),
+        lane_peer.receive.ordered_admission.regular_lanes[channels::CHAT as usize]
+            .load(Ordering::Relaxed),
         2
     );
     drop(permits);
@@ -960,9 +992,16 @@ fn ordered_reservation_rolls_back_local_counters_when_later_cap_fails() {
     assert!(state
         .reserve(&blocked, channels::PLAYER_AVATAR_HIGH)
         .is_none());
-    assert_eq!(blocked.ordered_admission.regular.load(Ordering::Relaxed), 0);
     assert_eq!(
-        blocked.ordered_admission.regular_lanes[channels::PLAYER_AVATAR_HIGH as usize]
+        blocked
+            .receive
+            .ordered_admission
+            .regular
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        blocked.receive.ordered_admission.regular_lanes[channels::PLAYER_AVATAR_HIGH as usize]
             .load(Ordering::Relaxed),
         0
     );
@@ -973,17 +1012,32 @@ fn ordered_reservation_rolls_back_local_counters_when_later_cap_fails() {
     assert!(state
         .reserve(&blocked, channels::PLAYER_AVATAR_HIGH)
         .is_none());
-    assert_eq!(blocked.ordered_admission.regular.load(Ordering::Relaxed), 1);
     assert_eq!(
-        blocked.ordered_admission.regular_lanes[channels::CHAT as usize].load(Ordering::Relaxed),
+        blocked
+            .receive
+            .ordered_admission
+            .regular
+            .load(Ordering::Relaxed),
         1
     );
     assert_eq!(
-        blocked.ordered_admission.regular_lanes[channels::PLAYER_AVATAR_HIGH as usize]
+        blocked.receive.ordered_admission.regular_lanes[channels::CHAT as usize]
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        blocked.receive.ordered_admission.regular_lanes[channels::PLAYER_AVATAR_HIGH as usize]
             .load(Ordering::Relaxed),
         0
     );
     drop(held);
     assert_eq!(state.regular_total.load(Ordering::Relaxed), 0);
-    assert_eq!(blocked.ordered_admission.regular.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        blocked
+            .receive
+            .ordered_admission
+            .regular
+            .load(Ordering::Relaxed),
+        0
+    );
 }

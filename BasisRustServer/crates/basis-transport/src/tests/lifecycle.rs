@@ -519,7 +519,7 @@ async fn timeout_retirement_rechecks_activity_and_incarnation_after_queue_pressu
     handle.peers.insert(peer.id, peer.clone());
     let session = handle.peer_session(peer.id).unwrap();
     let expired = Instant::now() - handle.disconnect_timeout - Duration::from_secs(1);
-    *peer.last_seen.lock() = expired;
+    *peer.control.last_seen.lock() = expired;
     let (tx, mut rx) = mpsc::channel(1);
     tx.try_send(ServerEvent::PeerConnected(peer.id)).unwrap();
     let retire = |session: &PeerSession| {
@@ -530,12 +530,12 @@ async fn timeout_retirement_rechecks_activity_and_incarnation_after_queue_pressu
     assert!(!retire(&session));
     assert!(!peer.read_gate.is_closed());
     rx.try_recv().unwrap();
-    *peer.last_seen.lock() = Instant::now();
+    *peer.control.last_seen.lock() = Instant::now();
     assert!(!retire(&session));
     assert_eq!(tx.capacity(), 1);
-    *peer.last_seen.lock() = expired;
+    *peer.control.last_seen.lock() = expired;
     let replacement = test_peer_state(peer.id);
-    *replacement.last_seen.lock() = expired;
+    *replacement.control.last_seen.lock() = expired;
     handle.peers.insert(peer.id, replacement.clone());
     assert!(!retire(&session));
     assert!(rx.try_recv().is_err());
@@ -573,7 +573,7 @@ async fn exact_session_disconnect_cannot_remove_a_replacement() {
         .try_acquire(replacement.id, &replacement)
         .is_some());
 
-    replacement.remote_ordered_sequence.lock().insert(
+    replacement.receive.remote_ordered_sequence.lock().insert(
         1,
         OrderedReceiveState {
             future: HashMap::from([(
@@ -583,7 +583,7 @@ async fn exact_session_disconnect_cannot_remove_a_replacement() {
                     fragment: None,
                     _budgets: vec![handle
                         .reorder_budget
-                        .try_reserve(&replacement.reorder_usage, 8)
+                        .try_reserve(&replacement.receive.reorder_usage, 8)
                         .unwrap()],
                 },
             )]),
@@ -591,6 +591,7 @@ async fn exact_session_disconnect_cannot_remove_a_replacement() {
         },
     );
     replacement
+        .receive
         .ordered_reorder_active
         .store(true, Ordering::Release);
     assert_eq!(handle.reorder_budget_snapshot().retained_packets, 1);

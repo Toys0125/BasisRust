@@ -64,38 +64,13 @@ fn loopback_addr(port: u16) -> SocketAddr {
 }
 
 fn test_peer_state(id: PeerId) -> Arc<PeerState> {
-    Arc::new(PeerState {
+    Arc::new(PeerState::new(
         id,
-        addr: "127.0.0.1:4296".parse().unwrap(),
-        ordered_admission: OrderedPeerAdmissionCounts::default(),
-        connection_number: 0,
-        connect_time: 1,
-        last_seen: parking_lot::Mutex::new(Instant::now()),
-        read_gate: SessionReadGate::default(),
-        inbound_seal: parking_lot::Mutex::new(sealed_inbound::InboundSeal::Plain),
-        next_ping_sequence: AtomicU16::new(0),
-        next_reliable_sequence: parking_lot::Mutex::new(HashMap::new()),
-        next_sequenced_sequence: parking_lot::Mutex::new(HashMap::new()),
-        remote_sequenced_sequence: parking_lot::Mutex::new(HashMap::new()),
-        remote_unordered_sequence: parking_lot::Mutex::new(HashMap::new()),
-        remote_ordered_sequence: parking_lot::Mutex::new(HashMap::new()),
-        incoming_fragments: parking_lot::Mutex::new(IncomingFragmentState::default()),
-        ordered_reorder_active: AtomicBool::new(false),
-        reorder_usage: Arc::new(PeerReorderUsage::default()),
-        next_fragment_id: AtomicU16::new(0),
-        pending_reliable: parking_lot::Mutex::new(HashMap::new()),
-        pending_total: AtomicUsize::new(0),
-        pending_datagrams: parking_lot::Mutex::new(VecDeque::new()),
-        pending_datagram_bytes: AtomicUsize::new(0),
-        reliable_send_turn: parking_lot::Mutex::new(()),
-        admitted_generation: AtomicU64::new(0),
-        outgoing_reliable: parking_lot::Mutex::new(HashMap::new()),
-        queued_reliable_bytes: AtomicUsize::new(0),
-        queued_reliable_packets: AtomicUsize::new(0),
-        outgoing_acks: parking_lot::Mutex::new(HashMap::new()),
-        reliable_active: AtomicBool::new(false),
-        dispatch_wake: Arc::new(ReliableDispatchWake::default()),
-        confirmed_mtu: AtomicUsize::new(LITENETLIB_INITIAL_MTU),
-        mtu_probe: parking_lot::Mutex::new(MtuProbeState::new(Instant::now())),
-    })
+        loopback_addr(4296),
+        0,
+        1,
+        LITENETLIB_INITIAL_MTU,
+        sealed_inbound::InboundSeal::Plain,
+        Arc::new(ReliableDispatchWake::default()),
+    ))
 }

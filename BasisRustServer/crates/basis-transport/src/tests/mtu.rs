@@ -173,7 +173,7 @@ async fn configured_ping_timeout_and_fixed_mtu_reach_the_socket() {
                 .await
                 .unwrap();
         }
-        session.state.mtu_probe.lock().next_at = Instant::now();
+        session.state.control.mtu_probe.lock().next_at = Instant::now();
         let mut packet = [0u8; 2048];
         time::timeout(Duration::from_secs(1), async {
             let mut pings = 0;

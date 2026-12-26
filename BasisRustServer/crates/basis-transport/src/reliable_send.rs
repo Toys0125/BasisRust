@@ -20,7 +20,13 @@ impl TransportHandle {
         if !self.is_current_session(session) || session.state.read_gate.is_closed() {
             return None;
         }
-        Some(session.state.admitted_generation.load(Ordering::Acquire))
+        Some(
+            session
+                .state
+                .send
+                .admitted_generation
+                .load(Ordering::Acquire),
+        )
     }
 
     /// Count packets still awaiting an ACK at a stalled session fence, grouped by
@@ -30,7 +36,7 @@ impl TransportHandle {
         session: &PeerSession,
         generation: u64,
     ) -> Vec<(u8, DeliveryMethod, usize)> {
-        let pending = session.state.pending_reliable.lock();
+        let pending = session.state.send.pending_reliable.lock();
         let mut channels = pending
             .iter()
             .filter_map(|(&id, queue)| {
@@ -53,9 +59,10 @@ impl TransportHandle {
         }
         // Both send loops release this guard after a nonblocking socket attempt. Contention
         // alone must never be mistaken for an unacknowledged packet at the leave deadline.
-        let _send_turn = session.state.reliable_send_turn.lock();
+        let _send_turn = session.state.send.reliable_send_turn.lock();
         if session
             .state
+            .send
             .pending_datagrams
             .lock()
             .iter()
@@ -63,7 +70,7 @@ impl TransportHandle {
         {
             return false;
         }
-        let pending = session.state.pending_reliable.lock();
+        let pending = session.state.send.pending_reliable.lock();
         if pending.values().any(|queue| {
             queue
                 .front()
@@ -74,6 +81,7 @@ impl TransportHandle {
         drop(pending);
         session
             .state
+            .send
             .outgoing_reliable
             .lock()
             .values()
@@ -137,8 +145,8 @@ pub(super) fn record_pending_reliable_at_generation(
     stats: Option<&TransportStats>,
     frame: impl FnOnce(&[u8]),
 ) -> bool {
-    let mut pending = state.pending_reliable.lock();
-    if state.pending_total.load(Ordering::Relaxed) >= MAX_PENDING_RELIABLE_PER_PEER {
+    let mut pending = state.send.pending_reliable.lock();
+    if state.send.pending_total.load(Ordering::Relaxed) >= MAX_PENDING_RELIABLE_PER_PEER {
         // Never evict an unacknowledged packet to make room. Its sequence anchors the
         // receiver's send window; silently deleting it can permanently stall that channel.
         return false;
@@ -153,7 +161,7 @@ pub(super) fn record_pending_reliable_at_generation(
             bytes,
             last_sent: Instant::now(),
         });
-    state.pending_total.fetch_add(1, Ordering::Relaxed);
+    state.send.pending_total.fetch_add(1, Ordering::Relaxed);
     drop(pending);
     if let Some(stats) = stats.filter(|stats| stats.extended_enabled.load(Ordering::Relaxed)) {
         stats.reliable_window_fills.fetch_add(1, Ordering::Relaxed);
@@ -218,10 +226,10 @@ fn enqueue_reliable_batch_fenced(
     packets: &[(u8, DeliveryMethod, &[u8])],
 ) -> Option<u64> {
     if packets.is_empty() {
-        return Some(state.admitted_generation.load(Ordering::Acquire));
+        return Some(state.send.admitted_generation.load(Ordering::Acquire));
     }
 
-    let mtu = state.confirmed_mtu.load(Ordering::Relaxed);
+    let mtu = state.control.confirmed_mtu.load(Ordering::Relaxed);
     let fragment_payload_size = mtu - LITENETLIB_FRAGMENTED_HEADER_SIZE;
     let mut plan = Vec::with_capacity(packets.len());
     let mut batch_bytes = 0usize;
@@ -260,13 +268,15 @@ fn enqueue_reliable_batch_fenced(
         return None;
     }
 
-    let mut outgoing = state.outgoing_reliable.lock();
+    let mut outgoing = state.send.outgoing_reliable.lock();
     if state
+        .send
         .queued_reliable_bytes
         .load(Ordering::Relaxed)
         .saturating_add(batch_bytes)
         > MAX_QUEUED_RELIABLE_BYTES_PER_PEER
         || state
+            .send
             .queued_reliable_packets
             .load(Ordering::Relaxed)
             .saturating_add(batch_packets)
@@ -276,7 +286,7 @@ fn enqueue_reliable_batch_fenced(
     }
 
     // outgoing serializes admission. All fragments in this atomic batch share its boundary.
-    let completion_generation = state.admitted_generation.load(Ordering::Relaxed) + 1;
+    let completion_generation = state.send.admitted_generation.load(Ordering::Relaxed) + 1;
     for (channel_id, payload, fragmented, fragment_count) in plan {
         let queue = outgoing.entry(channel_id).or_default();
         if !fragmented {
@@ -288,6 +298,7 @@ fn enqueue_reliable_batch_fenced(
             continue;
         }
         let fragment_id = state
+            .send
             .next_fragment_id
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1);
@@ -304,12 +315,15 @@ fn enqueue_reliable_batch_fenced(
         }
     }
     state
+        .send
         .queued_reliable_bytes
         .fetch_add(batch_bytes, Ordering::Relaxed);
     state
+        .send
         .queued_reliable_packets
         .fetch_add(batch_packets, Ordering::Relaxed);
     state
+        .send
         .admitted_generation
         .store(completion_generation, Ordering::Release);
     state.mark_reliable_active();

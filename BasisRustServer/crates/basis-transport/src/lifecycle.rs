@@ -95,7 +95,7 @@ impl TransportHandle {
                 }
                 match reason {
                     DisconnectReason::Timeout
-                        if state.last_seen.lock().elapsed() <= self.disconnect_timeout =>
+                        if state.control.last_seen.lock().elapsed() <= self.disconnect_timeout =>
                     {
                         return false
                     }

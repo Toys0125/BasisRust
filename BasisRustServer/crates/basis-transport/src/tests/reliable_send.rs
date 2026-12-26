@@ -17,6 +17,7 @@ async fn reliable_idle_covers_queued_inflight_and_staged_packets() {
     assert!(!handle.reliable_idle(&session));
     let turn = try_peer_send_turn(&peer).unwrap();
     let queued = peer
+        .send
         .outgoing_reliable
         .lock()
         .get_mut(&channel_id)
@@ -47,6 +48,7 @@ async fn reliable_idle_covers_queued_inflight_and_staged_packets() {
         "another reliable channel is still queued"
     );
     let ownership = peer
+        .send
         .outgoing_reliable
         .lock()
         .get_mut(&ownership_id)
@@ -75,12 +77,15 @@ async fn reliable_idle_covers_queued_inflight_and_staged_packets() {
         None,
     );
     assert!(handle.reliable_idle(&session));
-    peer.pending_datagrams.lock().push_back(StagedDatagram {
-        bytes: vec![0],
-        oldest_generation: u64::MAX,
-    });
+    peer.send
+        .pending_datagrams
+        .lock()
+        .push_back(StagedDatagram {
+            bytes: vec![0],
+            oldest_generation: u64::MAX,
+        });
     assert!(!handle.reliable_idle(&session));
-    peer.pending_datagrams.lock().clear();
+    peer.send.pending_datagrams.lock().clear();
     let replacement = test_peer_state(peer.id);
     handle.peers.insert(peer.id, replacement.clone());
     assert!(handle.reliable_idle(&session));
@@ -110,6 +115,7 @@ async fn reliable_fence_waits_for_prior_packets_but_ignores_later_traffic() {
     assert!(handle.queue_reliable_ordered_session(&session, channel, b"after-2"));
     let channel_id = DeliveryMethod::channel_id(channel, delivery);
     let old = peer
+        .send
         .outgoing_reliable
         .lock()
         .get_mut(&channel_id)
@@ -151,7 +157,7 @@ async fn reliable_fence_waits_for_prior_packets_but_ignores_later_traffic() {
     assert!(!peer_send_turn(&peer, |datagram| Ok(
         datagram.bytes[0] == 0xaa
     )));
-    assert_eq!(peer.pending_datagrams.lock().len(), 1);
+    assert_eq!(peer.send.pending_datagrams.lock().len(), 1);
     assert!(
         handle.reliable_idle_through(&session, fence),
         "a later datagram from the same turn must not hold the older fence"
@@ -185,7 +191,7 @@ fn blocked_peer_retains_reliable_and_ack_datagrams_without_stalling_next_peer() 
     // datagram itself must remain queued until the kernel accepts it.
     queue_ack(&blocked, channel_id, 7);
     let ack_packet = {
-        let mut acks = blocked.outgoing_acks.lock();
+        let mut acks = blocked.receive.outgoing_acks.lock();
         let ack = acks.get_mut(&channel_id).unwrap();
         assert!(ack_bit(&ack.bits, 7));
         let packet = build_ack_packet(
@@ -207,10 +213,10 @@ fn blocked_peer_retains_reliable_and_ack_datagrams_without_stalling_next_peer() 
         attempted = Some(datagram.to_vec());
         false // deterministic kernel WouldBlock
     }));
-    assert_eq!(blocked.pending_datagrams.lock().len(), 1);
+    assert_eq!(blocked.send.pending_datagrams.lock().len(), 1);
     assert!(blocked.reliable_active.load(Ordering::Acquire));
     assert_eq!(
-        blocked.pending_reliable.lock()[&channel_id][0].bytes,
+        blocked.send.pending_reliable.lock()[&channel_id][0].bytes,
         built.bytes
     );
 
@@ -237,8 +243,8 @@ fn blocked_peer_retains_reliable_and_ack_datagrams_without_stalling_next_peer() 
         Ok(true)
     }));
     assert_eq!(retried, attempted);
-    assert!(blocked.pending_datagrams.lock().is_empty());
-    assert!(!blocked.outgoing_acks.lock()[&channel_id].dirty);
+    assert!(blocked.send.pending_datagrams.lock().is_empty());
+    assert!(!blocked.receive.outgoing_acks.lock()[&channel_id].dirty);
 
     let mut ack = build_ack_packet(
         blocked.connection_number,
@@ -275,11 +281,17 @@ async fn reliable_retry_uses_the_socket_recovery_time_for_its_unsent_suffix() {
     }
     handle.hooks.blocked_send_addrs.write().insert(addr);
     assert!(!builder.flush_for_peer(&peer, &handle, addr));
-    assert_eq!(peer.pending_datagrams.lock().len(), 2);
+    assert_eq!(peer.send.pending_datagrams.lock().len(), 2);
 
     // Model a blocked socket for longer than the retry interval without a sleep.
     let expired = Instant::now() - 2 * RELIABLE_RETRANSMIT_AFTER;
-    for item in peer.pending_reliable.lock().get_mut(&channel_id).unwrap() {
+    for item in peer
+        .send
+        .pending_reliable
+        .lock()
+        .get_mut(&channel_id)
+        .unwrap()
+    {
         item.last_sent = expired;
     }
     assert!(!retry_peer_datagrams(&peer, &handle, addr));
@@ -297,7 +309,7 @@ async fn reliable_retry_uses_the_socket_recovery_time_for_its_unsent_suffix() {
     assert_eq!(received, 99);
     assert_eq!(wire[1], 3);
 
-    let pending = peer.pending_reliable.lock();
+    let pending = peer.send.pending_reliable.lock();
     assert_eq!(pending[&channel_id][0].last_sent, expired);
     for item in pending[&channel_id].iter().skip(1) {
         assert!(
@@ -385,7 +397,7 @@ async fn blocked_udp_send_preserves_dispatch_fairness_and_ack_delivery() {
         b_received,
         "the later peer must receive despite peer A's WouldBlock"
     );
-    assert_eq!(state_a.pending_datagrams.lock().len(), 1);
+    assert_eq!(state_a.send.pending_datagrams.lock().len(), 1);
     assert_eq!(state_a.total_queued(), 0);
 
     // While A is blocked, its incoming reliable packet queues a server ACK. The dispatcher
@@ -398,6 +410,7 @@ async fn blocked_udp_send_preserves_dispatch_fairness_and_ack_delivery() {
     let ack_deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < ack_deadline
         && !state_a
+            .receive
             .outgoing_acks
             .lock()
             .get(&channel_id)
@@ -405,9 +418,9 @@ async fn blocked_udp_send_preserves_dispatch_fairness_and_ack_delivery() {
     {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    assert!(state_a.outgoing_acks.lock()[&channel_id].dirty);
+    assert!(state_a.receive.outgoing_acks.lock()[&channel_id].dirty);
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert_eq!(state_a.pending_datagrams.lock().len(), 1);
+    assert_eq!(state_a.send.pending_datagrams.lock().len(), 1);
 
     // Acknowledge B's first send, then allow A's send queue to recover.
     let mut ack_b = vec![PacketProperty::Ack as u8, 0, 0, channel_id];
@@ -453,7 +466,7 @@ async fn blocked_udp_send_preserves_dispatch_fairness_and_ack_delivery() {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     assert_eq!(handle.pending_reliable_count(), 0);
-    assert!(state_a.pending_datagrams.lock().is_empty());
+    assert!(state_a.send.pending_datagrams.lock().is_empty());
     handle.shutdown();
 }
 
@@ -470,7 +483,7 @@ fn reliable_queue_and_pending_datagrams_obey_byte_budgets() {
         ));
     }
     assert_eq!(
-        peer.queued_reliable_bytes.load(Ordering::Relaxed),
+        peer.send.queued_reliable_bytes.load(Ordering::Relaxed),
         MAX_QUEUED_RELIABLE_BYTES_PER_PEER
     );
     assert!(!enqueue_reliable_payload(
@@ -492,11 +505,12 @@ fn reliable_queue_and_pending_datagrams_obey_byte_budgets() {
         ],
     );
     assert_eq!(
-        peer.pending_datagram_bytes.load(Ordering::Relaxed),
+        peer.send.pending_datagram_bytes.load(Ordering::Relaxed),
         MAX_PENDING_DATAGRAM_BYTES_PER_PEER
     );
     assert_eq!(
-        peer.pending_datagrams
+        peer.send
+            .pending_datagrams
             .lock()
             .iter()
             .map(|d| d.bytes.len())
@@ -511,7 +525,7 @@ fn reliable_queue_and_pending_datagrams_obey_byte_budgets() {
     );
     append_pending_datagrams(&count_limited, [staged(vec![1])]);
     assert_eq!(
-        count_limited.pending_datagrams.lock().len(),
+        count_limited.send.pending_datagrams.lock().len(),
         MAX_PENDING_DATAGRAMS_PER_PEER
     );
 }
@@ -537,7 +551,7 @@ async fn reliable_batch_admission_is_atomic_for_send_many() {
     let channel_id = DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableOrdered);
     let initial_packets = MAX_QUEUED_RELIABLE_PACKETS_PER_PEER - 128;
     {
-        let mut outgoing = peer.outgoing_reliable.lock();
+        let mut outgoing = peer.send.outgoing_reliable.lock();
         let queue = outgoing.entry(channel_id).or_default();
         queue.extend((0..initial_packets).map(|_| OutgoingReliable {
             completion_generation: 0,
@@ -545,9 +559,11 @@ async fn reliable_batch_admission_is_atomic_for_send_many() {
             fragment: None,
         }));
     }
-    peer.queued_reliable_bytes
+    peer.send
+        .queued_reliable_bytes
         .store(initial_packets, Ordering::Relaxed);
-    peer.queued_reliable_packets
+    peer.send
+        .queued_reliable_packets
         .store(initial_packets, Ordering::Relaxed);
     handle.set_extended_statistics_enabled(true);
 
@@ -565,19 +581,19 @@ async fn reliable_batch_admission_is_atomic_for_send_many() {
         Err(TransportError::ReliableQueueFull)
     ));
     assert_eq!(
-        peer.queued_reliable_packets.load(Ordering::Relaxed),
+        peer.send.queued_reliable_packets.load(Ordering::Relaxed),
         initial_packets
     );
     assert_eq!(
-        peer.queued_reliable_bytes.load(Ordering::Relaxed),
+        peer.send.queued_reliable_bytes.load(Ordering::Relaxed),
         initial_packets
     );
     assert_eq!(
-        peer.outgoing_reliable.lock()[&channel_id].len(),
+        peer.send.outgoing_reliable.lock()[&channel_id].len(),
         initial_packets
     );
-    assert_eq!(peer.next_fragment_id.load(Ordering::Relaxed), 0);
-    assert!(peer.next_reliable_sequence.lock().is_empty());
+    assert_eq!(peer.send.next_fragment_id.load(Ordering::Relaxed), 0);
+    assert!(peer.send.next_reliable_sequence.lock().is_empty());
     assert_eq!(handle.stats_snapshot().reliable_window_fills, 0);
 
     let success_id = handle
@@ -624,7 +640,10 @@ async fn reliable_batch_admission_is_atomic_for_send_many() {
         success_peer.total_queued() + success_peer.total_pending(),
         4
     );
-    assert_eq!(success_peer.next_fragment_id.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        success_peer.send.next_fragment_id.load(Ordering::Relaxed),
+        1
+    );
     handle.shutdown();
 }
 
@@ -634,7 +653,7 @@ fn concurrent_reliable_batch_admission_never_exceeds_packet_budget() {
     let channel_id = DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableOrdered);
     let initial_packets = MAX_QUEUED_RELIABLE_PACKETS_PER_PEER - 4;
     {
-        let mut outgoing = peer.outgoing_reliable.lock();
+        let mut outgoing = peer.send.outgoing_reliable.lock();
         let queue = outgoing.entry(channel_id).or_default();
         queue.extend((0..initial_packets).map(|_| OutgoingReliable {
             completion_generation: 0,
@@ -642,9 +661,11 @@ fn concurrent_reliable_batch_admission_never_exceeds_packet_budget() {
             fragment: None,
         }));
     }
-    peer.queued_reliable_bytes
+    peer.send
+        .queued_reliable_bytes
         .store(initial_packets, Ordering::Relaxed);
-    peer.queued_reliable_packets
+    peer.send
+        .queued_reliable_packets
         .store(initial_packets, Ordering::Relaxed);
 
     let successful = AtomicUsize::new(0);
@@ -664,11 +685,11 @@ fn concurrent_reliable_batch_admission_never_exceeds_packet_budget() {
     });
     assert_eq!(successful.load(Ordering::Relaxed), 4);
     assert_eq!(
-        peer.queued_reliable_packets.load(Ordering::Relaxed),
+        peer.send.queued_reliable_packets.load(Ordering::Relaxed),
         MAX_QUEUED_RELIABLE_PACKETS_PER_PEER
     );
     assert_eq!(
-        peer.outgoing_reliable.lock()[&channel_id].len(),
+        peer.send.outgoing_reliable.lock()[&channel_id].len(),
         MAX_QUEUED_RELIABLE_PACKETS_PER_PEER
     );
 }
@@ -862,6 +883,7 @@ fn reliable_dispatch_snapshot_reuses_storage_and_skips_idle_peers() {
     reliable.reliable_active.store(true, Ordering::Release);
     let ordered = test_peer_state(101);
     ordered
+        .receive
         .ordered_reorder_active
         .store(true, Ordering::Release);
     peers.insert(100, reliable);
@@ -884,6 +906,7 @@ fn reliable_dispatch_snapshot_reuses_storage_and_skips_idle_peers() {
     peers
         .get(&101)
         .unwrap()
+        .receive
         .ordered_reorder_active
         .store(false, Ordering::Release);
     snapshot_active_peers(&peers, &mut snapshot);

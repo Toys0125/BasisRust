@@ -12,10 +12,13 @@ async fn transport_depths_track_actual_queues_and_disconnection() {
     let built = build_outbound_packet(&peer, channels::CHAT, DeliveryMethod::ReliableOrdered, &[2]);
     let (channel_id, sequence) = built.reliable_key.unwrap();
     record_pending_reliable(&peer, channel_id, sequence, built.bytes.clone(), None);
-    peer.pending_datagrams.lock().push_back(StagedDatagram {
-        bytes: built.bytes,
-        oldest_generation: 0,
-    });
+    peer.send
+        .pending_datagrams
+        .lock()
+        .push_back(StagedDatagram {
+            bytes: built.bytes,
+            oldest_generation: 0,
+        });
     assert_eq!(
         handle.depths_snapshot(),
         TransportDepthSnapshot {
@@ -39,8 +42,8 @@ async fn contended_depth_sampling_does_not_wait_or_hold_peer_map_guards() {
     let peer = test_peer_state(0);
     handle.peers.insert(peer.id, peer.clone());
     enqueue_reliable_payload(&peer, channels::CHAT, DeliveryMethod::ReliableOrdered, &[1]);
-    let outgoing = peer.outgoing_reliable.lock();
-    let datagrams = peer.pending_datagrams.lock();
+    let outgoing = peer.send.outgoing_reliable.lock();
+    let datagrams = peer.send.pending_datagrams.lock();
     let (tx, rx) = std::sync::mpsc::channel();
     let sampling_handle = handle.clone();
     let worker = std::thread::spawn(move || {

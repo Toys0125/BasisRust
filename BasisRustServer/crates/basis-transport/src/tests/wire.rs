@@ -135,7 +135,7 @@ async fn malformed_ping_does_not_refresh_peer_liveness() {
         .unwrap();
     let peer = handle.peers.get(&peer_id).unwrap().clone();
     let old_seen = Instant::now() - Duration::from_secs(20);
-    *peer.last_seen.lock() = old_seen;
+    *peer.control.last_seen.lock() = old_seen;
 
     process_packet(&handle, &tx, client_addr, &[PacketProperty::Ping as u8, 1])
         .await
@@ -148,7 +148,7 @@ async fn malformed_ping_does_not_refresh_peer_liveness() {
     )
     .await
     .unwrap();
-    assert_eq!(*peer.last_seen.lock(), old_seen);
+    assert_eq!(*peer.control.last_seen.lock(), old_seen);
 
     process_packet(
         &handle,
@@ -158,7 +158,7 @@ async fn malformed_ping_does_not_refresh_peer_liveness() {
     )
     .await
     .unwrap();
-    assert!(*peer.last_seen.lock() > old_seen);
+    assert!(*peer.control.last_seen.lock() > old_seen);
     handle.shutdown();
 }
 
