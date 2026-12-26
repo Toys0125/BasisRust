@@ -78,9 +78,9 @@ fn configure_windows_cpu_workers() -> Result<()> {
     } else {
         // More concurrent Winsock flushes can spend CPU contending in the
         // kernel instead of delivering sooner. Leave cores for transport and
-        // use the measured eight-worker ceiling unless explicitly overridden.
+        // use the measured per-socket ceiling unless explicitly overridden.
         let workers = std::thread::available_parallelism()
-            .map(|count| count.get().min(8))
+            .map(|count| count.get().min(basis_server_core::WORKERS_PER_SOCKET))
             .unwrap_or(1);
         builder.num_threads(workers)
     };

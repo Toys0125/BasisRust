@@ -4,15 +4,7 @@ mod benchmark_validation;
 mod content_share_validation;
 mod departures;
 mod event_diagnostics;
-#[cfg(feature = "gpu")]
 mod gpu_distance;
-#[cfg(not(feature = "gpu"))]
-#[path = "gpu_distance_disabled.rs"]
-mod gpu_distance;
-#[cfg(feature = "gpu")]
-mod gpu_distance_backend;
-mod gpu_distance_types;
-mod gpu_policy;
 mod health;
 mod image_share;
 use image_share::is_image_scene_upload;
@@ -107,7 +99,7 @@ use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tracing::{error, info, warn};
 use x25519_dalek::{EphemeralSecret, PublicKey};
 
-pub use avatar_sync::{AvatarSyncConfig, AvatarSyncSystem};
+pub use avatar_sync::{AvatarSyncConfig, AvatarSyncStats, AvatarSyncSystem, WORKERS_PER_SOCKET};
 
 #[derive(Debug, Clone)]
 pub struct ConnectedPeer {
@@ -439,7 +431,8 @@ fn avatar_sync_config(config: &ServerConfig) -> AvatarSyncConfig {
         max_receiver_slices: 32,
         tick_budget_ms: avatar_sync::DEFAULT_AVATAR_TICK_BUDGET_MS,
         receiver_cycle_budget_ms: avatar_sync::DEFAULT_AVATAR_RECEIVER_CYCLE_BUDGET_MS,
-        spatial_cull_enabled: false,
+        receiver_flush_lanes: avatar_sync::DEFAULT_RECEIVER_FLUSH_LANES,
+        sendmmsg: true,
         enable_compute_offload: config.enable_compute_offload,
         compute_device: config.compute_device.clone(),
         compute_distance_update_interval_ticks: config.compute_distance_update_interval_ticks.max(1)
@@ -933,14 +926,8 @@ impl ServerState {
             avatar.tick_count,
             avatar.avg_tick_micros,
             avatar.smoothed_tick_micros,
-            avatar
-                .build_micros
-                .checked_div(avatar.tick_count)
-                .unwrap_or(0),
-            avatar
-                .flush_micros
-                .checked_div(avatar.tick_count)
-                .unwrap_or(0),
+            avatar.avg_build_us(),
+            avatar.avg_flush_us(),
             avatar.max_tick_micros,
             avatar.receiver_cycle_micros / 1000,
             avatar.receiver_cycle_budget_micros / 1000,

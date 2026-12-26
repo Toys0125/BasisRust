@@ -1,7 +1,6 @@
 //! CPU-only compatibility surface. This build has no GPU backend or worker.
-pub use crate::gpu_distance_types::GpuDistanceStats;
-pub(crate) use crate::gpu_distance_types::{DistancePeer, OffloadSettings};
-use crate::gpu_policy::ReductionDecision;
+use super::policy::ReductionDecision;
+use super::{DistancePeer, GpuDistanceStats, OffloadSettings};
 use std::{sync::Arc, thread};
 
 // An uninhabited bucket prevents a CPU-only build from publishing GPU data.
@@ -67,7 +66,7 @@ impl DistanceOffload {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu_policy::ReductionPolicy;
+    use crate::gpu_distance::policy::ReductionPolicy;
 
     #[test]
     fn runtime_configuration_cannot_enable_gpu_in_cpu_build() {

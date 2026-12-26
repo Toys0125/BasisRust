@@ -144,14 +144,8 @@ impl From<&AvatarSyncStats> for AvatarTimingMetrics {
             tick_period_ms: avatar.tick_period_ms,
             avg_tick_us: avatar.avg_tick_micros,
             smooth_tick_us: avatar.smoothed_tick_micros,
-            avg_build_us: avatar
-                .build_micros
-                .checked_div(avatar.tick_count)
-                .unwrap_or(0),
-            avg_flush_us: avatar
-                .flush_micros
-                .checked_div(avatar.tick_count)
-                .unwrap_or(0),
+            avg_build_us: avatar.avg_build_us(),
+            avg_flush_us: avatar.avg_flush_us(),
             max_tick_us: avatar.max_tick_micros,
             receiver_cycle_ms: avatar.receiver_cycle_micros / 1000,
             cycle_budget_ms: avatar.receiver_cycle_budget_micros / 1000,

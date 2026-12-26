@@ -1,5 +1,5 @@
 //! Configuration and health metadata shared by CPU-only and GPU builds.
-use crate::gpu_policy::ReductionPolicy;
+use super::policy::ReductionPolicy;
 use basis_transport::PeerId;
 
 #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
