@@ -1345,10 +1345,12 @@ fn send_image_payload(
         warn!("failed to serialize image cache replay: {err}");
         return None;
     }
-    if state
-        .transport
-        .queue_reliable_ordered_session(session, channels::SCENE, writer.as_slice())
-    {
+    // Unity registers the image manager only in its direct scene handler table.
+    if state.transport.queue_reliable_ordered_session(
+        session,
+        channels::DIRECT_SCENE_SERVER,
+        writer.as_slice(),
+    ) {
         state
             .statistics
             .outbound_packets
@@ -4263,11 +4265,8 @@ async fn handle_message(
                     .insert(peer, subscription.ids.into_iter().collect());
             }
         }
-        channels::SERVER_BOUND => {
-            state
-                .broadcast(channel, delivery, &payload, Some(peer))
-                .await;
-        }
+        // SendServerSideMessage targets local application handlers only.
+        channels::SERVER_BOUND => {}
         _ => {
             state
                 .statistics
@@ -4279,6 +4278,15 @@ async fn handle_message(
     Ok(())
 }
 
+// An empty recipient list requests broadcast. Explicit targets, including the
+// sender, are each charged and served once in first-seen order.
+fn unique_targets(recipients: &mut Vec<PeerId>) {
+    if recipients.len() > 1 {
+        let mut seen = HashSet::with_capacity(recipients.len());
+        recipients.retain(|id| seen.insert(*id));
+    }
+}
+
 async fn relay_avatar_generic(
     state: &ServerState,
     peer: PeerId,
@@ -4287,7 +4295,8 @@ async fn relay_avatar_generic(
     payload: &[u8],
 ) -> Result<()> {
     let mut reader = NetReader::new(payload);
-    let avatar = AvatarDataMessage::deserialize(&mut reader)?;
+    let mut avatar = AvatarDataMessage::deserialize(&mut reader)?;
+    unique_targets(&mut avatar.recipients);
     let message = ServerAvatarDataMessage {
         player_id: peer,
         avatar_data_message: RemoteAvatarDataMessage {
@@ -4339,7 +4348,8 @@ async fn relay_scene_generic(
     payload: &[u8],
 ) -> Result<()> {
     let mut reader = NetReader::new(payload);
-    let scene = SceneDataMessage::deserialize(&mut reader)?;
+    let mut scene = SceneDataMessage::deserialize(&mut reader)?;
+    unique_targets(&mut scene.recipients);
     let is_image_traffic =
         state.net_ids.find(image_cache::IMAGE_MANAGER_IDENTIFIER) == Some(scene.message_index);
     let allow_animation = !is_image_traffic
@@ -4438,8 +4448,7 @@ async fn send_to_recipients_or_broadcast(
         return Ok(());
     }
     for recipient in recipients {
-        if *recipient == peer
-            || !state.authenticated_peers.contains_key(recipient)
+        if !state.authenticated_peers.contains_key(recipient)
             || (is_p2p_offload_channel(channel) && state.p2p_broker.is_offloaded(peer, *recipient))
         {
             continue;
