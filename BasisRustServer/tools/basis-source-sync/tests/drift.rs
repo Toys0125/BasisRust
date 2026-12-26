@@ -236,3 +236,23 @@ fn missing_refs_and_unreadable_versions_cannot_pass() {
         assert!(!output.stderr.is_empty(), "{output:?}");
     }
 }
+
+#[test]
+fn older_repositories_can_still_supply_protocol_config() {
+    let dir = fixture();
+    let repo = dir.path();
+    std::fs::remove_file(repo.join("BasisRustServer/crates/basis-server-config/src/lib.rs"))
+        .unwrap();
+    write(
+        repo,
+        "BasisRustServer/crates/basis-protocol/src/config.rs",
+        "pub server_uuid: String,\npub enable_bsrprofiling: bool,",
+    );
+    git(repo, &["add", "BasisRustServer"]);
+    git(
+        repo,
+        &["commit", "--no-gpg-sign", "-m", "legacy server config"],
+    );
+    let output = check(repo, &["--rust-repo", "."]);
+    assert!(output.status.success(), "{output:?}");
+}

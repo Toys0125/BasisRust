@@ -58,6 +58,8 @@ fn main() -> Result<ExitCode> {
                 &[
                     "/crates/basis-protocol/src/",
                     "/BasisRustServer/crates/basis-protocol/src/",
+                    "/crates/basis-server-config/src/",
+                    "/BasisRustServer/crates/basis-server-config/src/",
                 ],
             )
         })
@@ -222,14 +224,16 @@ fn check_config_fields(
             .join("BasisServerConfiguration.cs"),
     )
     .context("reading BasisServerConfiguration.cs from cloned branch")?;
-    let rust = fs::read_to_string(
-        rust_source
-            .join("crates")
-            .join("basis-server-config")
-            .join("src")
-            .join("lib.rs"),
-    )
-    .context("reading Rust server configuration")?;
+    let crates = rust_source.join("crates");
+    let current = crates.join("basis-server-config/src/lib.rs");
+    let rust = match fs::read_to_string(&current) {
+        // Older revisions kept the XML schema in the shared protocol crate.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::read_to_string(crates.join("basis-protocol/src/config.rs"))
+                .context("reading Rust server configuration from current or legacy layout")?
+        }
+        result => result.with_context(|| format!("reading {}", current.display()))?,
+    };
 
     let fields = extract_public_config_fields(&csharp);
     ensure!(
