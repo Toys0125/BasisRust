@@ -148,10 +148,7 @@ async fn introduction_retries_require_two_distinct_endpoints_and_can_resend() {
             None
         );
     }
-    let mut packet = [0; 512];
-    assert!(timeout(Duration::from_millis(40), a.recv_from(&mut packet))
-        .await
-        .is_err());
+    assert_no_introduction(&a).await;
 
     broker
         .handle_nat_introduction_request(&transport, b_addr, b_addr, token.into())
@@ -176,9 +173,7 @@ async fn introduction_retries_require_two_distinct_endpoints_and_can_resend() {
             token.into(),
         )
         .await;
-    assert!(timeout(Duration::from_millis(40), a.recv_from(&mut packet))
-        .await
-        .is_err());
+    assert_no_introduction(&a).await;
     assert_eq!(
         broker
             .snapshot(token)
@@ -289,10 +284,7 @@ async fn introduction_burst_is_bounded_per_pair_and_retry_window_reopens() {
         receive_introduction(&a, b_addr, token, 0).await;
         receive_introduction(&b, a_addr, token, 0).await;
     }
-    let mut packet = [0; 512];
-    assert!(timeout(Duration::from_millis(40), a.recv_from(&mut packet))
-        .await
-        .is_err());
+    assert_no_introduction(&a).await;
 
     tokio::time::sleep(INTRODUCTION_WINDOW).await;
     broker
@@ -330,19 +322,43 @@ async fn a_new_transport_endpoint_cannot_replace_a_recorded_nat_participant() {
     transport.shutdown();
 }
 
+// These peers stay connected during the retry window. MTU discovery and
+// keepalives can reach the same socket before a NAT message on a busy runner.
+async fn next_introduction(socket: &UdpSocket) -> Vec<u8> {
+    use basis_transport::wire::{validate_mtu_probe, LITENETLIB_MAX_MTU};
+
+    let mut packet = [0; LITENETLIB_MAX_MTU];
+    loop {
+        let len = socket.recv(&mut packet).await.unwrap();
+        let frame = &packet[..len];
+        if validate_mtu_probe(frame, 0)
+            || matches!(frame, [tag, _, _] if *tag == PacketProperty::Ping as u8)
+        {
+            continue;
+        }
+        assert_eq!(frame.first(), Some(&(PacketProperty::NatMessage as u8)));
+        return frame.to_vec();
+    }
+}
+
+async fn assert_no_introduction(socket: &UdpSocket) {
+    assert!(
+        timeout(Duration::from_millis(40), next_introduction(socket))
+            .await
+            .is_err()
+    );
+}
+
 async fn receive_introduction(
     socket: &UdpSocket,
     other: SocketAddr,
     token: &str,
     prediction_count: u8,
 ) -> Vec<u8> {
-    let mut packet = [0; 512];
-    let (len, _) = timeout(Duration::from_secs(2), socket.recv_from(&mut packet))
+    let packet = timeout(Duration::from_secs(2), next_introduction(socket))
         .await
-        .expect("NAT introduction not sent")
-        .unwrap();
-    assert_eq!(packet[0], basis_transport::PacketProperty::NatMessage as u8);
-    let mut reader = NetReader::new(&packet[9..len]);
+        .expect("NAT introduction not sent");
+    let mut reader = NetReader::new(&packet[9..]);
     for _ in 0..2 {
         let address_family = reader.get_u8().unwrap();
         let expected_family = if other.is_ipv4() { 0 } else { 1 };
@@ -356,5 +372,5 @@ async fn receive_introduction(
     }
     assert_eq!(reader.get_string().unwrap(), token);
     assert_eq!(reader.get_u8().unwrap(), prediction_count);
-    packet[..len].to_vec()
+    packet
 }

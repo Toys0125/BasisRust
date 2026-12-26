@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import pathlib
+import shutil
 import socket
 import subprocess
 import sys
@@ -118,10 +119,15 @@ class ValidationTests(unittest.TestCase):
                 server.chmod(0o700)
                 client.chmod(0o700)
                 output = root / 'capture'
+                # Keep the real metadata probe, but measure server startup independently
+                # of the size or filesystem of the developer's checkout.
+                env = dict(os.environ, GIT_DIR=str(root / '.git'), GIT_WORK_TREE=str(root))
+                if shutil.which('git'):
+                    subprocess.run(['git', 'init', '--quiet'], cwd=root, env=env, check=True)
                 result = subprocess.run([sys.executable, '-B', str(CLI.ROOT / 'scripts/perf/tune-avatar-settings.py'),
                                          '--server', str(server), '--client', str(client), '--output', str(output),
                                          '--startup-timeout', '1', '--clients', '2'],
-                                        capture_output=True, text=True, timeout=15)
+                                        env=env, capture_output=True, text=True, timeout=15)
                 with self.subTest(body=body):
                     self.assertEqual(result.returncode, 1, result.stderr)
                     meta = json.loads((output / '01-lanes-0-round-1/run.json').read_text())
