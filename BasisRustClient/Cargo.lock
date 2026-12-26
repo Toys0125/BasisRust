@@ -200,6 +200,7 @@ dependencies = [
  "bytes",
  "ed25519-dalek",
  "flate2",
+ "hkdf",
  "lz4_flex",
  "serde_json",
  "sha2 0.10.9",

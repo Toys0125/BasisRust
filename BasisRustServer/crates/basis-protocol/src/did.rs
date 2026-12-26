@@ -6,6 +6,9 @@ use crate::{
     messages::{BasisDeserialize, BasisSerialize, BytesMessage},
 };
 
+// Unsigned LEB128 encoding of the Ed25519 public key multicodec (0xed).
+const ED25519_PREFIX: [u8; 2] = [0xed, 0x01];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DidChallenge {
     pub bytes: Vec<u8>,
@@ -45,6 +48,14 @@ impl DidResponse {
     }
 }
 
+/// Encode the client's Ed25519 verifying key as a canonical base58btc DID.
+pub fn did_key_from_verifying_key(key: &VerifyingKey) -> String {
+    let mut multicodec = [0u8; 34];
+    multicodec[..2].copy_from_slice(&ED25519_PREFIX);
+    multicodec[2..].copy_from_slice(key.as_bytes());
+    format!("did:key:z{}", bs58::encode(multicodec).into_string())
+}
+
 /// Resolve the Ed25519 key from the Rust client's supported `did:key` form.
 ///
 /// This intentionally accepts only multibase base58btc Ed25519 keys with the
@@ -61,7 +72,7 @@ pub fn did_key_verifying_key(did: &str) -> Result<VerifyingKey> {
         .into_vec()
         .context("malformed did:key base58 value")?;
     anyhow::ensure!(
-        decoded.len() == 34 && decoded[..2] == [0xed, 0x01],
+        decoded.len() == 34 && decoded[..2] == ED25519_PREFIX,
         "unsupported did:key method or key type"
     );
     anyhow::ensure!(
@@ -107,12 +118,18 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
-    fn did_key(key: &SigningKey) -> String {
-        let mut multicodec = [0u8; 34];
-        multicodec[0] = 0xed;
-        multicodec[1] = 0x01;
-        multicodec[2..].copy_from_slice(&key.verifying_key().to_bytes());
-        format!("did:key:z{}", bs58::encode(multicodec).into_string())
+    #[test]
+    fn canonical_ed25519_did_matches_base58btc_vector() {
+        // RFC 8032 test 1 public key, prefixed with ed 01 before base58btc encoding.
+        let key = VerifyingKey::from_bytes(&[
+            0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64,
+            0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68,
+            0xf7, 0x07, 0x51, 0x1a,
+        ])
+        .unwrap();
+        let did = "did:key:z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw";
+        assert_eq!(did_key_from_verifying_key(&key), did);
+        assert_eq!(did_key_verifying_key(did).unwrap(), key);
     }
 
     #[test]
@@ -120,7 +137,7 @@ mod tests {
         let signing_key = SigningKey::from_bytes(&[7; 32]);
         let challenge = b"fresh connection nonce";
         let signature = signing_key.sign(challenge);
-        let did = did_key(&signing_key);
+        let did = did_key_from_verifying_key(&signing_key.verifying_key());
         let verifying_key = did_key_verifying_key(&did).unwrap();
         DidResponse {
             signature: signature.to_bytes().to_vec(),
