@@ -19,6 +19,7 @@ mod population;
 mod receiver;
 mod runtime;
 mod scene;
+mod shutdown;
 mod simulation;
 mod strict_config;
 mod transport;

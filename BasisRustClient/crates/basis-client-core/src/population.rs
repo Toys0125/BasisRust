@@ -1,12 +1,13 @@
 use crate::client::BasisClient;
 use crate::config::Config;
+use crate::shutdown::Shutdown;
 use crate::simulation::SpawnLayout;
 use crate::transport::{ConnectOptions, MaintenanceOptions, INITIAL_START_ATTEMPTS};
 use crate::wire::ready_message;
 use anyhow::{anyhow, Context, Result};
 use rand::Rng;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -110,29 +111,57 @@ pub(crate) async fn start_client_with_retries(
     ))
 }
 
+// Both planned churn and failure recovery must check the old slot before
+// publishing a replacement. A stale attempt still owns a live receive task.
+async fn reconnect_client(
+    clients: &Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    old: &Arc<BasisClient>,
+    config: &Config,
+    spawn_layout: SpawnLayout,
+    maintenance: &MaintenanceOptions,
+    shutdown: &Shutdown,
+) -> Result<bool> {
+    let index = old.index;
+    let base = spawn_layout.base_for_client(index);
+    let ready = ready_message(config, base)?;
+    let replacement = BasisClient::start(index, config, ready, base, maintenance.shared).await?;
+    if !shutdown.is_requested()
+        && replace_client_if_current(clients, index, old, &replacement, maintenance).await
+    {
+        return Ok(true);
+    }
+    if !shutdown.is_requested() {
+        warn!("discarding stale reconnect for client {index}");
+    }
+    replacement.disconnect().await;
+    Ok(false)
+}
+
 pub(crate) async fn failure_reconnect_loop(
     clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
     config: Config,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Shutdown,
     spawn_layout: SpawnLayout,
     connect_timeout: Duration,
     maintenance: MaintenanceOptions,
 ) {
     let mut reconnect_state = FailureReconnectState::default();
     let mut tick = time::interval(Duration::from_millis(250));
+    let cancelled = shutdown.cancelled();
+    tokio::pin!(cancelled);
 
     loop {
         tokio::select! {
             _ = tick.tick() => {},
-            _ = wait_for_shutdown(&shutdown) => break,
+            _ = &mut cancelled => break,
         }
-        if shutdown.load(Ordering::Relaxed) {
+        if shutdown.is_requested() {
             break;
         }
 
         let snapshot = clients.lock().await.clone();
         for (idx, client) in snapshot.into_iter().enumerate() {
-            if shutdown.load(Ordering::Relaxed) {
+            if shutdown.is_requested() {
                 break;
             }
 
@@ -165,25 +194,21 @@ pub(crate) async fn failure_reconnect_loop(
                 ReconnectProgress::Ready => {}
             }
 
-            let spawn_base = spawn_layout.base_for_client(idx);
-            let result = match ready_message(&config, spawn_base) {
-                Ok(ready) => {
-                    BasisClient::start(idx, &config, ready, spawn_base, maintenance.shared).await
+            match reconnect_client(
+                &clients,
+                &client,
+                &config,
+                spawn_layout,
+                &maintenance,
+                &shutdown,
+            )
+            .await
+            {
+                Ok(true) => {
+                    reconnect_state.attempt_started(idx, time::Instant::now());
+                    info!("failure reconnect started for client {idx}");
                 }
-                Err(err) => Err(err),
-            };
-            match result {
-                Ok(new_client) => {
-                    if replace_client_if_current(&clients, idx, &client, &new_client, &maintenance)
-                        .await
-                    {
-                        reconnect_state.attempt_started(idx, time::Instant::now());
-                        info!("failure reconnect started for client {idx}");
-                    } else {
-                        warn!("discarding stale failure reconnect for client {idx}");
-                        new_client.disconnect().await;
-                    }
-                }
+                Ok(false) => {}
                 Err(err) => {
                     let delay = reconnect_state.attempt_failed(idx, time::Instant::now());
                     warn!(
@@ -199,7 +224,7 @@ pub(crate) async fn failure_reconnect_loop(
 pub(crate) async fn wait_for_full_population(
     clients: &Arc<Mutex<Vec<Arc<BasisClient>>>>,
     expected_population: usize,
-    shutdown: &AtomicBool,
+    shutdown: &Shutdown,
     timeout: Duration,
 ) -> usize {
     let deadline = time::Instant::now() + timeout;
@@ -210,7 +235,7 @@ pub(crate) async fn wait_for_full_population(
             .filter(|client| client.connected.load(Ordering::Relaxed))
             .count();
         if (snapshot.len() == expected_population && connected == expected_population)
-            || shutdown.load(Ordering::Relaxed)
+            || shutdown.is_requested()
         {
             info!(
                 "current connected population {}/{}",
@@ -225,14 +250,14 @@ pub(crate) async fn wait_for_full_population(
             );
             return connected;
         }
-        time::sleep(Duration::from_millis(100)).await;
+        shutdown.sleep_or_shutdown(Duration::from_millis(100)).await;
     }
 }
 
 pub(crate) async fn random_reconnect_loop(
     clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
     config: Config,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Shutdown,
     spawn_layout: SpawnLayout,
     reconnect_min_secs: u64,
     reconnect_max_secs: u64,
@@ -244,49 +269,43 @@ pub(crate) async fn random_reconnect_loop(
     let max_secs = reconnect_max_secs.max(min_secs).min(3600);
     loop {
         let delay_secs = rand::thread_rng().gen_range(min_secs.min(max_secs)..=max_secs);
-        sleep_or_shutdown(Duration::from_secs(delay_secs), &shutdown).await;
-        if shutdown.load(Ordering::Relaxed) {
+        shutdown
+            .sleep_or_shutdown(Duration::from_secs(delay_secs))
+            .await;
+        if shutdown.is_requested() {
             break;
         }
-        let len = clients.lock().await.len();
-        if len == 0 {
-            continue;
-        }
-        let idx = rand::thread_rng().gen_range(0..len);
-        let old = { clients.lock().await[idx].clone() };
+        let old = {
+            let population = clients.lock().await;
+            if population.is_empty() {
+                continue;
+            }
+            population[rand::thread_rng().gen_range(0..population.len())].clone()
+        };
+        let idx = old.index;
         old.intentional_reconnect.store(true, Ordering::Relaxed);
         old.disconnect().await;
-        sleep_or_shutdown(Duration::from_secs(3), &shutdown).await;
-        if shutdown.load(Ordering::Relaxed) {
+        shutdown.sleep_or_shutdown(Duration::from_secs(3)).await;
+        if shutdown.is_requested() {
             break;
         }
-        let spawn_base = spawn_layout.base_for_client(idx);
-        let result = match ready_message(&config, spawn_base) {
-            Ok(ready) => {
-                BasisClient::start(idx, &config, ready, spawn_base, maintenance.shared).await
-            }
-            Err(err) => Err(err),
-        };
-        match result {
-            Ok(new_client) => {
-                if replace_client_if_current(&clients, idx, &old, &new_client, &maintenance).await {
-                    info!("reconnected client {idx}");
-                } else {
-                    warn!("discarding stale reconnect for client {idx}");
-                    new_client.disconnect().await;
-                }
-            }
+        match reconnect_client(
+            &clients,
+            &old,
+            &config,
+            spawn_layout,
+            &maintenance,
+            &shutdown,
+        )
+        .await
+        {
+            Ok(true) => info!("reconnected client {idx}"),
+            Ok(false) => {}
             Err(err) => {
                 old.intentional_reconnect.store(false, Ordering::Relaxed);
                 warn!("failed to reconnect client {idx}: {err}");
             }
         }
-    }
-}
-
-async fn wait_for_shutdown(shutdown: &AtomicBool) {
-    while !shutdown.load(Ordering::Relaxed) {
-        time::sleep(Duration::from_millis(25)).await;
     }
 }
 
@@ -365,21 +384,10 @@ fn reconnect_retry_delay(failures: u32) -> Duration {
     Duration::from_secs(1u64 << failures.saturating_sub(1).min(6))
 }
 
-pub(crate) async fn sleep_or_shutdown(duration: Duration, shutdown: &AtomicBool) {
-    let deadline = time::Instant::now() + duration;
-    loop {
-        if shutdown.load(Ordering::Relaxed) || time::Instant::now() >= deadline {
-            break;
-        }
-        let remaining = deadline.saturating_duration_since(time::Instant::now());
-        time::sleep(remaining.min(Duration::from_millis(50))).await;
-    }
-}
-
 pub(crate) async fn wait_for_batch_connected(
     clients: &[Arc<BasisClient>],
     timeout: Duration,
-    shutdown: &AtomicBool,
+    shutdown: &Shutdown,
 ) -> usize {
     let deadline = time::Instant::now() + timeout;
     loop {
@@ -387,13 +395,11 @@ pub(crate) async fn wait_for_batch_connected(
             .iter()
             .filter(|client| client.connected.load(Ordering::Relaxed))
             .count();
-        if connected == clients.len()
-            || shutdown.load(Ordering::Relaxed)
-            || time::Instant::now() >= deadline
+        if connected == clients.len() || shutdown.is_requested() || time::Instant::now() >= deadline
         {
             return connected;
         }
-        time::sleep(Duration::from_millis(10)).await;
+        shutdown.sleep_or_shutdown(Duration::from_millis(10)).await;
     }
 }
 
@@ -404,7 +410,7 @@ pub(crate) async fn add_clients(
     spawn_layout: SpawnLayout,
     connect: ConnectOptions,
     maintenance: &MaintenanceOptions,
-    shutdown: &AtomicBool,
+    shutdown: &Shutdown,
 ) -> Result<usize> {
     let start_index = managed_clients.lock().await.len();
     let target = start_index
@@ -413,14 +419,14 @@ pub(crate) async fn add_clients(
     let connect_batch_size = connect.batch_size.max(1);
     let mut index = start_index;
     while index < target {
-        if shutdown.load(Ordering::Relaxed) {
+        if shutdown.is_requested() {
             break;
         }
         let batch_end = (index + connect_batch_size).min(target);
         let batch_start = index;
         let mut batch_clients = Vec::with_capacity(batch_end - batch_start);
         for client_index in batch_start..batch_end {
-            if shutdown.load(Ordering::Relaxed) {
+            if shutdown.is_requested() {
                 break;
             }
             let spawn_base = spawn_layout.base_for_client(client_index);
@@ -449,7 +455,7 @@ pub(crate) async fn add_clients(
                 }
             }
         }
-        if shutdown.load(Ordering::Relaxed) {
+        if shutdown.is_requested() {
             for client in batch_clients {
                 client.disconnect().await;
             }
@@ -483,7 +489,7 @@ pub(crate) async fn add_clients(
         if connected_in_batch < batch_clients.len() {
             for client in &batch_clients {
                 if !client.connected.load(Ordering::Relaxed) {
-                    if shutdown.load(Ordering::Relaxed) {
+                    if shutdown.is_requested() {
                         break;
                     }
                     client.deactivate();
@@ -504,7 +510,7 @@ pub(crate) async fn add_clients(
         );
         index = batch_end;
         if index < target && !connect.batch_delay.is_zero() {
-            sleep_or_shutdown(connect.batch_delay, shutdown).await;
+            shutdown.sleep_or_shutdown(connect.batch_delay).await;
         }
     }
     Ok(index.saturating_sub(start_index))

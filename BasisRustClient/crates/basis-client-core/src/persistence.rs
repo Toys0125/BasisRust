@@ -1,20 +1,14 @@
 //! Opt-in 16 KiB storage writes with correlated readback verification.
-use crate::{client::BasisClient, simulation::cadence_seed};
+use crate::{client::BasisClient, shutdown::Shutdown, simulation::cadence_seed};
 use anyhow::Result;
 use basis_protocol::{channels, storage::StorageOp, NetReader, NetWriter};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex as StdMutex,
-    },
+    sync::{atomic::Ordering, Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
-use tokio::{
-    sync::{Mutex, Notify},
-    time,
-};
+use tokio::{sync::Mutex, time};
 
 pub(crate) const VALUE_BYTES: usize = 16_384;
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -190,12 +184,16 @@ impl PersistenceSession {
             state: StdMutex::new(State::default()),
         }
     }
-    fn measurement(&self, state: &mut State, now: Instant) -> (bool, bool) {
+    // Probe the start marker once per workload tick, including during warmup.
+    fn update_measurement_start(&self, state: &mut State, now: Instant) {
         if state.measurement_start.is_none()
             && self.start_file.as_ref().is_none_or(|path| path.exists())
         {
             state.measurement_start = Some(now);
         }
+    }
+
+    fn measurement(&self, state: &State, now: Instant) -> (bool, bool) {
         match state.measurement_start {
             Some(start) => {
                 let finished = self
@@ -400,28 +398,29 @@ impl PersistenceSession {
 
 pub(crate) async fn run(
     clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
-    shutdown: Arc<AtomicBool>,
-    stop: Arc<Notify>,
+    shutdown: Shutdown,
     session: Arc<PersistenceSession>,
 ) {
     let mut ticker = time::interval(Duration::from_millis(25));
     ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let cancelled = shutdown.cancelled();
+    tokio::pin!(cancelled);
     loop {
-        tokio::select! { _ = stop.notified() => break, _ = ticker.tick() => {} }
-        if shutdown.load(Ordering::Acquire) {
+        tokio::select! { _ = &mut cancelled => break, _ = ticker.tick() => {} }
+        if shutdown.is_requested() {
             break;
         }
         let now = Instant::now();
         {
             let mut state = session.state.lock().unwrap();
-            session.measurement(&mut state, now);
+            session.update_measurement_start(&mut state, now);
         }
         if !session.enabled {
             continue;
         }
         let snapshot = clients.lock().await.clone();
         for client in snapshot {
-            if shutdown.load(Ordering::Acquire) {
+            if shutdown.is_requested() {
                 break;
             }
             if !client.in_use.load(Ordering::Acquire)
@@ -434,7 +433,7 @@ pub(crate) async fn run(
             let now = Instant::now();
             let send = {
                 let mut state = session.state.lock().unwrap();
-                let (measured, finished) = session.measurement(&mut state, now);
+                let (measured, finished) = session.measurement(&state, now);
                 let State {
                     connections,
                     metrics,
@@ -661,11 +660,13 @@ mod tests {
         );
         let now = Instant::now();
         let mut state = State::default();
-        assert_eq!(session.measurement(&mut state, now), (false, false));
+        session.update_measurement_start(&mut state, now);
+        assert_eq!(session.measurement(&state, now), (false, false));
         std::fs::write(marker, []).unwrap();
-        assert_eq!(session.measurement(&mut state, now), (true, false));
+        session.update_measurement_start(&mut state, now);
+        assert_eq!(session.measurement(&state, now), (true, false));
         assert_eq!(
-            session.measurement(&mut state, now + Duration::from_secs(2)),
+            session.measurement(&state, now + Duration::from_secs(2)),
             (false, true)
         );
         let mut hist = Histogram::default();

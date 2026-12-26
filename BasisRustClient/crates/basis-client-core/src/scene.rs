@@ -1,5 +1,6 @@
 //! Opaque prop/scene script relay workload. No Unity script execution is simulated.
 use crate::client::BasisClient;
+use crate::shutdown::Shutdown;
 use anyhow::Result;
 use basis_protocol::{
     channels,
@@ -15,10 +16,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::{
-    sync::{Mutex, Notify},
-    time,
-};
+use tokio::{sync::Mutex, time};
 
 pub(crate) const MESSAGE_INDEX: u16 = 60000;
 const MAGIC: &[u8; 4] = b"BSCR";
@@ -75,6 +73,7 @@ pub(crate) struct SceneSession {
     size: usize,
     max_senders: AtomicUsize,
     marker: Option<PathBuf>,
+    active: AtomicBool,
     metrics: StdMutex<Metrics>,
 }
 impl SceneSession {
@@ -84,12 +83,22 @@ impl SceneSession {
             // The observer tracks workload sender indices, so its state need only cover the
             // configured client population (including the observer slot).
             max_senders: AtomicUsize::new(client_count.max(1)),
+            active: AtomicBool::new(marker.is_none()),
             marker,
             metrics: StdMutex::new(Metrics::default()),
         }
     }
-    fn active(&self) -> bool {
-        self.marker.as_ref().is_none_or(|p| p.exists())
+    // Only the sender polls the marker. A start marker is a one-way gate,
+    // shared with the observer before the first scene datagram can be sent.
+    fn start_if_ready(&self) -> bool {
+        if self.active.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.marker.as_ref().is_some_and(|p| !p.exists()) {
+            return false;
+        }
+        self.active.store(true, Ordering::Release);
+        true
     }
     pub(crate) fn observe(&self, bytes: &[u8]) {
         self.observe_at(bytes, Instant::now());
@@ -103,7 +112,7 @@ impl SceneSession {
         self.max_senders.load(Ordering::Acquire)
     }
     fn observe_at(&self, bytes: &[u8], now: Instant) {
-        if !self.active() {
+        if !self.active.load(Ordering::Acquire) {
             return;
         }
         let mut m = self.metrics.lock().unwrap();
@@ -198,8 +207,7 @@ impl SceneSession {
 }
 pub(crate) async fn run(
     clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
-    shutdown: Arc<AtomicBool>,
-    stop: Arc<Notify>,
+    shutdown: Shutdown,
     session: Arc<SceneSession>,
     interval: Duration,
     reliable: bool,
@@ -209,10 +217,12 @@ pub(crate) async fn run(
     let mut sequences = HashMap::<usize, u64>::new();
     let mut first_sent = HashSet::<(usize, i64)>::new();
     let mut pending_first_send = false;
+    let cancelled = shutdown.cancelled();
+    tokio::pin!(cancelled);
     loop {
         let regular_send = tokio::select! {
             biased;
-            _ = stop.notified() => break,
+            _ = &mut cancelled => break,
             _ = ticker.tick() => true,
             _ = time::sleep(if pending_first_send {
                 Duration::from_millis(5)
@@ -220,10 +230,10 @@ pub(crate) async fn run(
                 Duration::from_millis(100)
             }) => false,
         };
-        if shutdown.load(Ordering::Relaxed) {
+        if shutdown.is_requested() {
             break;
         }
-        if !session.active() {
+        if !session.start_if_ready() {
             continue;
         }
         session
@@ -241,7 +251,7 @@ pub(crate) async fn run(
         first_sent.retain(|connection| active_connections.contains(connection));
         pending_first_send = false;
         for client in snapshot {
-            if shutdown.load(Ordering::Relaxed) {
+            if shutdown.is_requested() {
                 break;
             }
             // ConnectAccept precedes DID authentication and the v56 uplink key.
@@ -301,6 +311,22 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scene_receiver_uses_the_sender_start_gate_without_reopening_the_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("start");
+        let session = SceneSession::new(32, Some(marker.clone()), 2);
+        assert!(!session.start_if_ready());
+        std::fs::write(&marker, "").unwrap();
+        session.observe(&[]);
+        assert_eq!(session.metrics.lock().unwrap().malformed, 0);
+        assert!(session.start_if_ready());
+        std::fs::remove_file(marker).unwrap();
+        session.observe(&[]);
+        assert_eq!(session.metrics.lock().unwrap().malformed, 1);
+        assert!(session.start_if_ready());
+    }
+
     #[test]
     fn scene_observer_rejects_corruption_and_counts_coverage_and_replays() {
         let session = SceneSession::new(64, None, 2);

@@ -1,6 +1,7 @@
 //! One measurement session survives client replacement. Nonowners avoid the mutex.
 use crate::client::BasisClient;
 use crate::observer::AvatarObserver;
+use crate::shutdown::Shutdown;
 use anyhow::{Context, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -68,7 +69,7 @@ impl ObserverSession {
         self: Arc<Self>,
         clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
         path: PathBuf,
-        shutdown: Arc<AtomicBool>,
+        shutdown: Shutdown,
     ) -> Result<()> {
         let Some((marker, window)) = self.lock().map(|state| {
             (
@@ -78,9 +79,11 @@ impl ObserverSession {
         }) else {
             return Ok(());
         };
+        let cancelled = shutdown.cancelled();
+        tokio::pin!(cancelled);
         let mut published = None;
         let mut deadline = None;
-        while !shutdown.load(Ordering::Acquire) {
+        while !shutdown.is_requested() {
             if deadline.is_none() && marker.as_ref().is_none_or(|p| p.exists()) {
                 deadline = Some(time::Instant::now() + window);
             }
@@ -99,6 +102,7 @@ impl ObserverSession {
             // Also retry a claim that preceded publication of the replacement
             // client in the population, and check for the external marker.
             tokio::select! {
+                _ = &mut cancelled => break,
                 _ = self.owner_changed.notified() => {}
                 _ = time::sleep(Duration::from_millis(10)) => {}
             }
@@ -295,7 +299,7 @@ mod tests {
         } else {
             std::fs::write(&marker, "").unwrap();
         }
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = Shutdown::new();
         let task = tokio::spawn(session.clone().publish_id(clients, id.clone(), shutdown));
         time::timeout(Duration::from_secs(2), async {
             if !warmup {

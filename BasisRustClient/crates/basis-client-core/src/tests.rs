@@ -25,6 +25,7 @@ use crate::receiver::shared_receiver_process_merged;
 #[cfg(target_os = "linux")]
 use crate::receiver::shared_receiver_send_mtu_ok;
 use crate::receiver::{ping_bucket_matches, shared_maintenance_loop};
+use crate::shutdown::Shutdown;
 use crate::simulation::{cadence_seed, jittered_duration, worker_phase_offset, SpawnLayout};
 #[cfg(target_os = "linux")]
 use crate::transport::LITENETLIB_MAX_MTU;
@@ -112,10 +113,10 @@ async fn movement_waits_for_post_login_metadata_in_both_scheduling_modes() {
         for authenticated in [false, true] {
             let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let client = test_client(0, server.local_addr().unwrap()).await;
-            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown = Shutdown::new();
             crate::simulation::movement_workers(
                 Arc::new(Mutex::new(vec![client.clone()])),
-                shutdown.clone(),
+                shutdown.flag().clone(),
                 crate::simulation::CadenceOptions {
                     mixed_avatar_cadence: false,
                     sync_batching,
@@ -152,7 +153,7 @@ async fn movement_waits_for_post_login_metadata_in_both_scheduling_modes() {
                 uplink_delta_enabled: false,
             });
             let received = time::timeout(Duration::from_secs(1), server.recv(&mut packet)).await;
-            shutdown.store(true, Ordering::Relaxed);
+            shutdown.request();
             let len = received.expect("admitted movement did not start").unwrap();
             let plaintext = if authenticated {
                 open_client_datagram(&key, &packet[..len])
@@ -177,10 +178,9 @@ async fn scene_waits_for_admission_without_delaying_first_send_by_workload_inter
         let late_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let late_client = test_client(1, late_server.local_addr().unwrap()).await;
         let clients = Arc::new(Mutex::new(vec![client.clone(), late_client.clone()]));
-        let stop = Arc::new(Notify::new());
+        let stop = Shutdown::new();
         let task = tokio::spawn(crate::scene::run(
             clients.clone(),
-            Arc::new(AtomicBool::new(false)),
             stop.clone(),
             Arc::new(crate::scene::SceneSession::new(32, None, 2)),
             Duration::from_secs(60),
@@ -243,7 +243,7 @@ async fn scene_waits_for_admission_without_delaying_first_send_by_workload_inter
                 .is_err(),
             "admission polls advanced the first client's regular send cadence"
         );
-        stop.notify_one();
+        stop.request();
         time::timeout(Duration::from_secs(1), task)
             .await
             .unwrap()
@@ -1629,7 +1629,7 @@ impl Drop for FakeVoiceEncoder {
 #[tokio::test]
 async fn voice_reencode_runs_in_parallel_and_loads_all_clips() {
     let encoder = FakeVoiceEncoder::new();
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown = Shutdown::new();
     let load = VoiceLibrary::load_with_options(
         encoder.audio.to_str().unwrap(),
         true,
@@ -1663,7 +1663,7 @@ async fn voice_reencode_runs_in_parallel_and_loads_all_clips() {
 #[tokio::test]
 async fn voice_reencode_cancellation_kills_active_jobs_and_skips_queue() {
     let encoder = FakeVoiceEncoder::new();
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown = Shutdown::new();
     let load = VoiceLibrary::load_with_options(
         encoder.audio.to_str().unwrap(),
         true,
@@ -1674,7 +1674,7 @@ async fn voice_reencode_cancellation_kills_active_jobs_and_skips_queue() {
     );
     let cancel = async {
         encoder.wait_for_parallel_jobs().await;
-        shutdown.store(true, Ordering::SeqCst);
+        shutdown.request();
     };
     let (library, ()) = time::timeout(Duration::from_secs(5), async { tokio::join!(load, cancel) })
         .await
@@ -1706,7 +1706,7 @@ async fn voice_file_loading_keeps_shutdown_responsive_on_one_worker() {
     let fifo = encoder.root.join("blocked.opus");
     let fifo_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown = Shutdown::new();
     let writer_shutdown = shutdown.clone();
     let ready = Arc::new(Notify::new());
     let writer_ready = ready.clone();
@@ -1714,7 +1714,7 @@ async fn voice_file_loading_keeps_shutdown_responsive_on_one_worker() {
         let mut file = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
         writer_ready.notify_one();
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while !writer_shutdown.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+        while !writer_shutdown.is_requested() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         // Always release the reader, including if a regression blocks the async worker.
@@ -1724,12 +1724,12 @@ async fn voice_file_loading_keeps_shutdown_responsive_on_one_worker() {
     let load = OggOpusPackets::load(&fifo, &shutdown);
     let cancel = async {
         ready.notified().await;
-        shutdown.store(true, Ordering::SeqCst);
+        shutdown.request();
     };
     let (result, ()) = tokio::join!(load, cancel);
     writer.join().unwrap();
     assert!(format!("{:#}", result.unwrap_err()).contains("voice audio loading cancelled"));
-    assert!(shutdown.load(Ordering::Relaxed));
+    assert!(shutdown.is_requested());
 }
 
 #[cfg(unix)]
@@ -1784,7 +1784,7 @@ async fn voice_reencode_reports_final_progress_for_short_clips() {
     let _subscriber = tracing::subscriber::set_default(subscriber);
     // Other tests may register these callsites without a subscriber before this test runs.
     tracing::callsite::rebuild_interest_cache();
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown = Shutdown::new();
     let packets = OggOpusPackets::load_reencoded(input, 20, &shutdown, &encoder.executable)
         .await
         .unwrap();
@@ -2700,11 +2700,11 @@ async fn shared_maintenance_loop_actually_flushes_pending_acks() {
 
     let clients = Arc::new(Mutex::new(vec![Arc::clone(&client)]));
     let refresh = Arc::new(Notify::new());
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown = Shutdown::new();
     let task = tokio::spawn({
         let clients = Arc::clone(&clients);
         let refresh = Arc::clone(&refresh);
-        let shutdown = Arc::clone(&shutdown);
+        let shutdown = shutdown.clone();
         async move { shared_maintenance_loop(clients, refresh, shutdown).await }
     });
 
@@ -2744,7 +2744,7 @@ async fn shared_maintenance_loop_actually_flushes_pending_acks() {
         "an unchanged ACK window must not be re-sent"
     );
 
-    shutdown.store(true, Ordering::Relaxed);
+    shutdown.request();
     refresh.notify_one();
     let _ = time::timeout(Duration::from_secs(1), task).await;
 }
@@ -2972,11 +2972,11 @@ async fn shared_receive_keeps_one_reliable_window_across_merged_and_compact_pack
 
     let clients = Arc::new(Mutex::new(vec![Arc::clone(&client)]));
     let refresh = Arc::new(Notify::new());
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown = Shutdown::new();
     let task = tokio::spawn({
         let clients = Arc::clone(&clients);
         let refresh = Arc::clone(&refresh);
-        let shutdown = Arc::clone(&shutdown);
+        let shutdown = shutdown.clone();
         async move { shared_maintenance_loop(clients, refresh, shutdown).await }
     });
 
@@ -3030,7 +3030,7 @@ async fn shared_receive_keeps_one_reliable_window_across_merged_and_compact_pack
         "discardable reliable payloads must never reach application dispatch"
     );
 
-    shutdown.store(true, Ordering::Relaxed);
+    shutdown.request();
     refresh.notify_one();
     let _ = time::timeout(Duration::from_secs(1), task).await;
 }

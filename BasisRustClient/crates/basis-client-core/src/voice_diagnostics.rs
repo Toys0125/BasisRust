@@ -1,6 +1,7 @@
 //! Opt-in Windows load-test measurements; normal clients allocate no counters.
 use crate::client::BasisClient;
 use crate::config::MAX_UNITY_VOICE_FRAME_DURATION_MS;
+use crate::shutdown::Shutdown;
 use crate::voice::{opus_packet_duration_ms, MAX_VOICE_PACKET_BYTES};
 use anyhow::Result;
 use basis_protocol::channels;
@@ -318,13 +319,13 @@ pub(super) async fn capture_window(
     output: PathBuf,
     duration: Duration,
     window_active: Arc<AtomicBool>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Shutdown,
 ) -> Result<()> {
-    while !marker.exists() {
-        if shutdown.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        time::sleep(Duration::from_millis(20)).await;
+    if !shutdown
+        .wait_for_marker(&marker, Duration::from_millis(20))
+        .await
+    {
+        return Ok(());
     }
     let snapshot = clients.lock().await.clone();
     for client in &snapshot {
@@ -336,9 +337,7 @@ pub(super) async fn capture_window(
     }
     let started = time::Instant::now();
     window_active.store(true, Ordering::Relaxed);
-    while started.elapsed() < duration && !shutdown.load(Ordering::Relaxed) {
-        time::sleep(Duration::from_millis(20)).await;
-    }
+    shutdown.sleep_or_shutdown(duration).await;
     window_active.store(false, Ordering::Relaxed);
     let elapsed = started.elapsed();
     // Give receive handlers already in progress a chance to finish their counters.

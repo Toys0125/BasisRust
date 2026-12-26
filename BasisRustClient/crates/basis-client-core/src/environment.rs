@@ -166,4 +166,59 @@ mod tests {
         assert_eq!(env.observer_file, Some(PathBuf::from("nested/observer.id")));
         assert!(env.clients.voice_window.is_none());
     }
+
+    #[tokio::test]
+    async fn missing_markers_do_not_block_shutdown_or_start_capture() {
+        use crate::{ClientOptions, ConsoleCommand};
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path();
+        let marker = output.join("missing-marker");
+        let env = EnvSettings::read(
+            |key| match key {
+                "BASIS_AVATAR_DIAGNOSTICS" => Some("true".into()),
+                "BASIS_AVATAR_DIAGNOSTIC_OBSERVER_FILE" => Some(output.join("observer.id").into()),
+                "BASIS_VOICE_DIAGNOSTIC_CSV" => Some(output.join("voice.csv").into()),
+                _ => None,
+            },
+            1,
+        );
+        let args = ClientOptions {
+            config: output.join("config.xml"),
+            clients: Some(0),
+            no_reconnect: true,
+            no_movement: true,
+            scene_data_bytes: 32,
+            scene_data_interval_ms: 60_000,
+            scene_start_file: Some(marker.clone()),
+            observe_scene_csv: Some(output.join("scene.csv")),
+            observe_persistence_start_file: Some(marker.clone()),
+            observe_persistence_csv: Some(output.join("persistence.csv")),
+            observe_avatar_start_file: Some(marker),
+            observe_avatar_csv: Some(output.join("avatar.csv")),
+            ..ClientOptions::default()
+        };
+        let run = env.run(args, || {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                tx.send(ConsoleCommand::Quit {
+                    batch_size: None,
+                    delay_ms: None,
+                })
+                .unwrap();
+            });
+            rx
+        });
+        tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .unwrap()
+            .unwrap();
+        for file in ["scene.csv", "persistence.csv", "avatar.csv"] {
+            assert!(output.join(file).is_file(), "{file}");
+        }
+        for file in ["avatar.sender.csv", "voice.csv", "observer.id"] {
+            assert!(!output.join(file).exists(), "{file}");
+        }
+    }
 }

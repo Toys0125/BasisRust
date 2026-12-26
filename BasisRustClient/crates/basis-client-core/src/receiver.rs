@@ -2,6 +2,7 @@ use crate::client::BasisClient;
 use crate::environment::ReceiveOptions;
 #[cfg(target_os = "linux")]
 use crate::packet_diagnostics::DropReason;
+use crate::shutdown::Shutdown;
 #[cfg(target_os = "linux")]
 use crate::transport::parse_packet;
 #[cfg(target_os = "linux")]
@@ -21,7 +22,9 @@ use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 #[cfg(target_os = "linux")]
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 #[cfg(target_os = "linux")]
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
@@ -668,7 +671,7 @@ pub(crate) fn run_shared_epoll_receiver(
 #[cfg(target_os = "linux")]
 pub(crate) async fn shared_receive_loop(
     clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Shutdown,
     options: ReceiveOptions,
 ) {
     let worker_count = options.workers;
@@ -677,7 +680,7 @@ pub(crate) async fn shared_receive_loop(
     for worker in 0..worker_count {
         let (registration_tx, registration_rx) = std_mpsc::channel::<SharedReceiveRegistration>();
         let worker_batch_tx = batch_tx.clone();
-        let thread_shutdown = shutdown.clone();
+        let thread_shutdown = shutdown.flag().clone();
         if let Err(err) = std::thread::Builder::new()
             .name(format!("basis-shared-rx-{worker}"))
             .spawn(move || {
@@ -708,11 +711,13 @@ pub(crate) async fn shared_receive_loop(
 #[cfg(target_os = "linux")]
 async fn coordinate_shared_receive(
     clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Shutdown,
     registration_txs: Vec<std_mpsc::Sender<SharedReceiveRegistration>>,
     mut batch_rx: mpsc::Receiver<SharedReceiveBatch>,
 ) {
     let worker_count = registration_txs.len();
+    let cancelled = shutdown.cancelled();
+    tokio::pin!(cancelled);
     let mut refresh = time::interval(Duration::from_millis(250));
     refresh.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut snapshot = clients.lock().await.clone();
@@ -721,8 +726,9 @@ async fn coordinate_shared_receive(
 
     loop {
         tokio::select! {
+            _ = &mut cancelled => break,
             _ = refresh.tick() => {
-                if shutdown.load(Ordering::Relaxed) {
+                if shutdown.is_requested() {
                     break;
                 }
                 snapshot = clients.lock().await.clone();
@@ -801,7 +807,7 @@ mod shared_handoff_tests {
             .store(true, Ordering::Release);
         let dedicated = tokio::spawn(Arc::clone(&client).receive_loop());
         let clients = Arc::new(Mutex::new(vec![observer, Arc::clone(&client)]));
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = Shutdown::new();
         let (requests, registrations) = std_mpsc::channel();
         let (send_batch, batches) = mpsc::channel(1);
         let maintenance = tokio::spawn(shared_maintenance_loop(
@@ -853,7 +859,7 @@ mod shared_handoff_tests {
         let (submit, queued) = std_mpsc::channel();
         submit.send(request).unwrap();
         drop(registrations);
-        let thread_shutdown = Arc::clone(&shutdown);
+        let thread_shutdown = shutdown.flag().clone();
         let worker = tokio::task::spawn_blocking(move || {
             run_shared_epoll_receiver(queued, send_batch, thread_shutdown, false)
         });
@@ -864,7 +870,7 @@ mod shared_handoff_tests {
             .unwrap();
         assert!(client.shared_receive.load(Ordering::Acquire));
         verify_ack(&server, destination, 1).await;
-        shutdown.store(true, Ordering::Release);
+        shutdown.request();
         worker.await.unwrap();
         coordinator.await.unwrap();
         maintenance.await.unwrap();
@@ -897,8 +903,8 @@ mod shared_handoff_tests {
             })
             .unwrap();
         let (send, mut batches) = mpsc::channel(2);
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let end = shutdown.clone();
+        let shutdown = Shutdown::new();
+        let end = shutdown.flag().clone();
         let worker = tokio::task::spawn_blocking(move || {
             run_shared_epoll_receiver(requests, send, end, false)
         });
@@ -914,7 +920,7 @@ mod shared_handoff_tests {
             }
         })
         .await;
-        shutdown.store(true, Ordering::Release);
+        shutdown.request();
         drop(batches);
         worker.await.unwrap();
         result.unwrap();
@@ -991,7 +997,7 @@ mod shared_handoff_tests {
 #[cfg(not(target_os = "linux"))]
 pub(crate) async fn shared_receive_loop(
     _clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
-    _shutdown: Arc<AtomicBool>,
+    _shutdown: Shutdown,
     _options: ReceiveOptions,
 ) {
 }
@@ -1003,18 +1009,21 @@ pub(crate) fn ping_bucket_matches(slot: usize, tick: usize) -> bool {
 pub(crate) async fn shared_maintenance_loop(
     clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
     maintenance_refresh: Arc<Notify>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Shutdown,
 ) {
     let mut ticker = time::interval(ACK_FLUSH_INTERVAL);
     ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut snapshot = clients.lock().await.clone();
     let mut tick_count = 0usize;
+    let cancelled = shutdown.cancelled();
+    tokio::pin!(cancelled);
 
     loop {
         let ticked = tokio::select! {
+            _ = &mut cancelled => break,
             _ = ticker.tick() => true,
             _ = maintenance_refresh.notified() => {
-                if shutdown.load(Ordering::Relaxed) {
+                if shutdown.is_requested() {
                     break;
                 }
                 snapshot = clients.lock().await.clone();
@@ -1024,7 +1033,7 @@ pub(crate) async fn shared_maintenance_loop(
         if !ticked {
             continue;
         }
-        if shutdown.load(Ordering::Relaxed) {
+        if shutdown.is_requested() {
             break;
         }
 

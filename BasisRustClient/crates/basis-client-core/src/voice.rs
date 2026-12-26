@@ -1,5 +1,6 @@
 use crate::client::BasisClient;
 use crate::config::{Config, DEFAULT_VOICE_FRAME_DURATION_MS, MAX_UNITY_VOICE_FRAME_DURATION_MS};
+use crate::shutdown::Shutdown;
 use crate::simulation::{cadence_next, cadence_seed, jittered_duration, CadenceOptions};
 use anyhow::{anyhow, Context, Result};
 use basis_protocol::channels;
@@ -37,7 +38,7 @@ impl VoiceLibrary {
         folder: &str,
         reencode: bool,
         frame_duration_ms: u64,
-        shutdown: &Arc<AtomicBool>,
+        shutdown: &Shutdown,
     ) -> Result<Option<Self>> {
         Self::load_with_options(
             folder,
@@ -54,7 +55,7 @@ impl VoiceLibrary {
         folder: &str,
         reencode: bool,
         frame_duration_ms: u64,
-        shutdown: &Arc<AtomicBool>,
+        shutdown: &Shutdown,
         ffmpeg: &Path,
         parallelism: usize,
     ) -> Result<Option<Self>> {
@@ -105,7 +106,7 @@ impl VoiceLibrary {
         let mut clips = Vec::new();
         let mut completed = 0;
         loop {
-            while jobs.len() < parallelism && !shutdown.load(Ordering::Relaxed) {
+            while jobs.len() < parallelism && !shutdown.is_requested() {
                 let Some(path) = pending.next() else { break };
                 let shutdown = shutdown.clone();
                 let ffmpeg = ffmpeg.to_owned();
@@ -123,7 +124,7 @@ impl VoiceLibrary {
                 break;
             };
             let (path, result) = result.context("voice audio loading task failed")?;
-            if shutdown.load(Ordering::Relaxed) {
+            if shutdown.is_requested() {
                 // Drain all jobs so every running FFmpeg is killed and reaped before returning.
                 continue;
             }
@@ -144,7 +145,7 @@ impl VoiceLibrary {
                 clips.len()
             );
         }
-        if shutdown.load(Ordering::Relaxed) {
+        if shutdown.is_requested() {
             info!("voice audio loading cancelled; stopped all re-encoding jobs");
             return Ok(None);
         }
@@ -201,16 +202,16 @@ impl Drop for ReencodedVoiceFile {
 }
 
 impl OggOpusPackets {
-    pub(crate) async fn load(path: &Path, shutdown: &Arc<AtomicBool>) -> Result<Self> {
+    pub(crate) async fn load(path: &Path, shutdown: &Shutdown) -> Result<Self> {
         let path = path.to_owned();
         let shutdown = shutdown.clone();
         tokio::task::spawn_blocking(move || {
-            if shutdown.load(Ordering::Relaxed) {
+            if shutdown.is_requested() {
                 return Err(anyhow!("voice audio loading cancelled"));
             }
             let bytes = std::fs::read(&path)
                 .with_context(|| format!("reading Opus file {}", path.display()))?;
-            Self::parse_cancellable(&bytes, &shutdown)
+            Self::parse_cancellable(&bytes, shutdown.flag())
                 .with_context(|| format!("parsing Ogg Opus file {}", path.display()))
         })
         .await
@@ -220,10 +221,10 @@ impl OggOpusPackets {
     pub(crate) async fn load_reencoded(
         path: &Path,
         frame_duration_ms: u64,
-        shutdown: &Arc<AtomicBool>,
+        shutdown: &Shutdown,
         ffmpeg: &Path,
     ) -> Result<Self> {
-        if shutdown.load(Ordering::Relaxed) {
+        if shutdown.is_requested() {
             return Err(anyhow!("voice audio loading cancelled"));
         }
         let output_path = ReencodedVoiceFile(
@@ -286,7 +287,8 @@ impl OggOpusPackets {
         let mut encoded_time = String::new();
         let mut speed = String::new();
         let mut exit_status = None;
-        let mut cancellation_check = time::interval(Duration::from_millis(50));
+        let cancelled = shutdown.cancelled();
+        tokio::pin!(cancelled);
         let status = loop {
             if !progress_open {
                 if let Some(status) = exit_status {
@@ -295,14 +297,12 @@ impl OggOpusPackets {
             }
             tokio::select! {
                 biased;
-                _ = cancellation_check.tick() => {
-                    if shutdown.load(Ordering::Relaxed) {
-                        // kill() also waits, so cleanup cannot race a still-writing FFmpeg.
-                        if exit_status.is_none() {
-                            child.kill().await.context("stopping voice re-encoding process")?;
-                        }
-                        return Err(anyhow!("voice audio loading cancelled"));
+                _ = &mut cancelled => {
+                    // kill() also waits, so cleanup cannot race a still-writing FFmpeg.
+                    if exit_status.is_none() {
+                        child.kill().await.context("stopping voice re-encoding process")?;
                     }
+                    return Err(anyhow!("voice audio loading cancelled"));
                 }
                 result = &mut stderr_output, if stderr_bytes.is_none() => {
                     stderr_bytes = Some(result.context("reading ffmpeg errors")?);
@@ -551,7 +551,7 @@ pub(crate) struct VoicePlaybackContext {
     pub(crate) clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
     pub(crate) hearing_distance: f32,
     pub(crate) frame_duration: Duration,
-    pub(crate) shutdown: Arc<AtomicBool>,
+    pub(crate) shutdown: Shutdown,
     pub(crate) done_tx: mpsc::UnboundedSender<usize>,
     pub(crate) cadence: CadenceOptions,
 }
@@ -560,7 +560,7 @@ pub(crate) async fn voice_workers(
     clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
     config: Config,
     library: Arc<VoiceLibrary>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Shutdown,
     cadence: CadenceOptions,
 ) {
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<usize>();
@@ -568,9 +568,14 @@ pub(crate) async fn voice_workers(
     let frame_duration = Duration::from_millis(config.voice_frame_duration_ms);
     let mut refill_tick = time::interval(Duration::from_millis(250));
 
+    let cancelled = shutdown.cancelled();
+    tokio::pin!(cancelled);
     loop {
-        refill_tick.tick().await;
-        if shutdown.load(Ordering::Relaxed) {
+        tokio::select! {
+            _ = &mut cancelled => break,
+            _ = refill_tick.tick() => {}
+        }
+        if shutdown.is_requested() {
             break;
         }
 
@@ -674,7 +679,7 @@ pub(crate) async fn voice_playback_task(
         let mut playback_started = time::Instant::now();
 
         for packet in clip.packets.packets.iter() {
-            if shutdown.load(Ordering::Relaxed) || !client.connected.load(Ordering::Relaxed) {
+            if shutdown.is_requested() || !client.connected.load(Ordering::Relaxed) {
                 break;
             }
 

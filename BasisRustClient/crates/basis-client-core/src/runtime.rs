@@ -9,6 +9,7 @@ use crate::population::{
     wait_for_full_population,
 };
 use crate::receiver::{shared_maintenance_loop, shared_receive_loop};
+use crate::shutdown::Shutdown;
 use crate::simulation::{movement_workers, CadenceOptions, SpawnLayout};
 use crate::transport::{ConnectOptions, MaintenanceOptions};
 use crate::voice::{voice_workers, VoiceLibrary};
@@ -20,7 +21,7 @@ use basis_protocol::{
     io::NetWriter,
     messages::{BasisSerialize, NetIdMessage},
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex, Notify};
@@ -39,13 +40,13 @@ pub enum ConsoleCommand {
 }
 
 struct RunShutdown {
-    shutdown: Arc<AtomicBool>,
+    shutdown: Shutdown,
     signal_task: tokio::task::AbortHandle,
 }
 
 impl Drop for RunShutdown {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
+        self.shutdown.request();
         self.signal_task.abort();
     }
 }
@@ -144,7 +145,7 @@ async fn run_internal(
     image_options: Option<crate::image_benchmark::ImageBenchmarkOptions>,
 ) -> Result<()> {
     args.validate()?;
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown = Shutdown::new();
     let signal_shutdown = shutdown.clone();
     let (signal_ready_tx, signal_ready_rx) = tokio::sync::oneshot::channel();
     let signal_task = tokio::spawn(async move {
@@ -162,7 +163,7 @@ async fn run_internal(
             return;
         }
         info!("shutdown requested");
-        signal_shutdown.store(true, Ordering::SeqCst);
+        signal_shutdown.request();
     });
     let _run_shutdown = RunShutdown {
         shutdown: shutdown.clone(),
@@ -308,7 +309,7 @@ async fn run_internal(
     } else {
         None
     };
-    if shutdown.load(Ordering::Relaxed) {
+    if shutdown.is_requested() {
         return Ok(());
     }
 
@@ -346,14 +347,14 @@ async fn run_internal(
         let maintenance_shutdown = shutdown.clone();
         tokio::spawn(async move {
             let result = maintenance_task.await;
-            if maintenance_shutdown.load(Ordering::Relaxed) {
+            if maintenance_shutdown.is_requested() {
                 return;
             }
             match result {
                 Ok(()) => error!("shared client maintenance worker stopped unexpectedly"),
                 Err(err) => error!("shared client maintenance worker failed: {err}"),
             }
-            maintenance_shutdown.store(true, Ordering::SeqCst);
+            maintenance_shutdown.request();
         });
     } else {
         info!("shared client maintenance disabled; using per-client maintenance timers");
@@ -376,7 +377,7 @@ async fn run_internal(
         &shutdown,
     )
     .await?;
-    if initial_added != initial_target && !shutdown.load(Ordering::Relaxed) {
+    if initial_added != initial_target && !shutdown.is_requested() {
         disconnect_clients_in_batches(&managed_clients, connect.batch_size, Duration::ZERO).await;
         return Err(anyhow!(
             "initial client startup stopped after {initial_added}/{initial_target} clients"
@@ -388,7 +389,7 @@ async fn run_internal(
     // it to service hundreds of already-connected per-client receive tasks during the recovery
     // window.
     let shared_receive_enabled = settings.receive.shared;
-    if shared_receive_enabled && !shutdown.load(Ordering::Relaxed) {
+    if shared_receive_enabled && !shutdown.is_requested() {
         info!("shared client receive enabled");
         tokio::spawn(shared_receive_loop(
             managed_clients.clone(),
@@ -444,7 +445,7 @@ async fn run_internal(
             )
             .await;
             if result.is_err() {
-                shutdown_for_task.store(true, Ordering::SeqCst);
+                shutdown_for_task.request();
             }
             result
         }))
@@ -452,7 +453,7 @@ async fn run_internal(
         None
     };
 
-    if !args.no_reconnect && !shutdown.load(Ordering::Relaxed) {
+    if !args.no_reconnect && !shutdown.is_requested() {
         tokio::spawn(failure_reconnect_loop(
             managed_clients.clone(),
             config.clone(),
@@ -470,26 +471,22 @@ async fn run_internal(
         .await;
     }
 
-    if !args.no_movement && !shutdown.load(Ordering::Relaxed) {
-        movement_workers(managed_clients.clone(), shutdown.clone(), cadence).await;
+    if !args.no_movement && !shutdown.is_requested() {
+        movement_workers(managed_clients.clone(), shutdown.flag().clone(), cadence).await;
     }
-    let scene_stop = Arc::new(Notify::new());
     let scene_task = config.scene_session.as_ref().map(|session| {
         tokio::spawn(crate::scene::run(
             managed_clients.clone(),
             shutdown.clone(),
-            scene_stop.clone(),
             session.clone(),
             Duration::from_millis(args.scene_data_interval_ms),
             args.scene_data_reliable,
         ))
     });
-    let persistence_stop = Arc::new(Notify::new());
     let persistence_task = config.persistence_session.as_ref().map(|session| {
         tokio::spawn(crate::persistence::run(
             managed_clients.clone(),
             shutdown.clone(),
-            persistence_stop.clone(),
             session.clone(),
         ))
     });
@@ -545,7 +542,7 @@ async fn run_internal(
     };
     let mut voice_running = false;
     if let Some(voice_library) = voice_library.take() {
-        if !shutdown.load(Ordering::Relaxed) {
+        if !shutdown.is_requested() {
             info!(
                 "voice simulation enabled: folder={} speaker_percent={} hearing_distance={} frame_duration_ms={} ffmpeg_reencode={}",
                 config.voice_audio_folder,
@@ -564,7 +561,7 @@ async fn run_internal(
             voice_running = true;
         }
     }
-    if !args.no_reconnect && !shutdown.load(Ordering::Relaxed) {
+    if !args.no_reconnect && !shutdown.is_requested() {
         tokio::spawn(random_reconnect_loop(
             managed_clients.clone(),
             config.clone(),
@@ -580,20 +577,20 @@ async fn run_internal(
     let mut console_closed = false;
     let mut quit_batch_size = args.quit_batch_size.max(1);
     let mut quit_batch_delay = Duration::from_millis(args.quit_batch_delay_ms);
-    let duration_deadline = args
-        .duration_secs
-        .map(|duration| time::Instant::now() + Duration::from_secs(duration));
-
-    while !shutdown.load(Ordering::Relaxed) {
-        if duration_deadline
-            .map(|deadline| time::Instant::now() >= deadline)
-            .unwrap_or(false)
-        {
-            shutdown.store(true, Ordering::SeqCst);
-            break;
+    let deadline = async {
+        match args.duration_secs {
+            Some(0) => {}
+            Some(duration) => time::sleep(Duration::from_secs(duration)).await,
+            None => std::future::pending().await,
         }
-
+    };
+    let cancelled = shutdown.cancelled();
+    tokio::pin!(deadline, cancelled);
+    loop {
         tokio::select! {
+            biased;
+            _ = &mut cancelled => break,
+            _ = &mut deadline => break,
             command = commands_rx.recv(), if !console_closed => {
                 match command {
                     Some(ConsoleCommand::EnableVoice) => {
@@ -618,7 +615,7 @@ async fn run_internal(
                                     ));
                                     voice_running = true;
                                 }
-                                Ok(None) if shutdown.load(Ordering::Relaxed) => {},
+                                Ok(None) if shutdown.is_requested() => {},
                                 Ok(None) => warn!("voice command ignored: no usable audio files found"),
                                 Err(err) => warn!("voice command failed: {err:#}"),
                             }
@@ -677,17 +674,14 @@ async fn run_internal(
                             quit_batch_size,
                             quit_batch_delay.as_millis()
                         );
-                        shutdown.store(true, Ordering::SeqCst);
+                        shutdown.request();
                     }
                     None => console_closed = true,
                 }
             }
-            _ = time::sleep(Duration::from_millis(100)) => {}
         }
     }
-    shutdown.store(true, Ordering::SeqCst);
-    scene_stop.notify_one();
-    persistence_stop.notify_one();
+    shutdown.request();
     if let Some(task) = voice_diagnostic_task {
         match task.await {
             Ok(Ok(())) => {}
@@ -804,7 +798,7 @@ mod tests {
         }
 
         for fail in [false, true] {
-            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown = Shutdown::new();
             let signal_task = tokio::spawn(std::future::pending::<()>());
             let maintenance = tokio::spawn(shared_maintenance_loop(
                 Arc::new(Mutex::new(Vec::new())),
@@ -817,7 +811,7 @@ mod tests {
             };
 
             assert_eq!(finish_run(guard, fail).is_err(), fail);
-            assert!(shutdown.load(Ordering::SeqCst));
+            assert!(shutdown.is_requested());
             assert!(signal_task.await.unwrap_err().is_cancelled());
             time::timeout(Duration::from_secs(1), maintenance)
                 .await

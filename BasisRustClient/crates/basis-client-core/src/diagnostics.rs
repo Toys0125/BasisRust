@@ -1,9 +1,10 @@
 use crate::client::BasisClient;
+use crate::shutdown::Shutdown;
 use crate::simulation::CadenceOptions;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -75,13 +76,13 @@ pub(crate) async fn client_avatar_diagnostic_window(
     output_path: PathBuf,
     cadence: CadenceOptions,
     window_duration: Duration,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Shutdown,
 ) -> Result<()> {
-    while !marker_path.exists() {
-        if shutdown.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        time::sleep(Duration::from_millis(10)).await;
+    if !shutdown
+        .wait_for_marker(&marker_path, Duration::from_millis(10))
+        .await
+    {
+        return Ok(());
     }
     let started = time::Instant::now();
     let start = client_avatar_diagnostic_snapshot(&clients).await;
@@ -111,9 +112,9 @@ pub(crate) async fn client_avatar_diagnostic_window(
             socket_ports_path.display()
         )
     })?;
-    let deadline = started + window_duration;
-    while !shutdown.load(Ordering::Relaxed) && time::Instant::now() < deadline {
-        time::sleep_until(deadline.min(time::Instant::now() + Duration::from_millis(50))).await;
+    tokio::select! {
+        _ = shutdown.cancelled() => {}
+        _ = time::sleep_until(started + window_duration) => {}
     }
     let elapsed_ms = started.elapsed().as_millis();
     let end = client_avatar_diagnostic_snapshot(&clients).await;
