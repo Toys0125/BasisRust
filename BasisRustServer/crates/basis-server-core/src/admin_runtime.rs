@@ -779,9 +779,6 @@ async fn handle_library(
 }
 
 #[cfg(test)]
-mod wire_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::{connected_peer, loopback_config, ready_message, test_server};

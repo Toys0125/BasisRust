@@ -1,7 +1,7 @@
 //! Voice subscriptions must not survive their recipient's disconnect.
-use super::super::*;
 use super::traffic::{expected_voice_downlink, voice_payload, voice_recipients, RecipientMode};
 use super::transport::WirePeer;
+use basis_protocol::channels;
 use std::time::Duration;
 
 async fn wait_state(predicate: impl Fn() -> bool) {

@@ -25,6 +25,10 @@ mod scene_relay;
 #[cfg(test)]
 mod test_support;
 mod upload_budget;
+#[cfg(test)]
+mod week_sim;
+#[cfg(test)]
+mod wire_tests;
 
 pub use avatar_sync::BsrProfilerSnapshot;
 #[cfg(any(feature = "benchmark-validation", test))]
