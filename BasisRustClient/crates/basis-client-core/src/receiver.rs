@@ -154,7 +154,7 @@ pub(crate) fn shared_receiver_send_pong(
     packet[0] = PacketProperty::Pong as u8 | (first_byte & 0x60);
     packet[1..3].copy_from_slice(&sequence.to_le_bytes());
     packet[3..11].copy_from_slice(&dotnet_utc_ticks().to_le_bytes());
-    let packet = match client.seal_connected(&packet) {
+    let packet = match client.auth.seal_connected(&packet) {
         Ok(Some(sealed)) => sealed,
         Ok(None) => packet.to_vec(),
         Err(error) => {
@@ -183,7 +183,7 @@ pub(crate) fn shared_receiver_send_mtu_ok(client: &BasisClient, fd: RawFd, packe
         return;
     }
     packet[0] = (packet[0] & 0xe0) | PacketProperty::MtuOk as u8;
-    let packet = match client.seal_connected(packet) {
+    let packet = match client.auth.seal_connected(packet) {
         Ok(Some(sealed)) => sealed,
         Ok(None) => packet.to_vec(),
         Err(error) => {

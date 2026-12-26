@@ -1035,7 +1035,7 @@ mod tests {
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         for (stage, successful_sends) in [("spawn", 0), ("chunk", 1)] {
             let client = crate::tests::test_client(0, server.local_addr().unwrap()).await;
-            *client.sealed_outbound.lock().unwrap() =
+            *client.auth.sealed_outbound.lock().unwrap() =
                 Some(([7; 32], i64::MAX as u64 - successful_sends));
             let session = session(4, 1, Path::new(""));
             let result = time::timeout(

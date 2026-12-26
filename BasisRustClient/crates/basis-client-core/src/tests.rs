@@ -143,7 +143,7 @@ async fn movement_waits_for_post_login_metadata_in_both_scheduling_modes() {
             // Identity authentication is optional; metadata admits both kinds of server.
             let key = [9u8; 32];
             if authenticated {
-                *client.sealed_outbound.lock().unwrap() = Some((key, 0));
+                *client.auth.sealed_outbound.lock().unwrap() = Some((key, 0));
             }
             *client.metadata_state() = Some(ServerAvatarMetadata {
                 sync_interval_ms: 20,
@@ -697,16 +697,7 @@ async fn test_client_with_voice_diagnostics(
         voice_diagnostics: enable_voice_diagnostics.then(|| {
             crate::voice_diagnostics::VoiceDiagnostics::new(index, Arc::new(AtomicBool::new(true)))
         }),
-        identity: Identity::random(),
-        connection_secret: [13u8; 32],
-        connection_public: x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(
-            [13u8; 32],
-        ))
-        .to_bytes(),
-        connection_payload_hash: StdMutex::new([0; 32]),
-        sealed_outbound: StdMutex::new(None),
-        protocol_version: AtomicU16::new(SERVER_VERSION),
-        legacy_retry_payload: StdMutex::new(None),
+        auth: crate::auth::AuthSession::new(x25519_dalek::StaticSecret::from([13u8; 32])),
     })
 }
 
@@ -714,9 +705,11 @@ async fn test_client_with_voice_diagnostics(
 async fn client_debug_redacts_connection_secrets() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = test_client(7, server.local_addr().unwrap()).await;
-    *client.sealed_outbound.lock().unwrap() = Some(([237; 32], 19));
-    *client.legacy_retry_payload.lock().unwrap() = Some(vec![251; 40]);
+    *client.auth.sealed_outbound.lock().unwrap() = Some(([237; 32], 19));
+    *client.auth.legacy_retry_payload.lock().unwrap() = Some(vec![251; 40]);
+    let _held = client.auth.sealed_outbound.lock().unwrap();
     for debug in [format!("{client:?}"), format!("{client:#?}")] {
+        assert!(debug.contains("identity: \"<redacted>\""));
         assert!(debug.contains("index: 7"));
         assert!(debug.contains("connection_secret: \"<redacted>\""));
         assert!(debug.contains("sealed_outbound: \"<redacted>\""));
@@ -735,23 +728,38 @@ async fn duplicate_start_preserves_active_connection_state() {
     for version in [SERVER_VERSION, LEGACY_SERVER_VERSION] {
         let client = test_client(0, server.local_addr().unwrap()).await;
         let key = [9; 32];
-        *client.connection_payload_hash.lock().unwrap() = [71; 32];
-        *client.sealed_outbound.lock().unwrap() = Some((key, 19));
-        client.protocol_version.store(version, Ordering::Release);
-        *client.legacy_retry_payload.lock().unwrap() = Some(vec![42]);
+        *client.auth.connection_payload_hash.lock().unwrap() = [71; 32];
+        *client.auth.sealed_outbound.lock().unwrap() = Some((key, 19));
+        client
+            .auth
+            .protocol_version
+            .store(version, Ordering::Release);
+        *client.auth.legacy_retry_payload.lock().unwrap() = Some(vec![42]);
         let error = client
             .start_client(&config, &ready, true)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("Call Shutdown First!"));
-        assert_eq!(*client.connection_payload_hash.lock().unwrap(), [71; 32]);
-        assert_eq!(*client.sealed_outbound.lock().unwrap(), Some((key, 19)));
-        assert_eq!(client.protocol_version.load(Ordering::Acquire), version);
-        assert_eq!(*client.legacy_retry_payload.lock().unwrap(), Some(vec![42]));
+        assert_eq!(
+            *client.auth.connection_payload_hash.lock().unwrap(),
+            [71; 32]
+        );
+        assert_eq!(
+            *client.auth.sealed_outbound.lock().unwrap(),
+            Some((key, 19))
+        );
+        assert_eq!(
+            client.auth.protocol_version.load(Ordering::Acquire),
+            version
+        );
+        assert_eq!(
+            *client.auth.legacy_retry_payload.lock().unwrap(),
+            Some(vec![42])
+        );
         assert!(client.connected.load(Ordering::Acquire));
         assert!(client.in_use.load(Ordering::Acquire));
         let packet = [PacketProperty::Ping as u8, 0, 0];
-        let sealed = client.seal_connected(&packet).unwrap().unwrap();
+        let sealed = client.auth.seal_connected(&packet).unwrap().unwrap();
         assert_eq!(
             u64::from_le_bytes(sealed[sealed.len() - 8..].try_into().unwrap()),
             20
@@ -1159,11 +1167,11 @@ async fn v56_client_retries_v55_only_on_matching_structured_version_rejection() 
     client.connected.store(false, Ordering::Release);
     let config = Config::default();
     let ready = ready_message(&config, [0.0; 3]).unwrap();
-    *client.legacy_retry_payload.lock().unwrap() = Some(
+    *client.auth.legacy_retry_payload.lock().unwrap() = Some(
         build_connection_payload_for_version(
             &config,
             &ready,
-            &client.connection_public,
+            &client.auth.connection_public,
             LEGACY_SERVER_VERSION,
         )
         .unwrap(),
@@ -1176,9 +1184,9 @@ async fn v56_client_retries_v55_only_on_matching_structured_version_rejection() 
     );
     assert!(is_v55_version_rejection(&rejection[9..]));
     client.handle_packet(&rejection).await.unwrap();
-    assert_eq!(client.protocol_version.load(Ordering::Acquire), 55);
+    assert_eq!(client.auth.protocol_version.load(Ordering::Acquire), 55);
     assert!(client.in_use.load(Ordering::Acquire));
-    assert!(client.legacy_retry_payload.lock().unwrap().is_none());
+    assert!(client.auth.legacy_retry_payload.lock().unwrap().is_none());
     let mut buffer = [0; 4096];
     let length = time::timeout(Duration::from_secs(1), server.recv(&mut buffer))
         .await
@@ -1237,7 +1245,7 @@ async fn v55_fallback_rejects_unrelated_or_malformed_reasons() {
     let invalid = version_rejection(55, 56, channels::REJECT_KIND_PASSWORD_REJECTED, 0);
     client.handle_packet(&invalid).await.unwrap();
     assert_eq!(
-        client.protocol_version.load(Ordering::Acquire),
+        client.auth.protocol_version.load(Ordering::Acquire),
         SERVER_VERSION
     );
     assert!(!client.in_use.load(Ordering::Acquire));
@@ -1248,6 +1256,7 @@ async fn v55_did_challenge_uses_plaintext_nonce_signature() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = test_client(0, server.local_addr().unwrap()).await;
     client
+        .auth
         .protocol_version
         .store(LEGACY_SERVER_VERSION, Ordering::Release);
     let challenge = [21u8; 32];
@@ -1275,9 +1284,9 @@ async fn v55_did_challenge_uses_plaintext_nonce_signature() {
     let response = basis_protocol::did::DidResponse::deserialize(&mut reader).unwrap();
     assert_eq!(reader.remaining(), 0);
     response
-        .verify(&challenge, &client.identity.verifying_key)
+        .verify(&challenge, &client.auth.identity.verifying_key)
         .unwrap();
-    assert!(client.sealed_outbound.lock().unwrap().is_none());
+    assert!(client.auth.sealed_outbound.lock().unwrap().is_none());
 }
 
 fn open_client_datagram(key: &[u8; 32], packet: &[u8]) -> Vec<u8> {
@@ -1320,7 +1329,7 @@ async fn repeated_v56_challenges_cannot_restart_the_encryption_counter() {
         .await
         .unwrap()
         .unwrap();
-    let (key, first_counter) = client.sealed_outbound.lock().unwrap().unwrap();
+    let (key, first_counter) = client.auth.sealed_outbound.lock().unwrap().unwrap();
     assert_eq!(first_counter, 1);
     let response = open_client_datagram(&key, &packet[..len]);
     assert_eq!(response[3], channel);
@@ -1337,7 +1346,7 @@ async fn repeated_v56_challenges_cannot_restart_the_encryption_counter() {
         .await
         .unwrap();
     assert_eq!(
-        *client.sealed_outbound.lock().unwrap(),
+        *client.auth.sealed_outbound.lock().unwrap(),
         Some((key, first_counter))
     );
     assert_eq!(client.pending_reliable.lock().await.len(), pending);
@@ -1363,7 +1372,7 @@ async fn repeated_v56_challenges_cannot_restart_the_encryption_counter() {
 async fn exhausted_encryption_counter_does_not_fall_back_to_plaintext() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = test_client(0, server.local_addr().unwrap()).await;
-    *client.sealed_outbound.lock().unwrap() = Some(([9; 32], i64::MAX as u64));
+    *client.auth.sealed_outbound.lock().unwrap() = Some(([9; 32], i64::MAX as u64));
     assert!(client
         .send_connected(&[PacketProperty::Ping as u8, 0, 0])
         .await
@@ -2882,7 +2891,7 @@ async fn post_login_control_replies_share_the_encrypted_counter_stream() {
     let mut client = test_client(1, server.local_addr().unwrap()).await;
     Arc::get_mut(&mut client).unwrap().connection_number = 2;
     let key = [9u8; 32];
-    *client.sealed_outbound.lock().unwrap() = Some((key, 7));
+    *client.auth.sealed_outbound.lock().unwrap() = Some((key, 7));
     let probe = mtu_probe_fixture(1392, 2);
     let expected = mtu_probe_reply(&probe, 2).unwrap();
     let mut received = [0u8; 2048];

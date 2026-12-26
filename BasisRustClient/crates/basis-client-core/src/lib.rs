@@ -1,6 +1,7 @@
 //! Headless Basis client connection, simulation, and population runtime.
 //! Wire definitions and codecs are shared with the server's protocol and transport crates.
 
+mod auth;
 mod avatar;
 mod client;
 mod config;
