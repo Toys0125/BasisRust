@@ -183,14 +183,22 @@ pub struct GpuDistanceMetrics {
     pub max_worker_micros: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+/// Worker counters shared by extended.avatarTiming and bsr.load.
+#[derive(Debug, Clone, Copy, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct AvatarTimingMetrics {
+pub struct SendWorkerMetrics {
     pub send_workers: usize,
     pub send_worker_cap: usize,
     pub send_budget_percent: i32,
     pub send_duty: f64,
     pub pairs_per_worker_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AvatarTimingMetrics {
+    #[serde(flatten)]
+    pub send: SendWorkerMetrics,
     pub process_cpu_fraction: f64,
     pub available_cores: usize,
     pub ticks: u64,
@@ -275,11 +283,8 @@ pub struct BsrLoadMetrics {
     pub shed_tier: u64,
     pub shed_tier_name: String,
     pub slice_count: usize,
-    pub send_workers: usize,
-    pub send_worker_cap: usize,
-    pub send_budget_percent: i32,
-    pub send_duty: f64,
-    pub pairs_per_worker_ms: f64,
+    #[serde(flatten)]
+    pub send: SendWorkerMetrics,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -625,11 +630,13 @@ mod tests {
         metrics.avatar_sync.pending_replacements = 7;
         metrics.avatar_sync.pending_buffered = 17;
         metrics.avatar_timing.tick_period_ms = 12;
-        metrics.avatar_timing.send_workers = 2;
-        metrics.avatar_timing.send_worker_cap = 4;
-        metrics.avatar_timing.send_budget_percent = 60;
-        metrics.avatar_timing.send_duty = 0.8;
-        metrics.avatar_timing.pairs_per_worker_ms = 4321.0;
+        metrics.avatar_timing.send = SendWorkerMetrics {
+            send_workers: 2,
+            send_worker_cap: 4,
+            send_budget_percent: 60,
+            send_duty: 0.8,
+            pairs_per_worker_ms: 4321.0,
+        };
         metrics.avatar_timing.available_cores = 6;
         metrics.avatar_timing.process_cpu_fraction = 0.25;
         let json = serde_json::to_value(metrics).unwrap();

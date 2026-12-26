@@ -1,8 +1,11 @@
-use anyhow::{Context, Result};
+mod source;
+
+use anyhow::{ensure, Context, Result};
 use clap::Parser;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -19,11 +22,11 @@ struct Args {
     #[arg(long)]
     branch: Option<String>,
 
-    /// Alternative Rust repo URL
-    #[arg(long)]
+    /// Check the default branch of an alternative Rust repository
+    #[arg(long, conflicts_with = "rust_source")]
     rust_repo: Option<String>,
 
-    /// Path to local Rust source (default: detected from git)
+    /// Path to the Rust repository or server workspace (default: discover from cwd)
     #[arg(long)]
     rust_source: Option<PathBuf>,
 }
@@ -34,194 +37,55 @@ struct Finding {
     message: String,
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     let args = Args::parse();
-
-    // Detect branch
-    let branch = match args.branch {
-        Some(b) => b,
-        None => detect_branch(&args.repo)?,
+    let csharp = source::checkout(
+        &args.repo,
+        args.branch.as_deref(),
+        &[
+            "/Basis Server/BasisNetworkCore/Protocol/",
+            "/Basis Server/BasisNetworkCore/Configuration/",
+            "/Basis Server/BasisNetworkServer/Security/",
+        ],
+    )?;
+    let rust_repo = args
+        .rust_repo
+        .as_deref()
+        .map(|repo| {
+            source::checkout(
+                repo,
+                None,
+                &[
+                    "/crates/basis-protocol/src/",
+                    "/BasisRustServer/crates/basis-protocol/src/",
+                ],
+            )
+        })
+        .transpose()?;
+    let rust_source = if let Some(repo) = &rust_repo {
+        source::workspace(repo.path())?
+    } else if let Some(path) = &args.rust_source {
+        source::workspace(path)?
+    } else {
+        source::detect_workspace()?
     };
 
-    println!("Source: {} (branch: {})", args.repo, branch);
-
-    // Clone the branch to temp directory
-    let temp_dir = clone_branch(&args.repo, &branch)?;
-
-    // Determine Rust source path
-    let rust_source = match args.rust_source {
-        Some(path) => path,
-        None => detect_rust_source()?,
-    };
-
-    // Run checks on the cloned branch
     let mut findings = Vec::new();
-    check_version(&temp_dir, &rust_source, &mut findings)?;
-    check_channels(&temp_dir, &rust_source, &mut findings)?;
-    check_permission_nodes(&temp_dir, &rust_source, &mut findings)?;
-    check_config_fields(&temp_dir, &rust_source, &mut findings)?;
+    check_version(csharp.path(), &rust_source, &mut findings)?;
+    check_channels(csharp.path(), &rust_source, &mut findings)?;
+    check_permission_nodes(csharp.path(), &rust_source, &mut findings)?;
+    check_config_fields(csharp.path(), &rust_source, &mut findings)?;
 
     if findings.is_empty() {
         println!("PASS: no drift detected for checked constants.");
+        Ok(ExitCode::SUCCESS)
     } else {
         println!("FAIL: drift detected.");
         for finding in &findings {
             println!("[{}] {}", finding.severity, finding.message);
         }
+        Ok(ExitCode::FAILURE)
     }
-
-    Ok(())
-}
-
-/// Detect the default branch from the repo by checking for common branch names
-fn detect_branch(repo_url: &str) -> Result<String> {
-    // Check for common default branch names in order of preference
-    let output = std::process::Command::new("git")
-        .arg("ls-remote")
-        .arg("--heads")
-        .arg(repo_url)
-        .arg("refs/heads/main")
-        .output()
-        .context("running git ls-remote")?;
-
-    if !output.stdout.is_empty() {
-        return Ok("main".to_string());
-    }
-
-    // Check for master branch
-    let output = std::process::Command::new("git")
-        .arg("ls-remote")
-        .arg("--heads")
-        .arg(repo_url)
-        .arg("refs/heads/master")
-        .output()
-        .context("running git ls-remote")?;
-
-    if !output.stdout.is_empty() {
-        return Ok("master".to_string());
-    }
-
-    // Check for developer branch (used by Basis repo)
-    let output = std::process::Command::new("git")
-        .arg("ls-remote")
-        .arg("--heads")
-        .arg(repo_url)
-        .arg("refs/heads/developer")
-        .output()
-        .context("running git ls-remote")?;
-
-    if !output.stdout.is_empty() {
-        return Ok("developer".to_string());
-    }
-
-    // Return first branch found
-    let output = std::process::Command::new("git")
-        .arg("ls-remote")
-        .arg("--heads")
-        .arg(repo_url)
-        .output()
-        .context("running git ls-remote")?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        if let Some(ref_path) = line.split('\t').next() {
-            let ref_path = ref_path.trim();
-            if ref_path.contains("refs/heads/") && !ref_path.contains("/") {
-                return Ok(ref_path
-                    .strip_prefix("refs/heads/")
-                    .unwrap_or(ref_path)
-                    .to_string());
-            }
-        }
-    }
-
-    Ok("main".to_string())
-}
-
-/// Clone a specific branch from the repo to a temp directory
-fn clone_branch(repo_url: &str, branch: &str) -> Result<PathBuf> {
-    let temp_dir = std::env::temp_dir().join("basis-sync");
-    let local_repo = PathBuf::from(repo_url);
-    let local_commit = if local_repo.exists() {
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&local_repo)
-            .arg("rev-parse")
-            .arg(branch)
-            .output()
-            .context("resolving requested local source ref")?;
-        if !output.status.success() {
-            return Err(anyhow::anyhow!(
-                "Failed to resolve local source ref: {branch}"
-            ));
-        }
-        Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    } else {
-        None
-    };
-    // Remove existing directory if it exists
-    if temp_dir.exists() {
-        std::fs::remove_dir_all(&temp_dir)?;
-    }
-    std::fs::create_dir_all(&temp_dir)?;
-
-    let output = std::process::Command::new("git")
-        .arg("clone")
-        .arg("--no-checkout")
-        .arg(repo_url)
-        .arg(&temp_dir)
-        .output()
-        .context("running git clone")?;
-
-    if !output.status.success() {
-        return Err(anyhow::anyhow!("Failed to clone repository"));
-    }
-    let checkout_target = if let Some(commit) = local_commit {
-        let fetch = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&temp_dir)
-            .arg("fetch")
-            .arg(repo_url)
-            .arg(&commit)
-            .output()
-            .context("fetching exact local source commit")?;
-        if !fetch.status.success() {
-            return Err(anyhow::anyhow!(
-                "Failed to fetch exact local source commit: {commit}"
-            ));
-        }
-        "FETCH_HEAD".to_string()
-    } else {
-        branch.to_string()
-    };
-    let checkout = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&temp_dir)
-        .arg("checkout")
-        .arg("--detach")
-        .arg(&checkout_target)
-        .output()
-        .context("checking out requested source ref")?;
-    if !checkout.status.success() {
-        return Err(anyhow::anyhow!("Failed to check out source ref: {branch}"));
-    }
-    Ok(temp_dir)
-}
-
-/// Detect Rust source path from current directory by searching for Cargo.toml
-fn detect_rust_source() -> Result<PathBuf> {
-    let mut current = std::env::current_dir()?;
-    loop {
-        if current.join("Cargo.toml").exists() {
-            return Ok(current);
-        }
-        if let Some(parent) = current.parent() {
-            current = parent.to_path_buf();
-        } else {
-            break;
-        }
-    }
-    Ok(std::env::current_dir()?)
 }
 
 fn check_version(temp_dir: &Path, rust_source: &Path, findings: &mut Vec<Finding>) -> Result<()> {
@@ -242,12 +106,9 @@ fn check_version(temp_dir: &Path, rust_source: &Path, findings: &mut Vec<Finding
     )
     .context("reading Rust version.rs")?;
 
-    let csharp_version = extract_after(&csharp, "ServerVersion =")
-        .and_then(first_number)
-        .unwrap_or_default();
-    let rust_version = extract_after(&rust, "SERVER_VERSION: u16 =")
-        .and_then(first_number)
-        .unwrap_or_default();
+    let csharp_version = version(&csharp, "ServerVersion").context("reading C# ServerVersion")?;
+    let rust_version =
+        version(&rust, "SERVER_VERSION: u16").context("reading Rust SERVER_VERSION")?;
 
     if csharp_version != rust_version {
         findings.push(Finding {
@@ -277,6 +138,10 @@ fn check_channels(temp_dir: &Path, rust_source: &Path, findings: &mut Vec<Findin
     .context("reading Rust channels.rs")?;
 
     let csharp_consts = extract_csharp_byte_consts(&csharp);
+    ensure!(
+        !csharp_consts.is_empty(),
+        "no C# byte constants found in BasisNetworkCommons.cs"
+    );
     let rust_consts = extract_rust_u8_consts(&rust);
     for (name, value) in csharp_consts {
         let rust_name = csharp_name_to_rust(&name);
@@ -304,14 +169,26 @@ fn check_permission_nodes(
     rust_source: &Path,
     findings: &mut Vec<Finding>,
 ) -> Result<()> {
-    let csharp = fs::read_to_string(
-        temp_dir
-            .join("Basis Server")
-            .join("BasisNetworkServer")
-            .join("Security")
-            .join("PermissionManager.cs"),
-    )
-    .context("reading PermissionManager.cs from cloned branch")?;
+    // BasisVR a7bef0d507 keeps node literals in PermNodes. Also check the older manager layout.
+    let mut nodes = BTreeSet::new();
+    for file in [
+        "BasisNetworkCore/Protocol/PermNodes.cs",
+        "BasisNetworkServer/Security/PermissionManager.cs",
+    ] {
+        let path = temp_dir.join("Basis Server").join(file);
+        if path.try_exists()? {
+            let csharp = fs::read_to_string(&path).with_context(|| format!("reading {file}"))?;
+            nodes.extend(
+                extract_csharp_string_consts(&csharp)
+                    .into_iter()
+                    .filter(|value| value.starts_with("basis.")),
+            );
+        }
+    }
+    ensure!(
+        !nodes.is_empty(),
+        "no C# permission nodes found in PermNodes.cs or PermissionManager.cs"
+    );
     let rust = fs::read_to_string(
         rust_source
             .join("crates")
@@ -321,8 +198,8 @@ fn check_permission_nodes(
     )
     .context("reading Rust permissions.rs")?;
 
-    for value in extract_csharp_string_consts(&csharp) {
-        if value.starts_with("basis.") && !rust.contains(&value) {
+    for value in nodes {
+        if !rust.contains(&format!("\"{value}\"")) {
             findings.push(Finding {
                 severity: "ERROR",
                 message: format!("missing permission node in Rust: {value}"),
@@ -348,15 +225,26 @@ fn check_config_fields(
     let rust = fs::read_to_string(
         rust_source
             .join("crates")
-            .join("basis-protocol")
+            .join("basis-server-config")
             .join("src")
-            .join("config.rs"),
+            .join("lib.rs"),
     )
-    .context("reading Rust config.rs")?;
+    .context("reading Rust server configuration")?;
 
-    for field in extract_public_config_fields(&csharp) {
+    let fields = extract_public_config_fields(&csharp);
+    ensure!(
+        !fields.is_empty(),
+        "no C# fields found in BasisServerConfiguration.cs"
+    );
+    // Accept both struct fields and field declarations inside the config macro.
+    let rust_fields: HashSet<_> = rust
+        .lines()
+        .filter_map(|line| line.trim_start().split_once(':'))
+        .map(|(name, _)| name.strip_prefix("pub ").unwrap_or(name).trim_end())
+        .collect();
+    for field in fields {
         let snake = csharp_config_field_to_rust(&field);
-        if !rust.contains(&format!("pub {snake}:")) {
+        if !rust_fields.contains(snake.as_str()) {
             findings.push(Finding {
                 severity: "WARN",
                 message: format!("C# config field `{field}` may be missing in Rust as `{snake}`"),
@@ -365,8 +253,6 @@ fn check_config_fields(
     }
     Ok(())
 }
-
-// Helper functions remain the same as the original implementation
 
 fn csharp_config_field_to_rust(field: &str) -> String {
     match field {
@@ -382,17 +268,18 @@ fn csharp_config_field_to_rust(field: &str) -> String {
     }
 }
 
-fn extract_after<'a>(text: &'a str, needle: &str) -> Option<&'a str> {
-    text.split_once(needle).map(|(_, tail)| tail)
-}
-
-fn first_number(text: &str) -> Option<u16> {
-    let digits: String = text
-        .chars()
-        .skip_while(|c| !c.is_ascii_digit())
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse().ok()
+fn version(text: &str, name: &str) -> Option<u16> {
+    text.lines().find_map(|line| {
+        let (decl, value) = line
+            .split_once("//")
+            .map_or(line, |(code, _)| code)
+            .split_once('=')?;
+        let prefix = decl.trim_end().strip_suffix(name)?;
+        if !prefix.is_empty() && !prefix.ends_with(char::is_whitespace) {
+            return None;
+        }
+        value.trim().trim_end_matches(';').trim().parse().ok()
+    })
 }
 
 fn parse_u8_literal(value: &str) -> Option<u8> {
@@ -410,11 +297,11 @@ fn parse_u8_literal(value: &str) -> Option<u8> {
 fn extract_csharp_byte_consts(text: &str) -> BTreeMap<String, u8> {
     let mut out = BTreeMap::new();
     for line in text.lines() {
-        let line = line.trim();
-        if !line.starts_with("public const byte ") {
+        let line = line.split("//").next().unwrap_or_default().trim();
+        let Some(rest) = line.strip_prefix("public const byte ") else {
             continue;
-        }
-        if let Some((name, value)) = line["public const byte ".len()..].split_once('=') {
+        };
+        if let Some((name, value)) = rest.split_once('=') {
             if let Some(value) = parse_u8_literal(value) {
                 out.insert(name.trim().to_string(), value);
             }
@@ -426,7 +313,7 @@ fn extract_csharp_byte_consts(text: &str) -> BTreeMap<String, u8> {
 fn extract_rust_u8_consts(text: &str) -> BTreeMap<String, u8> {
     let mut out = BTreeMap::new();
     for line in text.lines() {
-        let line = line.trim();
+        let line = line.split("//").next().unwrap_or_default().trim();
         let Some(rest) = line.strip_prefix("pub const ") else {
             continue;
         };
@@ -449,11 +336,11 @@ fn extract_rust_u8_consts(text: &str) -> BTreeMap<String, u8> {
 fn extract_csharp_string_consts(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
-        if !line.starts_with("public const string ") {
+        let line = line.split("//").next().unwrap_or_default().trim();
+        let Some(rest) = line.strip_prefix("public const string ") else {
             continue;
-        }
-        if let Some((_name, value)) = line["public const string ".len()..].split_once('=') {
+        };
+        if let Some((_name, value)) = rest.split_once('=') {
             let value = value.trim().trim_end_matches(';').trim().trim_matches('"');
             out.push(value.to_string());
         }
@@ -464,7 +351,8 @@ fn extract_csharp_string_consts(text: &str) -> Vec<String> {
 fn extract_public_config_fields(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
+        // Ignore calls in field initializers (e.g. ServerUUID = Guid.NewGuid().ToString(...)).
+        let line = line.split(['=', '/']).next().unwrap_or_default().trim();
         if !line.starts_with("public ")
             || line.starts_with("public const ")
             || line.contains('(')
@@ -472,10 +360,7 @@ fn extract_public_config_fields(text: &str) -> Vec<String> {
         {
             continue;
         }
-        let Some(before_equals) = line.split('=').next() else {
-            continue;
-        };
-        let parts: Vec<_> = before_equals.split_whitespace().collect();
+        let parts: Vec<_> = line.split_whitespace().collect();
         if parts.len() >= 3 {
             out.push(parts[2].trim_end_matches(';').to_string());
         }
@@ -501,6 +386,7 @@ fn csharp_name_to_rust(name: &str) -> String {
     }
     let name = name.strip_suffix("Channel").unwrap_or(name);
     match name {
+        "AnnounceVoice" => "SHOUT_VOICE".to_string(),
         "metaData" => "META_DATA".to_string(),
         "netIDAssign" => "NET_ID_ASSIGN".to_string(),
         "NetIDAssigns" => "NET_ID_ASSIGNS".to_string(),
@@ -512,6 +398,7 @@ fn pascal_to_snake(name: &str) -> String {
     let normalized = name
         .replace("IPv", "Ipv")
         .replace("PIP", "Pip")
+        .replace("UUID", "Uuid")
         .replace("ID", "Id");
     let mut out = String::new();
     let chars: Vec<_> = normalized.chars().collect();
