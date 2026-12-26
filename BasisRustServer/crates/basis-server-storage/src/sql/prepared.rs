@@ -68,10 +68,11 @@ pub(super) struct LegacySql {
 impl PreparedSql {
     pub(super) fn new(TableName(table): TableName<'_>, backend: SqlBackend) -> Self {
         let usage = usage_table(table);
-        let (lock, length) = match backend {
-            SqlBackend::PostgreSql => (" FOR UPDATE", "octet_length"),
-            SqlBackend::Sqlite => ("", "length"),
+        let lock = match backend {
+            SqlBackend::PostgreSql => " FOR UPDATE",
+            SqlBackend::Sqlite => "",
         };
+        let total = payload_sum(table, backend);
         // Both SQLx drivers support the numbered $N bind syntax.
         let select = statement(format!("SELECT payload FROM {table} WHERE owner=$1"));
         let select_for_write = match backend {
@@ -95,7 +96,7 @@ impl PreparedSql {
             )),
             lock_table: statement(format!("LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE")),
             recount: statement(format!(
-                "UPDATE {usage} SET used=(SELECT COALESCE(SUM({length}(payload)),0) FROM {table}) WHERE id=1"
+                "UPDATE {usage} SET used=({total}) WHERE id=1"
             )),
             cleanup_page: statement(format!(
                 "SELECT owner,payload FROM {table} WHERE owner>$1 ORDER BY owner LIMIT 128"
@@ -105,6 +106,15 @@ impl PreparedSql {
             )),
             usage_table: usage,
         }
+    }
+
+    pub(super) fn sqlite_usage_is_current(&self) -> SqlStr {
+        let usage = &self.usage_table;
+        let total = payload_sum(&self.table, self.backend);
+        statement(format!(
+            "SELECT EXISTS (SELECT 1 FROM {usage} WHERE id=1 \
+             AND cleanup_version >= {CLEANUP_SCHEMA_VERSION} AND used=({total}))"
+        ))
     }
 
     pub(super) fn schema(&self) -> SchemaSql {
@@ -200,6 +210,14 @@ impl PreparedSql {
             ledger,
         }
     }
+}
+
+fn payload_sum(table: &str, backend: SqlBackend) -> String {
+    let length = match backend {
+        SqlBackend::PostgreSql => "octet_length",
+        SqlBackend::Sqlite => "length",
+    };
+    format!("SELECT COALESCE(SUM({length}(payload)),0) FROM {table}")
 }
 
 pub(super) fn usage_table(table: &str) -> String {

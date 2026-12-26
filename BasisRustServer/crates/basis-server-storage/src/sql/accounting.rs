@@ -23,6 +23,10 @@ where
             pool,
             sql: PreparedSql::new(table, DB::BACKEND),
         };
+        if DB::BACKEND == SqlBackend::Sqlite && store.sqlite_accounting_current().await? {
+            return Ok(store);
+        }
+
         let schema = store.sql.schema();
         let mut tx = DB::begin(&store, Access::Maintenance).await?;
         sqlx::query(schema.create_players).execute(&mut *tx).await?;
@@ -57,6 +61,32 @@ where
             .await
             .context("accounting initialization commit outcome is unknown")?;
         Ok(store)
+    }
+
+    /// Validate the schema and byte count in one read snapshot. On a clean
+    /// restart there is no reason to contend with a writer. Drop this snapshot
+    /// before starting maintenance, which rechecks everything under its lock.
+    async fn sqlite_accounting_current(&self) -> Result<bool>
+    where
+        (bool,): for<'r> FromRow<'r, DB::Row>,
+    {
+        let mut tx = self.pool.begin().await?;
+        let ready: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info($1) WHERE name='cleanup_version') \
+             AND (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' \
+                  AND tbl_name=$2 COLLATE NOCASE \
+                  AND name IN ($1||'_insert', $1||'_update', $1||'_delete'))=3",
+        )
+        .bind(self.sql.usage_table.as_str())
+        .bind(self.sql.table.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        let current = ready
+            && sqlx::query_scalar(self.sql.sqlite_usage_is_current())
+                .fetch_one(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        Ok(current)
     }
 
     pub(super) async fn repair(&self) -> Result<u64> {

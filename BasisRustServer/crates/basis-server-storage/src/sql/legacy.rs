@@ -384,6 +384,19 @@ mod tests {
             .unwrap();
         assert_eq!(report.previously_imported, 1);
         assert_eq!((report.empty, report.preserved, report.imported), (0, 0, 0));
+        // Exercise the actual startup path as well. A current schema and an
+        // exact counter should not require a separate accounting write lock.
+        let (restarted, _) = SqlPlayerStorage::connect("", Some(&db), "BASIS_STORAGE")
+            .await
+            .unwrap();
+        assert_eq!(restarted.legacy_import_report().previously_imported, 1);
+        assert_eq!(
+            restarted
+                .execute(OWNER, request(StorageOp::Get, vec![]), 16384, 0)
+                .await
+                .value,
+            [0, 1, 255]
+        );
         writer.rollback().await.unwrap();
         reader.close().await;
     }

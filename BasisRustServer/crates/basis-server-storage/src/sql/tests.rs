@@ -324,6 +324,60 @@ async fn sqlite_empty_cleanup_is_versioned_and_admin_repair_is_repeatable() {
 }
 
 #[tokio::test]
+async fn sqlite_restart_restores_missing_triggers_and_counter_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing-accounting.db");
+    let table = "basis_storage";
+    let (storage, _) = SqlPlayerStorage::connect("", Some(&path), table)
+        .await
+        .unwrap();
+    let Store::Sqlite(store) = &storage.state.store else {
+        unreachable!()
+    };
+    assert_eq!(
+        storage
+            .execute("alice", req(StorageOp::Set, vec![7]), 1024, 0)
+            .await
+            .status,
+        StorageStatus::Ok
+    );
+    let (before, _, _) = sqlite_usage(&storage).await;
+    // A matching counter alone cannot establish that future writes will be accounted for.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {}_update",
+        store.sql.usage_table
+    )))
+    .execute(&store.pool)
+    .await
+    .unwrap();
+    let (restarted, _) = SqlPlayerStorage::connect("", Some(&path), table)
+        .await
+        .unwrap();
+    assert_eq!(
+        restarted
+            .execute("alice", req(StorageOp::Set, vec![7; 64]), 1024, 0)
+            .await
+            .status,
+        StorageStatus::Ok
+    );
+    let (used, actual, records) = sqlite_usage(&restarted).await;
+    assert!(used > before);
+    assert_eq!((used, records), (actual, 1));
+
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM {} WHERE id=1",
+        store.sql.usage_table
+    )))
+    .execute(&store.pool)
+    .await
+    .unwrap();
+    let (recovered, _) = SqlPlayerStorage::connect("", Some(&path), table)
+        .await
+        .unwrap();
+    assert_eq!(sqlite_usage(&recovered).await, (actual, actual, 1));
+}
+
+#[tokio::test]
 async fn sqlite_upgrades_old_accounting_and_cleans_multiple_pages_without_data_loss() {
     // Reproduce a pre-cleanup schema with a stale zero counter. Recounting
     // must precede any trigger-driven deletes.
