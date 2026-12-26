@@ -1,11 +1,12 @@
 //! Benchmark-only Basis static-image share/replay workload.
 use crate::client::BasisClient;
+use crate::population::ManagedClients;
 use crate::shutdown::Shutdown;
 use anyhow::{bail, Context, Result};
 use basis_protocol::{
     channels,
     io::NetWriter,
-    messages::{BasisSerialize, SceneDataMessage},
+    messages::{BasisSerialize, NetIdMessage, SceneDataMessage},
 };
 use serde::Serialize;
 use std::{
@@ -16,10 +17,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::{
-    sync::{Mutex as AsyncMutex, Notify},
-    time,
-};
+use tokio::{sync::Notify, time};
 
 pub const IMAGE_MANAGER_IDENTIFIER: &str = "BasisImagePickupManager";
 const CHUNK_BYTES: usize = 16 * 1024;
@@ -249,7 +247,51 @@ impl ImageBenchmarkSession {
         }))
     }
 
-    pub async fn wait_ready(&self, timeout: Duration) -> Result<()> {
+    pub(crate) async fn prepare(
+        &self,
+        clients: &[Arc<BasisClient>],
+        shutdown: &Shutdown,
+    ) -> Result<()> {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => bail!("shutdown before image manager IDs were ready"),
+            result = self.assign_network_ids(clients) => result?,
+        }
+        self.set_owner_peers(clients)
+    }
+
+    async fn assign_network_ids(&self, clients: &[Arc<BasisClient>]) -> Result<()> {
+        let mut writer = NetWriter::new();
+        NetIdMessage {
+            player_id: IMAGE_MANAGER_IDENTIFIER.to_owned(),
+        }
+        .serialize(&mut writer)?;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            for client in clients.iter().take(self.client_count()) {
+                if client
+                    .hooks
+                    .image_network_id
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == u16::MAX
+                    && client.metadata_state().is_some()
+                {
+                    client
+                        .send_reliable_ordered(channels::NET_ID_ASSIGN, writer.as_slice())
+                        .await?;
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.wait_ready(remaining.min(Duration::from_secs(3))).await {
+                Err(error) if Instant::now() < deadline => {
+                    tracing::warn!("retrying manager network-id assignment for clients still missing an id: {error:#}");
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn wait_ready(&self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         let mut last_pending_log = Instant::now();
         loop {
@@ -306,7 +348,7 @@ impl ImageBenchmarkSession {
         self.notify.notify_waiters();
     }
 
-    pub fn set_owner_peers(&self, clients: &[Arc<BasisClient>]) -> Result<()> {
+    fn set_owner_peers(&self, clients: &[Arc<BasisClient>]) -> Result<()> {
         let mut ids = Vec::with_capacity(self.options.sharers);
         for client in clients.iter().take(self.options.sharers) {
             ids.push(
@@ -801,7 +843,7 @@ async fn send_image(
 }
 
 pub async fn run_workload(
-    clients: Arc<AsyncMutex<Vec<Arc<BasisClient>>>>,
+    clients: ManagedClients,
     session: Arc<ImageBenchmarkSession>,
     shutdown: Shutdown,
 ) -> Result<()> {
@@ -1008,6 +1050,26 @@ mod tests {
         assert!(err.to_string().contains("injected sender failure"));
         assert!(senders.is_empty());
         assert!(released.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_manager_id_assignment() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_with_output(4, 1, &dir.path().join("cache"), dir.path().join("log"));
+        let shutdown = Shutdown::new();
+        let setup = session.prepare(&[], &shutdown);
+        tokio::pin!(setup);
+        tokio::select! {
+            biased;
+            _ = &mut setup => panic!("cannot be ready without clients"),
+            _ = std::future::ready(()) => {}
+        }
+        shutdown.request();
+        let error = time::timeout(Duration::from_millis(500), setup)
+            .await
+            .expect("shutdown must interrupt pending image manager ID assignment")
+            .unwrap_err();
+        assert!(error.to_string().contains("shutdown"));
     }
 
     #[tokio::test]

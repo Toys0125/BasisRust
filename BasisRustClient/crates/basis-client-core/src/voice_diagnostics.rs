@@ -1,6 +1,6 @@
 //! Opt-in Windows load-test measurements; normal clients allocate no counters.
-use crate::client::BasisClient;
 use crate::config::MAX_UNITY_VOICE_FRAME_DURATION_MS;
+use crate::population::ManagedClients;
 use crate::shutdown::Shutdown;
 use crate::voice::{opus_packet_duration_ms, MAX_VOICE_PACKET_BYTES};
 use anyhow::Result;
@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::{sync::Mutex, time};
+use tokio::time;
 use tracing::info;
 
 #[derive(Debug, Default)]
@@ -314,7 +314,7 @@ impl VoiceObserver {
 }
 
 pub(super) async fn capture_window(
-    clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    clients: ManagedClients,
     marker: PathBuf,
     output: PathBuf,
     duration: Duration,

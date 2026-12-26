@@ -1,5 +1,7 @@
 //! Opt-in 16 KiB storage writes with correlated readback verification.
-use crate::{client::BasisClient, shutdown::Shutdown, simulation::cadence_seed};
+use crate::{
+    client::BasisClient, population::ManagedClients, shutdown::Shutdown, simulation::cadence_seed,
+};
 use anyhow::Result;
 use basis_protocol::{channels, storage::StorageOp, NetReader, NetWriter};
 use std::{
@@ -8,7 +10,7 @@ use std::{
     sync::{atomic::Ordering, Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
-use tokio::{sync::Mutex, time};
+use tokio::time;
 
 pub(crate) const VALUE_BYTES: usize = 16_384;
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -401,7 +403,7 @@ impl PersistenceSession {
 }
 
 pub(crate) async fn run(
-    clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    clients: ManagedClients,
     shutdown: Shutdown,
     session: Arc<PersistenceSession>,
 ) {

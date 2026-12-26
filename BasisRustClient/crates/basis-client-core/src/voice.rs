@@ -1,5 +1,6 @@
 use crate::client::BasisClient;
 use crate::config::{Config, DEFAULT_VOICE_FRAME_DURATION_MS, MAX_UNITY_VOICE_FRAME_DURATION_MS};
+use crate::population::ManagedClients;
 use crate::shutdown::Shutdown;
 use crate::simulation::{cadence_next, cadence_seed, jittered_duration, CadenceOptions};
 use anyhow::{anyhow, Context, Result};
@@ -15,7 +16,7 @@ use std::time::Duration;
 use tokio::io::BufReader;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use tokio::process::Command;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::{io, time};
 use tracing::{debug, info, warn};
@@ -548,7 +549,7 @@ pub(crate) fn distance_within(a: [f32; 3], b: [f32; 3], max_distance: f32) -> bo
 
 #[derive(Clone)]
 pub(crate) struct VoicePlaybackContext {
-    pub(crate) clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    pub(crate) clients: ManagedClients,
     pub(crate) hearing_distance: f32,
     pub(crate) frame_duration: Duration,
     pub(crate) shutdown: Shutdown,
@@ -557,7 +558,7 @@ pub(crate) struct VoicePlaybackContext {
 }
 
 pub(crate) async fn voice_workers(
-    clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    clients: ManagedClients,
     config: Config,
     library: Arc<VoiceLibrary>,
     shutdown: Shutdown,

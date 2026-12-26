@@ -1,13 +1,11 @@
-use crate::client::BasisClient;
+use crate::population::ManagedClients;
 use crate::shutdown::Shutdown;
 use crate::simulation::CadenceOptions;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
 use tokio::time;
 use tracing::info;
 
@@ -38,7 +36,7 @@ pub(crate) struct ClientAvatarDiagnosticSnapshot {
 }
 
 pub(crate) async fn client_avatar_diagnostic_snapshot(
-    clients: &Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    clients: &ManagedClients,
 ) -> Vec<ClientAvatarDiagnosticSnapshot> {
     let clients = clients.lock().await.clone();
     let mut snapshots = Vec::with_capacity(clients.len());
@@ -72,7 +70,7 @@ pub(crate) async fn client_avatar_diagnostic_snapshot(
 }
 
 pub(crate) async fn client_avatar_diagnostic_window(
-    clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    clients: ManagedClients,
     marker_path: PathBuf,
     output_path: PathBuf,
     cadence: CadenceOptions,

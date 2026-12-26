@@ -16,14 +16,8 @@ use crate::voice::{voice_workers, VoiceLibrary};
 use crate::voice_diagnostics;
 use crate::{ClientOptions, EnvSettings};
 use anyhow::{anyhow, Context, Result};
-use basis_protocol::{
-    channels,
-    io::NetWriter,
-    messages::{BasisSerialize, NetIdMessage},
-};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::time;
 use tracing::{error, info, warn};
@@ -402,38 +396,12 @@ async fn run_internal(
 
     let image_task = if let Some(session) = config.image_benchmark.clone() {
         let snapshot = managed_clients.lock().await.clone();
-        let ready_deadline = Instant::now() + Duration::from_secs(120);
-        loop {
-            let mut writer = NetWriter::new();
-            NetIdMessage {
-                player_id: crate::image_benchmark::IMAGE_MANAGER_IDENTIFIER.to_owned(),
-            }
-            .serialize(&mut writer)?;
-            for client in snapshot.iter().take(session.client_count()) {
-                if client.hooks.image_network_id.load(Ordering::Acquire) == u16::MAX
-                    && client.metadata_state().is_some()
-                {
-                    client
-                        .send_reliable_ordered(channels::NET_ID_ASSIGN, writer.as_slice())
-                        .await?;
-                }
-            }
-            let remaining = ready_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                session.wait_ready(Duration::ZERO).await?;
-            }
-            match session
-                .wait_ready(remaining.min(Duration::from_secs(3)))
-                .await
-            {
-                Ok(()) => break,
-                Err(error) if Instant::now() < ready_deadline => {
-                    warn!("retrying manager network-id assignment for clients still missing an id: {error:#}");
-                }
-                Err(error) => return Err(error),
-            }
+        if let Err(error) = session.prepare(&snapshot, &shutdown).await {
+            shutdown.request();
+            disconnect_clients_in_batches(&managed_clients, connect.batch_size, Duration::ZERO)
+                .await;
+            return Err(error);
         }
-        session.set_owner_peers(&snapshot)?;
         let session_for_task = session.clone();
         let clients_for_task = managed_clients.clone();
         let shutdown_for_task = shutdown.clone();

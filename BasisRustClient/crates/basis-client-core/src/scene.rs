@@ -1,5 +1,5 @@
 //! Opaque prop/scene script relay workload. No Unity script execution is simulated.
-use crate::client::BasisClient;
+use crate::population::ManagedClients;
 use crate::shutdown::Shutdown;
 use anyhow::Result;
 use basis_protocol::{
@@ -16,7 +16,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::{sync::Mutex, time};
+use tokio::time;
 
 pub(crate) const MESSAGE_INDEX: u16 = 60000;
 const MAGIC: &[u8; 4] = b"BSCR";
@@ -206,7 +206,7 @@ impl SceneSession {
     }
 }
 pub(crate) async fn run(
-    clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    clients: ManagedClients,
     shutdown: Shutdown,
     session: Arc<SceneSession>,
     interval: Duration,

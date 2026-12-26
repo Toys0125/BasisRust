@@ -14,8 +14,11 @@ use tokio::sync::Mutex;
 use tokio::time;
 use tracing::{info, warn};
 
+/// Dense client slots. Clone a snapshot before doing network I/O.
+pub(crate) type ManagedClients = Arc<Mutex<Vec<Arc<BasisClient>>>>;
+
 pub(crate) async fn publish_client_batch(
-    managed_clients: &Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    managed_clients: &ManagedClients,
     batch_start: usize,
     batch_clients: &[Arc<BasisClient>],
     maintenance: &MaintenanceOptions,
@@ -51,7 +54,7 @@ pub(crate) async fn publish_client_batch(
 }
 
 pub(crate) async fn replace_client_if_current(
-    clients: &Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    clients: &ManagedClients,
     index: usize,
     old: &Arc<BasisClient>,
     replacement: &Arc<BasisClient>,
@@ -114,7 +117,7 @@ pub(crate) async fn start_client_with_retries(
 // Both planned churn and failure recovery must check the old slot before
 // publishing a replacement. A stale attempt still owns a live receive task.
 async fn reconnect_client(
-    clients: &Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    clients: &ManagedClients,
     old: &Arc<BasisClient>,
     config: &Config,
     spawn_layout: SpawnLayout,
@@ -138,7 +141,7 @@ async fn reconnect_client(
 }
 
 pub(crate) async fn failure_reconnect_loop(
-    clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    clients: ManagedClients,
     config: Config,
     shutdown: Shutdown,
     spawn_layout: SpawnLayout,
@@ -226,7 +229,7 @@ pub(crate) async fn failure_reconnect_loop(
 }
 
 pub(crate) async fn wait_for_full_population(
-    clients: &Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    clients: &ManagedClients,
     expected_population: usize,
     shutdown: &Shutdown,
     timeout: Duration,
@@ -259,7 +262,7 @@ pub(crate) async fn wait_for_full_population(
 }
 
 pub(crate) async fn random_reconnect_loop(
-    clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    clients: ManagedClients,
     config: Config,
     shutdown: Shutdown,
     spawn_layout: SpawnLayout,
@@ -412,7 +415,7 @@ pub(crate) async fn wait_for_batch_connected(
 }
 
 pub(crate) async fn add_clients(
-    managed_clients: &Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    managed_clients: &ManagedClients,
     config: &Config,
     count: usize,
     spawn_layout: SpawnLayout,
@@ -525,7 +528,7 @@ pub(crate) async fn add_clients(
 }
 
 pub(crate) async fn disconnect_clients_in_batches(
-    clients: &Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    clients: &ManagedClients,
     batch_size: usize,
     delay: Duration,
 ) {

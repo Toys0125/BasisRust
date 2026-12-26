@@ -1,6 +1,7 @@
 //! One measurement session survives client replacement. Nonowners avoid the mutex.
 use crate::client::BasisClient;
 use crate::observer::AvatarObserver;
+use crate::population::ManagedClients;
 use crate::shutdown::Shutdown;
 use anyhow::{Context, Result};
 use std::io::Write;
@@ -67,7 +68,7 @@ impl ObserverSession {
     /// after the marker, so keep that ID even if the observer later fails over.
     pub(super) async fn publish_id(
         self: Arc<Self>,
-        clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
+        clients: ManagedClients,
         path: PathBuf,
         shutdown: Shutdown,
     ) -> Result<()> {

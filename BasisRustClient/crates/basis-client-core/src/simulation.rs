@@ -1,4 +1,5 @@
 use crate::client::BasisClient;
+use crate::population::ManagedClients;
 use crate::shutdown::Shutdown;
 use crate::ClientOptions;
 use basis_protocol::channels;
@@ -8,7 +9,6 @@ use std::collections::BinaryHeap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use tokio::sync::Mutex;
 use tokio::time;
 use tracing::trace;
 
@@ -273,7 +273,7 @@ async fn send_movement(
 }
 
 pub(crate) async fn movement_workers(
-    clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    clients: ManagedClients,
     shutdown: Shutdown,
     cadence: CadenceOptions,
 ) {
@@ -302,7 +302,7 @@ pub(crate) async fn movement_workers(
 }
 
 struct MovementWorker {
-    clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    clients: ManagedClients,
     snapshot: Vec<Arc<BasisClient>>,
     slot: usize,
     count: usize,

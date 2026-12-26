@@ -1,7 +1,9 @@
+#[cfg(target_os = "linux")]
 use crate::client::BasisClient;
 use crate::environment::ReceiveOptions;
 #[cfg(target_os = "linux")]
 use crate::packet_diagnostics::DropReason;
+use crate::population::ManagedClients;
 use crate::shutdown::Shutdown;
 #[cfg(target_os = "linux")]
 use crate::transport::parse_packet;
@@ -34,7 +36,7 @@ use std::sync::Weak;
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use tokio::sync::mpsc;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 use tokio::time;
 #[cfg(target_os = "linux")]
 use tracing::{debug, info, warn};
@@ -689,7 +691,7 @@ pub(crate) fn run_shared_epoll_receiver(
 
 #[cfg(target_os = "linux")]
 pub(crate) async fn shared_receive_loop(
-    clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    clients: ManagedClients,
     shutdown: Shutdown,
     options: ReceiveOptions,
 ) {
@@ -729,7 +731,7 @@ pub(crate) async fn shared_receive_loop(
 
 #[cfg(target_os = "linux")]
 async fn coordinate_shared_receive(
-    clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    clients: ManagedClients,
     shutdown: Shutdown,
     registration_txs: Vec<std_mpsc::Sender<SharedReceiveRegistration>>,
     mut batch_rx: mpsc::Receiver<SharedReceiveBatch>,
@@ -813,6 +815,7 @@ mod shared_handoff_tests {
     use basis_protocol::channels;
     use basis_transport::DeliveryMethod;
     use tokio::net::UdpSocket;
+    use tokio::sync::Mutex;
 
     #[tokio::test]
     async fn dedicated_receive_serves_until_shared_registration_finishes() {
@@ -1018,7 +1021,7 @@ mod shared_handoff_tests {
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) async fn shared_receive_loop(
-    _clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    _clients: ManagedClients,
     _shutdown: Shutdown,
     _options: ReceiveOptions,
 ) {
@@ -1029,7 +1032,7 @@ pub(crate) fn ping_bucket_matches(slot: usize, tick: usize) -> bool {
 }
 
 pub(crate) async fn shared_maintenance_loop(
-    clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    clients: ManagedClients,
     maintenance_refresh: Arc<Notify>,
     shutdown: Shutdown,
 ) {
