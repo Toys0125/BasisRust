@@ -400,14 +400,9 @@ fn outgoing_acks_match_the_csharp_reference_byte_for_byte() {
     );
 }
 
-/// Golden vectors captured by running the **verbatim** `ReliableChannel.cs` from
-/// `Packages/com.basis.server/LiteNetLib` against a stub peer, and dumping the ACK datagrams
-/// it puts on the wire.
-///
-/// These are the whole point of the exercise: the expected bytes come from the C# itself, not
-/// from this codebase's reading of it. Regenerate them by replaying the same sequences
-/// through that file. `build_ack_packet` must reproduce every one of them exactly, because a
-/// Unity client drops an ACK whose size or layout is off and cannot drain its send window.
+/// Compare complete ACKs with scenarios S1 through S5 and S7 in `scripts/interop/Program.cs`.
+/// The harness runs the vendored LiteNetLib `ReliableChannel.cs` with a stub peer.
+/// Regenerate the expected wire bytes with `dotnet run --project scripts/interop`.
 #[test]
 fn outgoing_acks_match_golden_vectors_from_the_csharp() {
     fn hex(bytes: &[u8]) -> String {
@@ -481,6 +476,20 @@ fn outgoing_acks_match_golden_vectors_from_the_csharp() {
     assert_eq!(
         ack_for(&state, channel_id),
         "0200004aff00000000000000000000000000000000"
+    );
+
+    // S7. The sender can still recover sequence zero after sequence one
+    // arrives first. Both ACKs must refer to the original window.
+    let state = test_peer_state(36);
+    queue_ack(&state, channel_id, 1);
+    assert_eq!(
+        ack_for(&state, channel_id),
+        "0200004a0200000000000000000000000000000000"
+    );
+    queue_ack(&state, channel_id, 0);
+    assert_eq!(
+        ack_for(&state, channel_id),
+        "0200004a0300000000000000000000000000000000"
     );
 }
 
