@@ -212,12 +212,7 @@ async fn identity_auth_and_reliable_ack_recover_loss_across_a_full_window() {
                 let peer = live.server.authenticated_peers.iter().next().unwrap();
                 let peer_id = *peer.key();
                 let did = &peer.value().metadata.player_uuid;
-                let key = bs58::decode(did.strip_prefix("did:key:z").unwrap())
-                    .into_vec()
-                    .unwrap();
-                assert_eq!(&key[..2], &[0xed, 1]);
-                let key =
-                    ed25519_dalek::VerifyingKey::from_bytes(key[2..].try_into().unwrap()).unwrap();
+                let key = basis_protocol::did::did_key_verifying_key(did).unwrap();
                 let response = response.unwrap();
                 assert_eq!(&response[4..6], &[64, 0]);
                 assert_eq!(&response[70..], &[3, 0, b'N', b'/', b'A']);

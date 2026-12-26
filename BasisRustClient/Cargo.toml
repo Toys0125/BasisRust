@@ -25,7 +25,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 mimalloc = { version = "0.1.52", optional = true }
 
 [dev-dependencies]
-bs58 = "0.5"
 ed25519-dalek = "3"
 basis-protocol = { path = "../BasisRustServer/crates/basis-protocol" }
 basis-transport = { path = "../BasisRustServer/crates/basis-transport", features = ["test-support"] }

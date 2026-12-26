@@ -206,7 +206,8 @@ async fn post_login_control_replies_share_the_encrypted_counter_stream() {
         .transport
         .connection_number = 2;
     let key = [9u8; 32];
-    *client.auth.sealed_outbound.lock().unwrap() = Some((key, 7));
+    *client.auth.sealed_outbound.lock().unwrap() =
+        Some(basis_transport::OutboundSeal::test_with_counter(&key, 7));
     let probe = mtu_probe_fixture(1392, 2);
     let expected = mtu_probe_reply(&probe, 2).unwrap();
     let mut received = [0u8; 2048];

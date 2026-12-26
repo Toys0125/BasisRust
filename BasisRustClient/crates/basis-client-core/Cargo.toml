@@ -12,11 +12,7 @@ clap = { version = "4", features = ["derive"], optional = true }
 anyhow = "1"
 basis-protocol = { path = "../../../BasisRustServer/crates/basis-protocol" }
 basis-transport = { path = "../../../BasisRustServer/crates/basis-transport" }
-bs58 = "0.5"
 ed25519-dalek = "3"
-chacha20poly1305 = "0.10"
-hkdf = "0.12"
-sha2 = "0.10"
 x25519-dalek = { version = "3", features = ["static_secrets", "getrandom"] }
 num_cpus = "1"
 quick-xml = { version = "0.38", features = ["serialize"] }
@@ -33,5 +29,5 @@ uuid = { version = "1", features = ["v4", "fast-rng"] }
 libc = "0.2"
 
 [dev-dependencies]
-flate2 = "1"
+basis-transport = { path = "../../../BasisRustServer/crates/basis-transport", features = ["test-support"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

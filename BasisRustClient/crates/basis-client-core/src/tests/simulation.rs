@@ -50,7 +50,8 @@ async fn movement_waits_for_post_login_metadata_in_both_scheduling_modes() {
             // Identity authentication is optional; metadata admits both kinds of server.
             let key = [9u8; 32];
             if authenticated {
-                *client.auth.sealed_outbound.lock().unwrap() = Some((key, 0));
+                *client.auth.sealed_outbound.lock().unwrap() =
+                    Some(basis_transport::OutboundSeal::new(&key));
             }
             *client.metadata_state() = Some(ServerAvatarMetadata {
                 sync_interval_ms: 20,

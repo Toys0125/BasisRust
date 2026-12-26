@@ -1,19 +1,16 @@
-use super::protocol::read_raw_len_string;
 use super::write_packed_bits_reference;
 use crate::avatar::{
     parse_server_avatar_metadata, unity_interval_tick_due, PoseState, ServerAvatarMetadata,
 };
 use crate::config::Config;
 use crate::wire::avatar_change;
-use basis_protocol::avatar::BitQuality;
+use basis_protocol::avatar::{encode_avatar_network_load_with_version, BitQuality};
 use basis_protocol::avatar_delta::apply_delta;
 use basis_protocol::channels;
 use basis_protocol::io::{NetReader, NetWriter};
 use basis_protocol::messages::{
     AdditionalAvatarData, BasisDeserialize, BasisSerialize, ClientMetaDataMessage,
 };
-use flate2::read::DeflateDecoder;
-use std::io::Read;
 use std::time::SystemTime;
 
 #[test]
@@ -22,15 +19,10 @@ fn default_avatar_is_basis_loading_avatar() {
     let message = avatar_change(&config).unwrap();
     assert_eq!(message.load_mode, 1);
 
-    let mut decoder = DeflateDecoder::new(message.byte_array.as_slice());
-    let mut raw = Vec::new();
-    decoder.read_to_end(&mut raw).unwrap();
-    let (url, next) = read_raw_len_string(&raw, 0);
-    let (unlock_password, next) = read_raw_len_string(&raw, next);
-    let (version_tag, _) = read_raw_len_string(&raw, next);
-    assert_eq!(url, "LoadingAvatar");
-    assert_eq!(unlock_password, "N/A");
-    assert_eq!(version_tag, "");
+    assert_eq!(
+        message.byte_array,
+        encode_avatar_network_load_with_version("LoadingAvatar", "N/A", "").unwrap()
+    );
 }
 
 #[test]
@@ -41,13 +33,16 @@ fn avatar_change_uses_avatar_password_not_login_password() {
         ..Config::default()
     };
     let message = avatar_change(&config).unwrap();
-    let mut decoder = DeflateDecoder::new(message.byte_array.as_slice());
-    let mut raw = Vec::new();
-    decoder.read_to_end(&mut raw).unwrap();
-    let (_, next) = read_raw_len_string(&raw, 0);
-    let (unlock_password, _) = read_raw_len_string(&raw, next);
-    assert_eq!(unlock_password, "avatar-unlock-password");
-    assert_ne!(unlock_password, "server-login-password");
+    assert_eq!(
+        message.byte_array,
+        encode_avatar_network_load_with_version(&config.avatar_url, "avatar-unlock-password", "")
+            .unwrap()
+    );
+    assert_ne!(
+        message.byte_array,
+        encode_avatar_network_load_with_version(&config.avatar_url, "server-login-password", "")
+            .unwrap()
+    );
 }
 
 #[test]

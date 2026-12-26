@@ -10,7 +10,7 @@ use basis_protocol::channels;
 use basis_protocol::io::{NetReader, NetWriter};
 use basis_protocol::messages::BasisDeserialize;
 use basis_protocol::version::{LEGACY_SERVER_VERSION, SERVER_VERSION};
-use basis_transport::{DeliveryMethod, PacketProperty};
+use basis_transport::{DeliveryMethod, OutboundSeal, PacketProperty};
 use ed25519_dalek::{Signature, Verifier};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -53,7 +53,8 @@ fn connection_payload_propagates_oversized_avatar_buffer() {
 async fn client_debug_redacts_connection_secrets() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = test_client(7, server.local_addr().unwrap()).await;
-    *client.auth.sealed_outbound.lock().unwrap() = Some(([237; 32], 19));
+    *client.auth.sealed_outbound.lock().unwrap() =
+        Some(OutboundSeal::test_with_counter(&[237; 32], 19));
     *client.auth.legacy_retry_payload.lock().unwrap() = Some(vec![251; 40]);
     let _held = client.auth.sealed_outbound.lock().unwrap();
     for debug in [format!("{client:?}"), format!("{client:#?}")] {
@@ -77,7 +78,8 @@ async fn duplicate_start_preserves_active_connection_state() {
         let client = test_client(0, server.local_addr().unwrap()).await;
         let key = [9; 32];
         *client.auth.connection_payload_hash.lock().unwrap() = [71; 32];
-        *client.auth.sealed_outbound.lock().unwrap() = Some((key, 19));
+        *client.auth.sealed_outbound.lock().unwrap() =
+            Some(OutboundSeal::test_with_counter(&key, 19));
         client
             .auth
             .protocol_version
@@ -93,8 +95,15 @@ async fn duplicate_start_preserves_active_connection_state() {
             [71; 32]
         );
         assert_eq!(
-            *client.auth.sealed_outbound.lock().unwrap(),
-            Some((key, 19))
+            client
+                .auth
+                .sealed_outbound
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .test_counter(),
+            19
         );
         assert_eq!(
             client.auth.protocol_version.load(Ordering::Acquire),
@@ -338,8 +347,23 @@ async fn repeated_v56_challenges_cannot_restart_the_encryption_counter() {
         .await
         .unwrap()
         .unwrap();
-    let (key, first_counter) = client.auth.sealed_outbound.lock().unwrap().unwrap();
-    assert_eq!(first_counter, 1);
+    // Derive the peer's expected key independently of the client's installed state.
+    let client_public = client.auth.connection_public;
+    let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(client_public));
+    let key =
+        basis_protocol::login::derive_uplink_key(shared.as_bytes(), &client_public, &server_public)
+            .unwrap();
+    let counter = || {
+        client
+            .auth
+            .sealed_outbound
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .test_counter()
+    };
+    assert_eq!(counter(), 1);
     let response = open_client_datagram(&key, &packet[..len]);
     assert_eq!(response[3], channel);
     let pending = client.transport.pending_reliable.lock().await.len();
@@ -354,10 +378,7 @@ async fn repeated_v56_challenges_cannot_restart_the_encryption_counter() {
         .handle_channeled(channel, 2, b"invalid")
         .await
         .unwrap();
-    assert_eq!(
-        *client.auth.sealed_outbound.lock().unwrap(),
-        Some((key, first_counter))
-    );
+    assert_eq!(counter(), 1);
     assert_eq!(
         client.transport.pending_reliable.lock().await.len(),
         pending
@@ -384,7 +405,8 @@ async fn repeated_v56_challenges_cannot_restart_the_encryption_counter() {
 async fn exhausted_encryption_counter_does_not_fall_back_to_plaintext() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = test_client(0, server.local_addr().unwrap()).await;
-    *client.auth.sealed_outbound.lock().unwrap() = Some(([9; 32], i64::MAX as u64));
+    *client.auth.sealed_outbound.lock().unwrap() =
+        Some(OutboundSeal::test_with_counter(&[9; 32], i64::MAX));
     assert!(client
         .send_connected(&[PacketProperty::Ping as u8, 0, 0])
         .await

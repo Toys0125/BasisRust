@@ -6,15 +6,10 @@ use crate::wire::{
 };
 use anyhow::{anyhow, Result};
 use basis_protocol::io::NetReader;
-use basis_protocol::login::{connection_payload_hash, did_login_transcript};
+use basis_protocol::login::{connection_payload_hash, derive_uplink_key, did_login_transcript};
 use basis_protocol::messages::{BasisDeserialize, BytesMessage, ReadyMessage};
 use basis_protocol::version::{LEGACY_SERVER_VERSION, SERVER_VERSION};
-use chacha20poly1305::{
-    aead::{AeadInPlace, KeyInit},
-    ChaCha20Poly1305, Nonce,
-};
-use hkdf::Hkdf;
-use sha2::Sha256;
+use basis_transport::OutboundSeal;
 use std::fmt;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -39,15 +34,13 @@ impl<T> Deref for Redacted<T> {
     }
 }
 
-type KeyAndCounter = ([u8; 32], u64);
-
 #[derive(Debug)]
 pub(crate) struct AuthSession {
     pub(crate) identity: Redacted<Identity>,
     connection_secret: Redacted<[u8; 32]>,
     pub(crate) connection_public: [u8; 32],
     pub(crate) connection_payload_hash: StdMutex<[u8; 32]>,
-    pub(crate) sealed_outbound: Redacted<StdMutex<Option<KeyAndCounter>>>,
+    pub(crate) sealed_outbound: Redacted<StdMutex<Option<OutboundSeal>>>,
     /// Version for this exact connection; v55 is permitted only after a matching
     /// structured rejection from the target server.
     pub(crate) protocol_version: AtomicU16,
@@ -176,14 +169,7 @@ impl AuthSession {
         let server_public: [u8; 32] = server_key.try_into().expect("length checked");
         let shared = StaticSecret::from(*self.connection_secret)
             .diffie_hellman(&PublicKey::from(server_public));
-        anyhow::ensure!(shared.as_bytes() != &[0u8; 32], "invalid server X25519 key");
-        let mut salt = [0u8; 64];
-        salt[..32].copy_from_slice(&self.connection_public);
-        salt[32..].copy_from_slice(&server_public);
-        let mut key = [0u8; 32];
-        Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes())
-            .expand(b"basis-server-link-v1-c2s", &mut key)
-            .map_err(|_| anyhow!("cannot derive client-to-server key"))?;
+        let key = derive_uplink_key(shared.as_bytes(), &self.connection_public, &server_public)?;
         let transcript = did_login_transcript(
             &self.identity.did_key(),
             &server_uuid,
@@ -200,38 +186,19 @@ impl AuthSession {
             if outbound.is_some() {
                 return Ok(None);
             }
-            *outbound = Some((key, 0));
+            *outbound = Some(OutboundSeal::new(&key));
         }
         Ok(Some(response))
     }
 
     pub(crate) fn seal_connected(&self, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
         anyhow::ensure!(!bytes.is_empty(), "cannot seal an empty datagram");
-        let datagram = {
-            let mut guard = self.sealed_outbound.lock().unwrap();
-            if let Some((key, counter)) = guard.as_mut() {
-                *counter = counter
-                    .checked_add(1)
-                    .filter(|next| *next <= i64::MAX as u64)
-                    .ok_or_else(|| anyhow!("client datagram encryption counter exhausted"))?;
-                let mut nonce = [0u8; 12];
-                nonce[..8].copy_from_slice(&counter.to_le_bytes());
-                let mut packet = bytes.to_vec();
-                let cipher = ChaCha20Poly1305::new((&*key).into());
-                let tag = cipher
-                    .encrypt_in_place_detached(
-                        Nonce::from_slice(&nonce),
-                        &bytes[..1],
-                        &mut packet[1..],
-                    )
-                    .map_err(|_| anyhow!("cannot encrypt client datagram"))?;
-                packet.extend_from_slice(&tag);
-                packet.extend_from_slice(&counter.to_le_bytes());
-                Some(packet)
-            } else {
-                None
-            }
-        };
-        Ok(datagram)
+        Ok(self
+            .sealed_outbound
+            .lock()
+            .unwrap()
+            .as_mut()
+            .map(|seal| seal.seal_datagram(bytes))
+            .transpose()?)
     }
 }

@@ -27,13 +27,7 @@ impl Identity {
     }
 
     pub(crate) fn did_key(&self) -> String {
-        // did:key for Ed25519 is multibase(base58-btc(multicodec-varint(0xED) || pubkey)).
-        // Unsigned LEB128 encoding of the Ed25519 multicodec id 0xED is [0xED, 0x01].
-        let mut multicodec = [0u8; 34];
-        multicodec[0] = 0xED;
-        multicodec[1] = 0x01;
-        multicodec[2..].copy_from_slice(&self.verifying_key.to_bytes());
-        format!("did:key:z{}", bs58::encode(multicodec).into_string())
+        basis_protocol::did::did_key_from_verifying_key(&self.verifying_key)
     }
 
     pub(crate) fn response_payload(&self, challenge: &[u8]) -> Result<Vec<u8>> {

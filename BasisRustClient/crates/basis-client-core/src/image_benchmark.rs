@@ -1108,7 +1108,10 @@ mod tests {
         for (stage, successful_sends) in [("spawn", 0), ("chunk", 1)] {
             let client = crate::tests::test_client(0, server.local_addr().unwrap()).await;
             *client.auth.sealed_outbound.lock().unwrap() =
-                Some(([7; 32], i64::MAX as u64 - successful_sends));
+                Some(basis_transport::OutboundSeal::test_with_counter(
+                    &[7; 32],
+                    i64::MAX - successful_sends,
+                ));
             let session = session(4, 1, Path::new(""));
             let result = time::timeout(
                 Duration::from_secs(1),

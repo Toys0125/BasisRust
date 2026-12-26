@@ -6,7 +6,6 @@ mod config;
 mod observer;
 mod population;
 mod profiles;
-mod protocol;
 mod receiver;
 mod reliable_receive;
 mod reliable_send;
@@ -19,8 +18,6 @@ use crate::client::BasisClient;
 use crate::config::Config;
 use crate::net::{any_local_addr, bind_udp_socket};
 use basis_protocol::channels;
-use chacha20poly1305::aead::{AeadInPlace, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -75,19 +72,9 @@ pub(super) fn observer_full_frame(peer_id: u16, sequence: u8, payload: &[u8]) ->
 }
 
 fn open_client_datagram(key: &[u8; 32], packet: &[u8]) -> Vec<u8> {
-    let tag_start = packet.len() - 24;
-    let mut nonce = [0u8; 12];
-    nonce[..8].copy_from_slice(&packet[packet.len() - 8..]);
-    let mut plaintext = packet[..tag_start].to_vec();
-    ChaCha20Poly1305::new(key.into())
-        .decrypt_in_place_detached(
-            Nonce::from_slice(&nonce),
-            &packet[..1],
-            &mut plaintext[1..],
-            Tag::from_slice(&packet[tag_start..tag_start + 16]),
-        )
-        .unwrap();
-    plaintext
+    basis_transport::TestPacketCipher::new(key)
+        .open(packet)
+        .expect("valid sealed datagram")
 }
 
 fn write_packed_bits_reference(
