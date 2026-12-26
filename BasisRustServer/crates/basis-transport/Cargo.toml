@@ -22,5 +22,11 @@ tokio.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# nix supplies typed UDP_SEGMENT ancillary data. rustix exposes the sendmmsg
+# prefix count directly, so fallback sends only the unaccepted suffix.
 nix = { version = "0.29", features = ["net", "uio"] }
 rustix = { workspace = true, features = ["net"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Query the shared socket's O_NONBLOCK flag without mutating the file description.
+rustix = { workspace = true, features = ["fs"] }

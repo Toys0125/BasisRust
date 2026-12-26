@@ -1,12 +1,10 @@
 //! Linux batching for a chunk of avatar receivers. Framing is shared with the
 //! ordinary compact path. No datagrams are held past the end of the chunk.
-use super::{
-    DeliveryMethod, PeerSession, Result, TransportError, TransportHandle, UnreliablePacket,
-};
+use crate::{framing, PeerSession, Result, TransportError, TransportHandle, UnreliablePacket};
 use rustix::net::{
     addr::SocketAddrArg, sendmmsg, MMsgHdr, SendAncillaryBuffer, SendFlags, SocketAddrAny,
 };
-use std::{cell::RefCell, io::IoSlice, ops::Range, sync::atomic::Ordering};
+use std::{cell::RefCell, io::IoSlice, ops::Range};
 
 const LIMIT: usize = 64;
 
@@ -25,7 +23,11 @@ impl Default for SendMmsgScratch {
 }
 
 thread_local! {
-    static SENDMMSG_SCRATCH: RefCell<SendMmsgScratch> = RefCell::new(SendMmsgScratch::default());
+    static SENDMMSG_SCRATCH: RefCell<Option<SendMmsgScratch>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn clear_current_thread_scratch() {
+    SENDMMSG_SCRATCH.with(|cell| cell.take());
 }
 
 struct Batch<'a> {
@@ -37,32 +39,15 @@ struct Batch<'a> {
 }
 
 impl TransportHandle {
-    /// Returns the number of UDP datagrams accepted by sendmmsg, excluding
-    /// ordinary sends and fallbacks. A group must stay within one flush job.
-    pub fn try_send_unreliable_groups<'a, T: UnreliablePacket + 'a>(
-        &self,
-        groups: impl IntoIterator<Item = (&'a PeerSession, &'a [T])>,
-    ) -> Result<usize> {
-        let (batched, result) = self.try_send_unreliable_groups_with_failures(groups, |_| {});
-        result.map(|()| batched)
-    }
-
-    /// Report hard failures per destination. Return the accepted sendmmsg
-    /// count independently of the first error so a partial flush is measurable.
-    pub fn try_send_unreliable_groups_with_failures<'a, T: UnreliablePacket + 'a>(
+    pub(crate) fn try_send_linux_groups<'a, T: UnreliablePacket + 'a>(
         &self,
         groups: impl IntoIterator<Item = (&'a PeerSession, &'a [T])>,
         mut on_failure: impl FnMut(&PeerSession),
     ) -> (usize, Result<()>) {
-        let (bytes, addrs) = SENDMMSG_SCRATCH.with(|cell| {
-            let mut scratch = cell.borrow_mut();
-            scratch.bytes.clear();
-            scratch.addrs.clear();
-            (
-                std::mem::take(&mut scratch.bytes),
-                std::mem::take(&mut scratch.addrs),
-            )
-        });
+        // Release the TLS borrow before emission and callbacks (which can re-enter).
+        let SendMmsgScratch { bytes, addrs } = SENDMMSG_SCRATCH
+            .with(|cell| cell.take())
+            .unwrap_or_default();
         let mut batch = Batch {
             bytes,
             addrs,
@@ -70,44 +55,38 @@ impl TransportHandle {
             batched: 0,
             first_error: None,
         };
-        let use_compact = self.synchronous_sender.is_some() && self.compact_merge_send();
         for (session, packets) in groups {
-            if packets.is_empty() || !self.is_current_session(session) {
+            if packets.is_empty() || !self.can_send_unreliable(session) {
                 continue;
             }
-            // Preserve the existing GSO path only for genuinely large per-peer
-            // bursts spanning multiple MTU datagrams, not small merged frames.
-            let large_gso = packets.len() >= 16 && {
-                let mtu = session.state.confirmed_mtu.load(Ordering::Relaxed);
-                packets.iter().map(|p| p.payload().len()).sum::<usize>() >= mtu.saturating_mul(4)
-            };
-            let ordinary = !use_compact
-                || large_gso
+            let mtu = session.mtu();
+            let ordinary = super::gso_candidate(packets, mtu.saturating_mul(4))
                 || (self.fixed_mtu
-                    && packets.iter().any(|p| {
-                        self.validate_fixed_mtu(DeliveryMethod::Unreliable, p.payload().len())
-                            .is_err()
-                    }));
+                    && !packets
+                        .iter()
+                        .all(|packet| self.fits_unreliable_mtu(packet)));
             #[cfg(test)]
-            let ordinary = ordinary
-                || self
-                    .test_blocked_send_addrs
-                    .read()
-                    .contains(&session.state.addr);
+            let ordinary = ordinary || self.send_blocked(session.state.addr);
             let result = if ordinary {
                 batch.flush(self, &mut on_failure);
                 self.try_send_session_many_unreliable_packets(session, packets)
                     .map(|_| ())
             } else {
-                Self::emit_compact(&session.state, packets, |packet| {
-                    let start = batch.bytes.len();
-                    batch.bytes.extend_from_slice(packet);
-                    batch.entries.push((session, start..batch.bytes.len()));
-                    if batch.entries.len() == LIMIT {
-                        batch.flush(self, &mut on_failure);
-                    }
-                    Ok(())
-                })
+                framing::emit_unreliable(
+                    session.state.connection_number,
+                    mtu,
+                    true,
+                    packets,
+                    |packet| {
+                        let start = batch.bytes.len();
+                        batch.bytes.extend_from_slice(packet);
+                        batch.entries.push((session, start..batch.bytes.len()));
+                        if batch.entries.len() == LIMIT {
+                            batch.flush(self, &mut on_failure);
+                        }
+                        Ok(())
+                    },
+                )
             };
             if let Err(err) = result {
                 on_failure(session);
@@ -118,9 +97,10 @@ impl TransportHandle {
         batch.addrs.clear();
         if batch.bytes.capacity() <= 256 * 1024 {
             SENDMMSG_SCRATCH.with(|cell| {
-                let mut scratch = cell.borrow_mut();
-                scratch.bytes = batch.bytes;
-                scratch.addrs = batch.addrs;
+                cell.replace(Some(SendMmsgScratch {
+                    bytes: batch.bytes,
+                    addrs: batch.addrs,
+                }));
             });
         }
         (batch.batched, batch.first_error.map_or(Ok(()), Err))
@@ -133,7 +113,7 @@ impl Batch<'_> {
             return;
         }
         self.entries
-            .retain(|(session, _)| !session.state.read_gate.is_closed());
+            .retain(|(session, _)| handle.can_send_unreliable(session));
         let sent = if self.entries.len() > 1 {
             self.addrs.clear();
             let mut slices = [IoSlice::new(&[]); LIMIT];
@@ -162,24 +142,21 @@ impl Batch<'_> {
         } else {
             0
         };
-        if sent > 0 && handle.statistics_enabled() {
-            let bytes: usize = self.entries[..sent]
-                .iter()
-                .map(|(_, range)| range.len())
-                .sum();
-            handle
-                .stats
-                .raw_packets_sent
-                .fetch_add(sent as u64, Ordering::Relaxed);
-            handle
-                .stats
-                .raw_bytes_sent
-                .fetch_add(bytes as u64, Ordering::Relaxed);
+        if sent > 0 {
+            handle.record_raw_sent(sent, || {
+                self.entries[..sent]
+                    .iter()
+                    .map(|(_, range)| range.len())
+                    .sum()
+            });
         }
         self.batched += sent;
         // Linux can return a short successful prefix. Never replay it. The
         // ordinary nonblocking path accounts for WouldBlock on the remainder.
         for (session, range) in &self.entries[sent..] {
+            if !handle.can_send_unreliable(session) {
+                continue;
+            }
             if let Err(err) =
                 handle.try_send_non_reliable_raw_to(&self.bytes[range.clone()], session.state.addr)
             {
@@ -190,5 +167,20 @@ impl Batch<'_> {
         }
         self.entries.clear();
         self.bytes.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_reclaim_drops_sendmmsg_capacity_without_reallocating() {
+        SENDMMSG_SCRATCH.with(|cell| {
+            cell.replace(Some(SendMmsgScratch::default()));
+            assert!(cell.borrow().as_ref().unwrap().bytes.capacity() >= LIMIT * 1200);
+        });
+        crate::clear_current_thread_send_scratch();
+        SENDMMSG_SCRATCH.with(|cell| assert!(cell.borrow().is_none()));
     }
 }
