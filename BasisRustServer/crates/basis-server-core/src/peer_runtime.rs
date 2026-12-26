@@ -2,6 +2,7 @@
 //! be recycled while an old snapshot is still alive, so snapshots share this
 //! state with clones of the same peer only.
 use super::{ConnectedPeer, PeerId, ServerState};
+use crate::rate_limit::{RateLimit, TokenBucket};
 use parking_lot::Mutex;
 use std::{
     collections::HashSet,
@@ -13,8 +14,8 @@ use std::{
 pub(super) struct PeerRuntime {
     pub(super) uplink: Mutex<UplinkDeltaState>,
     subscriptions: Mutex<Option<Arc<HashSet<u16>>>>,
-    scene: Mutex<Option<SceneEgressBucket>>,
-    jiggle: Mutex<Option<JiggleTokenBucket>>,
+    scene: Mutex<Option<TokenBucket>>,
+    jiggle: Mutex<Option<TokenBucket>>,
 }
 
 #[derive(Debug, Default)]
@@ -46,61 +47,25 @@ impl UplinkDeltaState {
     }
 }
 
-#[derive(Debug)]
-struct SceneEgressBucket {
-    tokens: f64,
-    last_refill: Instant,
-}
-
-#[derive(Debug)]
-struct JiggleTokenBucket {
-    tokens: f32,
-    last_refill: Instant,
-}
-
 impl PeerRuntime {
     pub(super) fn subscribe(&self, ids: Vec<u16>) {
         let subscriptions = ids.into_iter().collect();
         *self.subscriptions.lock() = Some(Arc::new(subscriptions));
     }
 
-    fn allow_scene(&self, rate: f64, bytes: u64, now: Instant) -> bool {
-        let burst = rate * 2.0;
-        let mut slot = self.scene.lock();
-        let bucket = slot.get_or_insert_with(|| SceneEgressBucket {
-            tokens: burst,
-            last_refill: now,
-        });
-        let elapsed = now
-            .saturating_duration_since(bucket.last_refill)
-            .as_secs_f64();
-        bucket.last_refill = bucket.last_refill.max(now);
-        bucket.tokens = (bucket.tokens + rate * elapsed).min(burst);
-        if bucket.tokens <= 0.0 {
-            return false;
-        }
-        bucket.tokens -= bytes as f64;
-        true
+    fn allow_scene(&self, limit: RateLimit, bytes: u64, now: Instant) -> bool {
+        self.scene
+            .lock()
+            .get_or_insert_with(|| limit.full_bucket(now))
+            .consume_packet(limit, now, bytes)
     }
 
     fn allow_jiggle(&self, now: Instant) -> bool {
-        const TOKENS_PER_SECOND: f32 = 8.0;
-        const BURST: f32 = 16.0;
-        let mut slot = self.jiggle.lock();
-        let bucket = slot.get_or_insert_with(|| JiggleTokenBucket {
-            tokens: BURST,
-            last_refill: now,
-        });
-        let elapsed = now
-            .saturating_duration_since(bucket.last_refill)
-            .as_secs_f32();
-        bucket.last_refill = now.max(bucket.last_refill);
-        bucket.tokens = (bucket.tokens + elapsed * TOKENS_PER_SECOND).min(BURST);
-        if bucket.tokens < 1.0 {
-            return false;
-        }
-        bucket.tokens -= 1.0;
-        true
+        const LIMIT: RateLimit = RateLimit::new(8.0, 16.0);
+        self.jiggle
+            .lock()
+            .get_or_insert_with(|| LIMIT.full_bucket(now))
+            .consume_one(LIMIT, now)
     }
 }
 
@@ -127,8 +92,7 @@ impl ServerState {
         if megabits <= 0 || bytes == 0 {
             return true;
         }
-        const MEGABITS_TO_BYTES: f64 = 125_000.0;
-        let rate = megabits as f64 * MEGABITS_TO_BYTES;
+        let rate = RateLimit::bandwidth(megabits as f64);
         self.peer_runtime(peer_id)
             .is_some_and(|runtime| runtime.allow_scene(rate, bytes, Instant::now()))
     }
@@ -155,21 +119,27 @@ mod tests {
         let now = Instant::now();
         old.runtime.subscribe(vec![5, 5, 42]);
         old.runtime.uplink.lock().capture(42, &[9, 8]);
-        assert!(old.runtime.allow_scene(100.0, 240, now));
+        assert!(old
+            .runtime
+            .allow_scene(RateLimit::new(100.0, 200.0), 240, now));
         for _ in 0..16 {
             assert!(old.runtime.allow_jiggle(now));
         }
         drop(old);
         let next = crate::tests::test_connected_peer(7);
         assert!(!snapshot.runtime.allow_jiggle(now));
-        assert!(!snapshot.runtime.allow_scene(100.0, 1, now));
+        assert!(!snapshot
+            .runtime
+            .allow_scene(RateLimit::new(100.0, 200.0), 1, now));
         assert_eq!(
             snapshot.message_subscriptions().as_deref(),
             Some(&HashSet::from([5, 42]))
         );
         assert_eq!(snapshot.runtime.uplink.lock().baseline, [9, 8]);
         assert!(next.runtime.allow_jiggle(now));
-        assert!(next.runtime.allow_scene(100.0, 240, now));
+        assert!(next
+            .runtime
+            .allow_scene(RateLimit::new(100.0, 200.0), 240, now));
         assert_eq!(next.message_subscriptions(), None);
         assert!(next.runtime.uplink.lock().baseline.is_empty());
         let weak = Arc::downgrade(&snapshot.runtime);

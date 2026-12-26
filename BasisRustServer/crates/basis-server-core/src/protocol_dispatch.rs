@@ -86,7 +86,7 @@ pub(super) async fn handle_message(
         | channels::PLAYER_AVATAR_MEDIUM_ADDITIONAL_LARGE
         | channels::PLAYER_AVATAR_HIGH_LARGE
         | channels::PLAYER_AVATAR_HIGH_ADDITIONAL_LARGE => {
-            let strip_additional = state.global_state.read().additional_avatar_data_lock
+            let strip_additional = state.config.read().additional_avatar_data_lock
                 && channels::channel_has_additional_data(channel);
             let ingest_channel = if strip_additional {
                 channel - 1
@@ -173,7 +173,7 @@ pub(super) async fn handle_message(
         channels::CAMERA_PIP_STATE => player::pip_state(state, peer, &payload).await?,
         channels::CAMERA_PIP_POSITION => player::pip_position(state, peer, &payload).await?,
         channels::ADMIN => {
-            Box::pin(handle_admin_message(state, peer, &payload)).await?;
+            Box::pin(admin::handle_admin_message(state, peer, payload)).await?;
         }
         channels::P2P => player::signal(state, peer, &payload).await?,
         channels::SERVER_STATISTICS => {
@@ -198,7 +198,7 @@ pub(super) async fn handle_message(
             if admin_runtime::is_voice_muted(state, peer) {
                 return Ok(());
             }
-            if !state.global_state.read().voice_chat_locked
+            if !state.config.read().voice_chat_locked
                 || peer_has_permission(
                     state,
                     peer,
@@ -214,7 +214,7 @@ pub(super) async fn handle_message(
             {
                 return Ok(());
             }
-            if !state.global_state.read().voice_chat_locked
+            if !state.config.read().voice_chat_locked
                 || peer_has_permission(
                     state,
                     peer,

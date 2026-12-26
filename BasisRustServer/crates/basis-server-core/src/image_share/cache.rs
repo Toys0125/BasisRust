@@ -11,7 +11,9 @@ use basis_server_config::ServerConfig;
 use bytes::Bytes;
 use parking_lot::{RwLock, RwLockReadGuard};
 
-pub const IMAGE_MANAGER_IDENTIFIER: &str = "BasisImagePickupManager";
+use super::wire::{
+    read_i32, read_id, read_spawn_header, Opcode, HEADER_BYTES, POSE_BYTES, TRANSFORM_BYTES,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct CachePeers<'a> {
@@ -19,19 +21,6 @@ pub(crate) struct CachePeers<'a> {
     pub animation_allowed: &'a dyn Fn(u16) -> bool,
 }
 
-const OP_SPAWN: u8 = 1;
-const OP_CHUNK: u8 = 2;
-const OP_TRANSFORM: u8 = 3;
-const OP_DESPAWN: u8 = 4;
-const OP_ANIMATION_SPAWN: u8 = 6;
-const OP_ANIMATION_CHUNK: u8 = 7;
-const OP_SERVER_CACHE_STATE: u8 = 8;
-const OP_SERVER_CACHE_OFFER: u8 = 9;
-const OP_SERVER_CACHE_REQUEST: u8 = 10;
-const HEADER_BYTES: usize = 17;
-const POSE_BYTES: usize = 28;
-const TRANSFORM_BYTES: usize = HEADER_BYTES + POSE_BYTES + 4;
-const MAX_OWNER_NAME_BYTES: usize = 1024;
 const BYTES_PER_MEGABYTE: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -98,11 +87,38 @@ impl CachedImage {
     fn animation_complete(&self) -> bool {
         self.animation_spawn.is_some() && self.animation_chunks_held == self.animation_chunks.len()
     }
+
+    fn wrap_replays(&mut self, recipient: u16, payloads: Vec<Bytes>) -> Vec<CacheSend> {
+        self.replay_payloads
+            .retain(|handle| handle.strong_count() > 0);
+        self.replay_payloads.reserve(payloads.len());
+        payloads
+            .into_iter()
+            .map(|bytes| {
+                let payload = ReplayPayload::new(bytes);
+                self.replay_payloads.push(Arc::downgrade(&payload.0));
+                CacheSend {
+                    recipient,
+                    owner: self.owner,
+                    payload,
+                    paced: true,
+                }
+            })
+            .collect()
+    }
+
+    fn cancel_replays(&self) {
+        for payload in self.replay_payloads.iter().filter_map(Weak::upgrade) {
+            payload.write().take();
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct ImageCache {
     images: HashMap<[u8; 16], CachedImage>,
+    // Only owners with retained bytes participate in the fair-share calculation.
+    owner_bytes: HashMap<u16, u64>,
     total_bytes: u64,
     sequence: u64,
 }
@@ -123,18 +139,16 @@ impl ImageCache {
             .count()
     }
 
-    #[cfg(test)]
     fn bytes_held_for(&self, owner: u16) -> u64 {
-        self.owner_bytes(owner)
+        self.owner_bytes.get(&owner).copied().unwrap_or(0)
     }
 
     pub(crate) fn reset(&mut self) {
         for image in self.images.values() {
-            for payload in image.replay_payloads.iter().filter_map(Weak::upgrade) {
-                payload.write().take();
-            }
+            image.cancel_replays();
         }
         self.images.clear();
+        self.owner_bytes.clear();
         self.total_bytes = 0;
         self.sequence = 0;
     }
@@ -155,8 +169,8 @@ impl ImageCache {
         if !config.image_cache_enabled || payload.len() < HEADER_BYTES {
             return effects;
         }
-        match payload[0] {
-            OP_SPAWN => {
+        match Opcode::read(payload) {
+            Some(Opcode::Spawn) => {
                 self.observe_spawn(
                     owner,
                     payload,
@@ -166,26 +180,32 @@ impl ImageCache {
                     &mut effects,
                 );
             }
-            OP_CHUNK => {
+            Some(Opcode::Chunk) => {
                 self.observe_chunk(owner, payload, false, peers, config, &mut effects);
             }
-            OP_TRANSFORM => {
+            Some(Opcode::Transform) => {
                 self.observe_transform(payload, config, &mut effects);
             }
-            OP_SERVER_CACHE_REQUEST => {
+            Some(Opcode::CacheRequest) => {
                 effects
                     .sends
                     .extend(self.request(owner, payload, allow_animation, config));
             }
-            OP_ANIMATION_SPAWN => {
+            Some(Opcode::AnimationSpawn) => {
                 self.observe_animation_spawn(owner, payload, config, &mut effects);
             }
-            OP_ANIMATION_CHUNK => {
+            Some(Opcode::AnimationChunk) => {
                 self.observe_chunk(owner, payload, true, peers, config, &mut effects);
             }
-            OP_DESPAWN => {
+            Some(Opcode::Despawn) => {
                 if let Some(id) = read_id(payload) {
-                    self.remove_image(id, owner, true, &mut effects);
+                    if self
+                        .images
+                        .get(&id)
+                        .is_some_and(|image| image.owner == owner)
+                    {
+                        self.drop_image(id, &mut effects);
+                    }
                 }
             }
             _ => {}
@@ -245,7 +265,6 @@ impl ImageCache {
         } else {
             seed_already_held(&mut image, recipients);
         }
-        self.total_bytes += cost;
         self.images.insert(id, image);
     }
 
@@ -290,7 +309,6 @@ impl ImageCache {
         image.animation_spawn = Some(Bytes::copy_from_slice(payload));
         image.animation_chunks = vec![None; count as usize];
         image.bytes += cost;
-        self.total_bytes += cost;
     }
 
     fn observe_chunk(
@@ -355,7 +373,6 @@ impl ImageCache {
                 image.animation_complete() && image.still_complete(),
             )
         };
-        self.total_bytes += cost;
 
         if !animation && still_complete {
             effects.sends.push(cache_state_send(owner, id, true));
@@ -418,7 +435,6 @@ impl ImageCache {
             .expect("entry remains after reservation");
         if first {
             image.bytes += TRANSFORM_BYTES as u64;
-            self.total_bytes += TRANSFORM_BYTES as u64;
         }
         image.transform = Some(Bytes::copy_from_slice(payload));
     }
@@ -443,8 +459,8 @@ impl ImageCache {
         if cost > share {
             return false;
         }
-        while self.owner_bytes(owner).saturating_add(cost) > share {
-            let Some(id) = self.oldest_owned(owner, Some(exclude)) else {
+        while self.bytes_held_for(owner).saturating_add(cost) > share {
+            let Some(id) = self.oldest_owned(owner, exclude) else {
                 return false;
             };
             self.drop_image(id, effects);
@@ -455,13 +471,16 @@ impl ImageCache {
             };
             self.drop_image(id, effects);
         }
+        // Every successful reservation is committed to the protected image.
+        // Failed reservations may evict old images, but never charge the new bytes.
+        self.total_bytes += cost;
+        *self.owner_bytes.entry(owner).or_default() += cost;
         true
     }
 
     fn owner_share(&self, owner: u16, cap: u64, config: &ServerConfig) -> u64 {
-        let mut owners: HashSet<u16> = self.images.values().map(|image| image.owner).collect();
-        owners.insert(owner);
-        let fair = cap / owners.len().max(1) as u64;
+        let owners = self.owner_bytes.len() + usize::from(!self.owner_bytes.contains_key(&owner));
+        let fair = cap / owners as u64;
         let floor = if config.image_cache_minimum_per_owner_megabytes > 0 {
             (config.image_cache_minimum_per_owner_megabytes as u64)
                 .saturating_mul(BYTES_PER_MEGABYTE)
@@ -472,61 +491,35 @@ impl ImageCache {
         fair.max(floor)
     }
 
-    fn owner_bytes(&self, owner: u16) -> u64 {
-        self.images
-            .values()
-            .filter(|image| image.owner == owner)
-            .map(|image| image.bytes)
-            .sum()
-    }
-
-    fn oldest_owned(&self, owner: u16, exclude: Option<[u8; 16]>) -> Option<[u8; 16]> {
+    fn oldest_owned(&self, owner: u16, exclude: [u8; 16]) -> Option<[u8; 16]> {
         self.images
             .iter()
-            .filter(|(id, image)| image.owner == owner && Some(**id) != exclude)
+            .filter(|(id, image)| image.owner == owner && **id != exclude)
             .min_by_key(|(_, image)| image.sequence)
             .map(|(id, _)| *id)
     }
 
     fn oldest_of_heaviest_owner(&self, exclude: [u8; 16]) -> Option<[u8; 16]> {
-        let mut held: HashMap<u16, u64> = HashMap::new();
-        for image in self.images.values() {
-            *held.entry(image.owner).or_default() += image.bytes;
-        }
-        let heaviest = held.into_iter().max_by_key(|(_, bytes)| *bytes)?.0;
-        self.oldest_owned(heaviest, Some(exclude))
+        let (&heaviest, _) = self.owner_bytes.iter().max_by_key(|(_, bytes)| *bytes)?;
+        self.oldest_owned(heaviest, exclude)
     }
 
-    fn drop_image(&mut self, id: [u8; 16], effects: &mut CacheEffects) -> bool {
+    fn drop_image(&mut self, id: [u8; 16], effects: &mut CacheEffects) {
         let Some(image) = self.images.remove(&id) else {
-            return false;
+            return;
         };
-        let still_complete = image.still_complete();
-        for payload in image.replay_payloads.iter().filter_map(Weak::upgrade) {
-            payload.write().take();
+        image.cancel_replays();
+        self.total_bytes -= image.bytes;
+        let held = self
+            .owner_bytes
+            .get_mut(&image.owner)
+            .expect("cached owner");
+        *held -= image.bytes;
+        if *held == 0 {
+            self.owner_bytes.remove(&image.owner);
         }
-        self.total_bytes = self.total_bytes.saturating_sub(image.bytes);
-        if still_complete {
+        if image.still_complete() {
             effects.sends.push(cache_state_send(image.owner, id, false));
-        }
-        true
-    }
-
-    fn remove_image(
-        &mut self,
-        id: [u8; 16],
-        requester: u16,
-        owner_only: bool,
-        effects: &mut CacheEffects,
-    ) -> bool {
-        if self
-            .images
-            .get(&id)
-            .is_some_and(|image| !owner_only || image.owner == requester)
-        {
-            self.drop_image(id, effects)
-        } else {
-            false
         }
     }
 
@@ -576,7 +569,7 @@ impl ImageCache {
         }
         image.offered.insert(peer);
         let mut payload = build_spawn(image);
-        *payload.first_mut()? = OP_SERVER_CACHE_OFFER;
+        *payload.first_mut()? = Opcode::CacheOffer as u8;
         Some(CacheSend {
             recipient: peer,
             owner: peer,
@@ -585,7 +578,7 @@ impl ImageCache {
         })
     }
 
-    /// Serve an opcode-10 request. The C# cache trusts the offered-payload request handshake and
+    /// Serve a cache request. The C# cache trusts the offered-payload request handshake and
     /// only requires a complete still; it does not require server-side proof of the prior offer.
     pub(crate) fn request(
         &mut self,
@@ -596,7 +589,7 @@ impl ImageCache {
     ) -> Vec<CacheSend> {
         if !config.image_cache_enabled
             || payload.len() < HEADER_BYTES
-            || payload[0] != OP_SERVER_CACHE_REQUEST
+            || Opcode::read(payload) != Some(Opcode::CacheRequest)
         {
             return Vec::new();
         }
@@ -610,7 +603,6 @@ impl ImageCache {
             return Vec::new();
         }
         image.offered.insert(peer);
-        let owner = image.owner;
         let mut payloads = vec![Bytes::from(build_spawn(image))];
         if let Some(transform) = &image.transform {
             payloads.push(transform.clone());
@@ -619,23 +611,7 @@ impl ImageCache {
         if allow_animation && image.animation_complete() && image.animation_delivered.insert(peer) {
             append_animation(image, &mut payloads);
         }
-        let sends = payloads
-            .into_iter()
-            .map(|payload| {
-                let replay = ReplayPayload::new(payload);
-                image.replay_payloads.push(Arc::downgrade(&replay.0));
-                CacheSend {
-                    recipient: peer,
-                    owner,
-                    payload: replay,
-                    paced: true,
-                }
-            })
-            .collect();
-        image
-            .replay_payloads
-            .retain(|payload| payload.strong_count() > 0);
-        sends
+        image.wrap_replays(peer, payloads)
     }
 
     pub(crate) fn resume_animations(
@@ -685,68 +661,9 @@ impl ImageCache {
         {
             return None;
         }
-        let owner = image.owner;
         let mut payloads = Vec::new();
         append_animation(image, &mut payloads);
-        let sends = payloads
-            .into_iter()
-            .map(|payload| {
-                let replay = ReplayPayload::new(payload);
-                image.replay_payloads.push(Arc::downgrade(&replay.0));
-                CacheSend {
-                    recipient: peer,
-                    owner,
-                    payload: replay,
-                    paced: true,
-                }
-            })
-            .collect();
-        image
-            .replay_payloads
-            .retain(|payload| payload.strong_count() > 0);
-        Some(sends)
-    }
-}
-
-/// Return true only for a complete client image data frame. The image upload
-/// allowance is reserved for the manager's known data opcodes; control and
-/// malformed messages stay subject to ordinary upload admission.
-pub(crate) fn is_valid_image_upload(payload: &[u8]) -> bool {
-    if payload.len() < HEADER_BYTES {
-        return false;
-    }
-    match payload[0] {
-        OP_SPAWN => {
-            let Some((chunk_count, pose_offset)) = read_spawn_header(payload) else {
-                return false;
-            };
-            chunk_count > 0 && pose_offset.checked_add(POSE_BYTES) == Some(payload.len())
-        }
-        OP_CHUNK | OP_ANIMATION_CHUNK => {
-            const CHUNK_DATA_OFFSET: usize = HEADER_BYTES + 8;
-            let Some(index) = read_i32(payload, HEADER_BYTES) else {
-                return false;
-            };
-            let Some(size) = read_i32(payload, HEADER_BYTES + 4) else {
-                return false;
-            };
-            index >= 0
-                && size >= 0
-                && usize::try_from(size)
-                    .ok()
-                    .and_then(|size| CHUNK_DATA_OFFSET.checked_add(size))
-                    == Some(payload.len())
-        }
-        OP_TRANSFORM => payload.len() == TRANSFORM_BYTES,
-        OP_DESPAWN => payload.len() == HEADER_BYTES,
-        OP_ANIMATION_SPAWN => {
-            // opcode + id + format + total bytes + chunk count + epoch
-            const ANIMATION_SPAWN_BYTES: usize = HEADER_BYTES + 1 + 4 + 4 + 8;
-            payload.len() == ANIMATION_SPAWN_BYTES
-                && read_i32(payload, HEADER_BYTES + 1 + 4).is_some_and(|count| count > 0)
-                && read_i32(payload, HEADER_BYTES + 1).is_some_and(|size| size >= 0)
-        }
-        _ => false,
+        Some(image.wrap_replays(peer, payloads))
     }
 }
 
@@ -756,51 +673,6 @@ fn seed_already_held(image: &mut CachedImage, peers: &[u16]) {
         image.delivered.insert(*peer);
         image.animation_delivered.insert(*peer);
     }
-}
-
-fn read_id(payload: &[u8]) -> Option<[u8; 16]> {
-    let raw = payload.get(1..HEADER_BYTES)?;
-    let mut id = [0; 16];
-    id.copy_from_slice(raw);
-    Some(id)
-}
-
-fn read_i32(payload: &[u8], offset: usize) -> Option<i32> {
-    let end = offset.checked_add(4)?;
-    Some(i32::from_le_bytes(
-        payload.get(offset..end)?.try_into().ok()?,
-    ))
-}
-
-fn read_spawn_header(payload: &[u8]) -> Option<(i32, usize)> {
-    let mut offset = HEADER_BYTES.checked_add(2)?;
-    let mut length: usize = 0;
-    let mut shift = 0;
-    loop {
-        let piece = *payload.get(offset)?;
-        offset += 1;
-        if shift > 28 {
-            return None;
-        }
-        length |= ((piece & 0x7f) as usize).checked_shl(shift)?;
-        if piece & 0x80 == 0 {
-            break;
-        }
-        shift += 7;
-    }
-    if length > MAX_OWNER_NAME_BYTES || offset.checked_add(length)? > payload.len() {
-        return None;
-    }
-    offset += length;
-    let width = read_i32(payload, offset)?;
-    let height = read_i32(payload, offset.checked_add(4)?)?;
-    let total_bytes = read_i32(payload, offset.checked_add(8)?)?;
-    if width <= 0 || height <= 0 || total_bytes < 0 {
-        return None;
-    }
-    offset = offset.checked_add(12)?;
-    let total_chunks = read_i32(payload, offset)?;
-    Some((total_chunks, offset.checked_add(4)?))
 }
 
 fn build_spawn(image: &CachedImage) -> Vec<u8> {
@@ -829,7 +701,7 @@ fn append_animation(image: &CachedImage, out: &mut Vec<Bytes>) {
 
 fn cache_state_send(owner: u16, id: [u8; 16], held: bool) -> CacheSend {
     let mut payload = Vec::with_capacity(HEADER_BYTES + 1);
-    payload.push(OP_SERVER_CACHE_STATE);
+    payload.push(Opcode::CacheState as u8);
     payload.extend_from_slice(&id);
     payload.push(u8::from(held));
     CacheSend {
@@ -843,13 +715,14 @@ fn cache_state_send(owner: u16, id: [u8; 16], held: bool) -> CacheSend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image_share::wire::is_valid_image_upload;
 
     fn config() -> ServerConfig {
         ServerConfig::default()
     }
 
     fn spawn(id: u8, owner: u16, chunks: i32, x: f32) -> Vec<u8> {
-        let mut payload = vec![OP_SPAWN];
+        let mut payload = vec![Opcode::Spawn as u8];
         payload.extend([id; 16]);
         payload.extend_from_slice(&owner.to_le_bytes());
         payload.push(5); // BinaryWriter's seven-bit string length for "owner".
@@ -874,7 +747,7 @@ mod tests {
     }
 
     fn transform(id: u8, x: f32) -> Vec<u8> {
-        let mut payload = vec![OP_TRANSFORM];
+        let mut payload = vec![Opcode::Transform as u8];
         payload.extend([id; 16]);
         payload.extend_from_slice(&x.to_le_bytes());
         for value in [0.0_f32, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0] {
@@ -885,9 +758,9 @@ mod tests {
 
     #[test]
     fn image_upload_validation_covers_all_data_opcodes_and_exact_lengths() {
-        let mut despawn = vec![OP_DESPAWN];
+        let mut despawn = vec![Opcode::Despawn as u8];
         despawn.extend([1; 16]);
-        let mut animation = vec![OP_ANIMATION_SPAWN];
+        let mut animation = vec![Opcode::AnimationSpawn as u8];
         animation.extend([1; 16]);
         animation.push(2);
         animation.extend(4_i32.to_le_bytes());
@@ -895,13 +768,13 @@ mod tests {
         animation.extend(0_i64.to_le_bytes());
         let frames = [
             spawn(1, 7, 1, 0.0),
-            chunk(1, 0, 4, OP_CHUNK),
-            chunk(1, 0, 0, OP_CHUNK),
+            chunk(1, 0, 4, Opcode::Chunk as u8),
+            chunk(1, 0, 0, Opcode::Chunk as u8),
             transform(1, 0.0),
             despawn,
             animation.clone(),
-            chunk(1, 0, 4, OP_ANIMATION_CHUNK),
-            chunk(1, 0, 0, OP_ANIMATION_CHUNK),
+            chunk(1, 0, 4, Opcode::AnimationChunk as u8),
+            chunk(1, 0, 0, Opcode::AnimationChunk as u8),
         ];
         for frame in frames {
             assert!(is_valid_image_upload(&frame), "valid opcode {}", frame[0]);
@@ -916,7 +789,7 @@ mod tests {
             extra.push(0);
             assert!(!is_valid_image_upload(&extra));
         }
-        for opcode in [OP_CHUNK, OP_ANIMATION_CHUNK] {
+        for opcode in [Opcode::Chunk as u8, Opcode::AnimationChunk as u8] {
             for offset in [HEADER_BYTES, HEADER_BYTES + 4] {
                 let mut invalid = chunk(1, 0, 4, opcode);
                 invalid[offset..offset + 4].copy_from_slice(&(-1_i32).to_le_bytes());
@@ -936,9 +809,9 @@ mod tests {
         assert!(!is_valid_image_upload(&spawn(1, 7, -1, 0.0)));
         for opcode in [
             5,
-            OP_SERVER_CACHE_STATE,
-            OP_SERVER_CACHE_OFFER,
-            OP_SERVER_CACHE_REQUEST,
+            Opcode::CacheState as u8,
+            Opcode::CacheOffer as u8,
+            Opcode::CacheRequest as u8,
         ] {
             let mut control = vec![opcode];
             control.extend([1; 16]);
@@ -967,13 +840,49 @@ mod tests {
                 cache.observe(7, &spawn(1, 7, 2, 0.0), &[], peers, true, &config);
                 assert_eq!(calls.get(), usize::from(enabled));
                 cache.observe(7, &transform(1, 2.0), &[], peers, true, &config);
-                cache.observe(7, &chunk(1, 0, 4, OP_CHUNK), &[], peers, true, &config);
+                cache.observe(
+                    7,
+                    &chunk(1, 0, 4, Opcode::Chunk as u8),
+                    &[],
+                    peers,
+                    true,
+                    &config,
+                );
                 cache.observe(7, &spawn(2, 7, 2, 0.0), &[7], peers, true, &config);
                 assert_eq!(calls.get(), usize::from(enabled));
-                cache.observe(7, &chunk(1, 1, 4, OP_CHUNK), &[], peers, true, &config);
+                cache.observe(
+                    7,
+                    &chunk(1, 1, 4, Opcode::Chunk as u8),
+                    &[],
+                    peers,
+                    true,
+                    &config,
+                );
                 assert_eq!(calls.get(), 2 * usize::from(enabled));
             }
         }
+    }
+
+    fn assert_accounting(cache: &ImageCache) {
+        let mut by_owner = HashMap::<u16, u64>::new();
+        for image in cache.images.values() {
+            let slots = image.chunks.len() + image.animation_chunks.len();
+            let bytes = image.spawn.len()
+                + image.transform.as_ref().map_or(0, Bytes::len)
+                + image.animation_spawn.as_ref().map_or(0, Bytes::len)
+                + slots * size_of::<Option<Bytes>>()
+                + image
+                    .chunks
+                    .iter()
+                    .chain(&image.animation_chunks)
+                    .flatten()
+                    .map(Bytes::len)
+                    .sum::<usize>();
+            assert_eq!(image.bytes, bytes as u64);
+            *by_owner.entry(image.owner).or_default() += bytes as u64;
+        }
+        assert_eq!(cache.total_bytes(), by_owner.values().sum::<u64>());
+        assert_eq!(cache.owner_bytes, by_owner);
     }
 
     fn observe(
@@ -983,7 +892,7 @@ mod tests {
         connected: &[u16],
         config: &ServerConfig,
     ) -> CacheEffects {
-        cache.observe(
+        let effects = cache.observe(
             owner,
             payload,
             &[],
@@ -993,7 +902,9 @@ mod tests {
             },
             true,
             config,
-        )
+        );
+        assert_accounting(cache);
+        effects
     }
 
     #[test]
@@ -1011,17 +922,29 @@ mod tests {
             true,
             &config,
         );
-        observe(&mut cache, 7, &chunk(1, 0, 4, OP_CHUNK), &[7, 9], &config);
-        let completed = observe(&mut cache, 7, &chunk(1, 1, 4, OP_CHUNK), &[7, 9], &config);
+        observe(
+            &mut cache,
+            7,
+            &chunk(1, 0, 4, Opcode::Chunk as u8),
+            &[7, 9],
+            &config,
+        );
+        let completed = observe(
+            &mut cache,
+            7,
+            &chunk(1, 1, 4, Opcode::Chunk as u8),
+            &[7, 9],
+            &config,
+        );
         assert_eq!(cache.servable_count(), 1);
         assert_eq!(completed.sends.len(), 2); // held notice + offer to peer 9
         assert_eq!(
             completed.sends[0].payload.snapshot()[0],
-            OP_SERVER_CACHE_STATE
+            Opcode::CacheState as u8
         );
         assert_eq!(
             completed.sends[1].payload.snapshot()[0],
-            OP_SERVER_CACHE_OFFER
+            Opcode::CacheOffer as u8
         );
         assert_eq!(completed.sends[1].owner, 9);
         assert_eq!(
@@ -1033,16 +956,16 @@ mod tests {
             12.5
         );
 
-        let mut request = vec![OP_SERVER_CACHE_REQUEST];
+        let mut request = vec![Opcode::CacheRequest as u8];
         request.extend([1; 16]);
         let replay = cache.request(9, &request, true, &config);
         assert_eq!(replay.len(), 3);
         assert!(replay
             .iter()
             .all(|send| send.owner == 7 && send.recipient == 9 && send.paced));
-        assert_eq!(replay[0].payload.snapshot()[0], OP_SPAWN);
-        assert_eq!(replay[1].payload.snapshot()[0], OP_CHUNK);
-        assert_eq!(replay[2].payload.snapshot()[0], OP_CHUNK);
+        assert_eq!(replay[0].payload.snapshot()[0], Opcode::Spawn as u8);
+        assert_eq!(replay[1].payload.snapshot()[0], Opcode::Chunk as u8);
+        assert_eq!(replay[2].payload.snapshot()[0], Opcode::Chunk as u8);
         assert!(cache.request(9, &request, true, &config).is_empty());
     }
 
@@ -1058,7 +981,13 @@ mod tests {
             true,
             config,
         );
-        observe(cache, 7, &chunk(id, 0, 128, OP_CHUNK), &[7, 9], config);
+        observe(
+            cache,
+            7,
+            &chunk(id, 0, 128, Opcode::Chunk as u8),
+            &[7, 9],
+            config,
+        );
     }
 
     #[test]
@@ -1067,7 +996,7 @@ mod tests {
         for removal in 0..4 {
             let mut cache = ImageCache::default();
             completed_image(&mut cache, 1, &config);
-            let mut request = vec![OP_SERVER_CACHE_REQUEST];
+            let mut request = vec![Opcode::CacheRequest as u8];
             request.extend([1; 16]);
             let queued = cache.request(9, &request, false, &config);
             assert!(!queued.is_empty());
@@ -1076,7 +1005,10 @@ mod tests {
             assert!(!chunk_buffer.is_unique());
             match removal {
                 0 => {
-                    let despawn = [OP_DESPAWN].into_iter().chain([1; 16]).collect::<Vec<_>>();
+                    let despawn = [Opcode::Despawn as u8]
+                        .into_iter()
+                        .chain([1; 16])
+                        .collect::<Vec<_>>();
                     observe(&mut cache, 7, &despawn, &[7, 9], &config);
                 }
                 1 => {
@@ -1087,6 +1019,7 @@ mod tests {
                     cache.remove_player(7);
                 }
             }
+            assert_accounting(&cache);
             assert_eq!(retained.len(), 0);
             assert!(retained.read().is_none());
             assert!(queued.iter().all(|send| send.payload.read().is_none()));
@@ -1102,7 +1035,7 @@ mod tests {
         let config = config();
         let mut cache = ImageCache::default();
         completed_image(&mut cache, 1, &config);
-        let mut request = vec![OP_SERVER_CACHE_REQUEST];
+        let mut request = vec![Opcode::CacheRequest as u8];
         request.extend([1; 16]);
         drop(cache.request(9, &request, false, &config));
         assert_eq!(cache.images[&[1; 16]].replay_payloads.len(), 2);
@@ -1113,7 +1046,7 @@ mod tests {
 
     #[test]
     fn slow_download_churn_releases_evicted_buffers_and_invalidates_taken_batches() {
-        use crate::image_governor::{ImageBandwidthGovernor, PendingPayload};
+        use crate::image_share::governor::{ImageBandwidthGovernor, PendingPayload};
         let mut config = config();
         config.image_cache_max_megabytes = 1;
         config.image_cache_minimum_per_owner_megabytes = 0;
@@ -1127,11 +1060,11 @@ mod tests {
             observe(
                 &mut cache,
                 7,
-                &chunk(id, 0, 300_000, OP_CHUNK),
+                &chunk(id, 0, 300_000, Opcode::Chunk as u8),
                 &[7],
                 &config,
             );
-            let request = [OP_SERVER_CACHE_REQUEST]
+            let request = [Opcode::CacheRequest as u8]
                 .into_iter()
                 .chain([id; 16])
                 .collect::<Vec<_>>();
@@ -1179,14 +1112,14 @@ mod tests {
         let mut cache = ImageCache::default();
         completed_image(&mut cache, 1, &config);
         observe(&mut cache, 9, &transform(1, 25.0), &[7, 9], &config);
-        let mut request = vec![OP_SERVER_CACHE_REQUEST];
+        let mut request = vec![Opcode::CacheRequest as u8];
         request.extend([1; 16]);
         let replay = cache.request(8, &request, false, &config);
         assert_eq!(
             f32::from_le_bytes(replay[0].payload.snapshot()[41..45].try_into().unwrap()),
             25.0
         );
-        assert_eq!(replay[1].payload.snapshot()[0], OP_TRANSFORM);
+        assert_eq!(replay[1].payload.snapshot()[0], Opcode::Transform as u8);
         assert!(replay.iter().all(|send| send.owner == 7));
     }
 
@@ -1208,21 +1141,21 @@ mod tests {
         let done = observe(
             &mut cache,
             7,
-            &chunk(2, 0, 2, OP_CHUNK),
+            &chunk(2, 0, 2, Opcode::Chunk as u8),
             &[7, 9, 11],
             &config,
         );
         assert_eq!(
             done.sends
                 .iter()
-                .filter(|send| send.payload.snapshot()[0] == OP_SERVER_CACHE_OFFER)
+                .filter(|send| send.payload.snapshot()[0] == Opcode::CacheOffer as u8)
                 .count(),
             1
         );
         assert_eq!(
             done.sends
                 .iter()
-                .find(|send| send.payload.snapshot()[0] == OP_SERVER_CACHE_OFFER)
+                .find(|send| send.payload.snapshot()[0] == Opcode::CacheOffer as u8)
                 .unwrap()
                 .recipient,
             11
@@ -1230,7 +1163,10 @@ mod tests {
         let wrong_owner = observe(
             &mut cache,
             11,
-            &[OP_DESPAWN].into_iter().chain([2; 16]).collect::<Vec<_>>(),
+            &[Opcode::Despawn as u8]
+                .into_iter()
+                .chain([2; 16])
+                .collect::<Vec<_>>(),
             &[],
             &config,
         );
@@ -1239,7 +1175,10 @@ mod tests {
         observe(
             &mut cache,
             7,
-            &[OP_DESPAWN].into_iter().chain([2; 16]).collect::<Vec<_>>(),
+            &[Opcode::Despawn as u8]
+                .into_iter()
+                .chain([2; 16])
+                .collect::<Vec<_>>(),
             &[],
             &config,
         );
@@ -1255,7 +1194,7 @@ mod tests {
         assert_eq!(cache.count(), 0);
 
         observe(&mut cache, 7, &spawn(4, 7, 2, 0.0), &[], &config);
-        let mut request = vec![OP_SERVER_CACHE_REQUEST];
+        let mut request = vec![Opcode::CacheRequest as u8];
         request.extend([4; 16]);
         assert!(cache.request(9, &request, true, &config).is_empty());
     }
@@ -1265,7 +1204,7 @@ mod tests {
         let config = config();
         let mut cache = ImageCache::default();
         observe(&mut cache, 7, &spawn(5, 7, 1, 0.0), &[], &config);
-        let mut anim = vec![OP_ANIMATION_SPAWN];
+        let mut anim = vec![Opcode::AnimationSpawn as u8];
         anim.extend([5; 16]);
         anim.push(2);
         anim.extend_from_slice(&4_i32.to_le_bytes());
@@ -1275,18 +1214,30 @@ mod tests {
         observe(
             &mut cache,
             7,
-            &chunk(5, 0, 4, OP_ANIMATION_CHUNK),
+            &chunk(5, 0, 4, Opcode::AnimationChunk as u8),
             &[],
             &config,
         );
-        observe(&mut cache, 7, &chunk(5, 0, 4, OP_CHUNK), &[], &config);
-        let mut request = vec![OP_SERVER_CACHE_REQUEST];
+        observe(
+            &mut cache,
+            7,
+            &chunk(5, 0, 4, Opcode::Chunk as u8),
+            &[],
+            &config,
+        );
+        let mut request = vec![Opcode::CacheRequest as u8];
         request.extend([5; 16]);
         assert_eq!(cache.request(9, &request, false, &config).len(), 2);
         let resumed = cache.resume_animations(&[9], &config);
         assert_eq!(resumed.len(), 2);
-        assert_eq!(resumed[0].payload.snapshot()[0], OP_ANIMATION_SPAWN);
-        assert_eq!(resumed[1].payload.snapshot()[0], OP_ANIMATION_CHUNK);
+        assert_eq!(
+            resumed[0].payload.snapshot()[0],
+            Opcode::AnimationSpawn as u8
+        );
+        assert_eq!(
+            resumed[1].payload.snapshot()[0],
+            Opcode::AnimationChunk as u8
+        );
         assert!(cache.resume_animations(&[9], &config).is_empty());
     }
 
@@ -1295,7 +1246,13 @@ mod tests {
         let config = config();
         let mut cache = ImageCache::default();
         observe(&mut cache, 7, &spawn(6, 7, 1, 0.0), &[], &config);
-        observe(&mut cache, 7, &chunk(6, 0, 8, OP_CHUNK), &[], &config);
+        observe(
+            &mut cache,
+            7,
+            &chunk(6, 0, 8, Opcode::Chunk as u8),
+            &[],
+            &config,
+        );
         assert!(cache.total_bytes() > 0);
         let effects = cache.remove_player(7);
         assert_eq!(cache.total_bytes(), 0);
@@ -1303,7 +1260,7 @@ mod tests {
         assert!(effects
             .sends
             .iter()
-            .any(|send| send.payload.snapshot()[0] == OP_SERVER_CACHE_STATE));
+            .any(|send| send.payload.snapshot()[0] == Opcode::CacheState as u8));
     }
 
     #[test]
@@ -1312,32 +1269,38 @@ mod tests {
         let mut cache = ImageCache::default();
         observe(&mut cache, 7, &spawn(8, 7, 1, 1.0), &[7], &config);
         observe(&mut cache, 7, &transform(8, 42.25), &[7], &config);
-        let completed = observe(&mut cache, 7, &chunk(8, 0, 3, OP_CHUNK), &[7, 9], &config);
+        let completed = observe(
+            &mut cache,
+            7,
+            &chunk(8, 0, 3, Opcode::Chunk as u8),
+            &[7, 9],
+            &config,
+        );
         let offer = completed
             .sends
             .iter()
-            .find(|send| send.payload.snapshot()[0] == OP_SERVER_CACHE_OFFER)
+            .find(|send| send.payload.snapshot()[0] == Opcode::CacheOffer as u8)
             .unwrap();
         assert_eq!(
             f32::from_le_bytes(offer.payload.snapshot()[41..45].try_into().unwrap()),
             42.25
         );
 
-        let mut request = vec![OP_SERVER_CACHE_REQUEST];
+        let mut request = vec![Opcode::CacheRequest as u8];
         request.extend([8; 16]);
         let replay = cache.request(9, &request, false, &config);
         assert_eq!(replay.len(), 3);
-        assert_eq!(replay[0].payload.snapshot()[0], OP_SPAWN);
+        assert_eq!(replay[0].payload.snapshot()[0], Opcode::Spawn as u8);
         assert_eq!(
             f32::from_le_bytes(replay[0].payload.snapshot()[41..45].try_into().unwrap()),
             42.25
         );
-        assert_eq!(replay[1].payload.snapshot()[0], OP_TRANSFORM);
+        assert_eq!(replay[1].payload.snapshot()[0], Opcode::Transform as u8);
         assert_eq!(
             f32::from_le_bytes(replay[1].payload.snapshot()[17..21].try_into().unwrap()),
             42.25
         );
-        assert_eq!(replay[2].payload.snapshot()[0], OP_CHUNK);
+        assert_eq!(replay[2].payload.snapshot()[0], Opcode::Chunk as u8);
     }
 
     #[test]
@@ -1351,7 +1314,7 @@ mod tests {
         observe(
             &mut cache,
             7,
-            &chunk(10, 0, 400_000, OP_CHUNK),
+            &chunk(10, 0, 400_000, Opcode::Chunk as u8),
             &[7, 9],
             &config,
         );
@@ -1359,7 +1322,7 @@ mod tests {
         observe(
             &mut cache,
             9,
-            &chunk(11, 0, 400_000, OP_CHUNK),
+            &chunk(11, 0, 400_000, Opcode::Chunk as u8),
             &[7, 9],
             &config,
         );
@@ -1367,7 +1330,7 @@ mod tests {
         let replacement = observe(
             &mut cache,
             7,
-            &chunk(12, 0, 200_000, OP_CHUNK),
+            &chunk(12, 0, 200_000, Opcode::Chunk as u8),
             &[7, 9],
             &config,
         );
@@ -1377,9 +1340,94 @@ mod tests {
         assert!(cache.bytes_held_for(7) < 300_000);
         assert!(cache.bytes_held_for(9) > 400_000);
         assert!(replacement.sends.iter().any(|send| {
-            send.payload.snapshot()[0] == OP_SERVER_CACHE_STATE
+            send.payload.snapshot()[0] == Opcode::CacheState as u8
                 && send.payload.snapshot().last() == Some(&0)
         }));
+    }
+
+    #[test]
+    fn global_cap_evicts_the_oldest_image_of_the_heaviest_owner() {
+        let config = ServerConfig {
+            image_cache_max_megabytes: 1,
+            image_cache_minimum_per_owner_megabytes: 1,
+            ..config()
+        };
+        let mut cache = ImageCache::default();
+        for (id, owner, bytes) in [
+            (1, 9, 300_000),
+            (2, 7, 200_000),
+            (3, 7, 400_000),
+            (4, 8, 250_000),
+        ] {
+            observe(&mut cache, owner, &spawn(id, owner, 1, 0.0), &[], &config);
+            observe(
+                &mut cache,
+                owner,
+                &chunk(id, 0, bytes, Opcode::Chunk as u8),
+                &[],
+                &config,
+            );
+        }
+        assert_eq!(cache.servable_count(), 3);
+        assert!(!cache.images.contains_key(&[2; 16]));
+        assert_eq!(cache.owner_bytes.len(), 3);
+    }
+
+    #[test]
+    fn owner_totals_track_replacements_failed_reservations_and_last_image_removal() {
+        let config = ServerConfig {
+            image_cache_max_megabytes: 1,
+            image_cache_minimum_per_owner_megabytes: 0,
+            ..config()
+        };
+        let mut cache = ImageCache::default();
+        completed_image(&mut cache, 1, &config);
+        observe(&mut cache, 7, &spawn(2, 7, 2, 0.0), &[], &config);
+        observe(&mut cache, 9, &spawn(3, 9, 1, 0.0), &[], &config);
+        observe(&mut cache, 9, &transform(2, 1.0), &[], &config);
+        let before = cache.total_bytes();
+        observe(&mut cache, 9, &transform(2, 2.0), &[], &config);
+        observe(
+            &mut cache,
+            7,
+            &chunk(2, 0, 600_000, Opcode::Chunk as u8),
+            &[],
+            &config,
+        );
+        assert_eq!(cache.total_bytes(), before);
+
+        // The last chunk cannot fit even after evicting the other image of owner 7.
+        observe(
+            &mut cache,
+            7,
+            &chunk(2, 0, 400_000, Opcode::Chunk as u8),
+            &[],
+            &config,
+        );
+        observe(
+            &mut cache,
+            7,
+            &chunk(2, 1, 200_000, Opcode::Chunk as u8),
+            &[],
+            &config,
+        );
+        assert!(!cache.images.contains_key(&[1; 16]));
+        assert_eq!(cache.images[&[2; 16]].chunks_held, 1);
+        cache.remove_player(9);
+        assert_accounting(&cache);
+        assert_eq!(cache.owner_bytes.len(), 1);
+
+        // The remaining owner can now use the full cap.
+        observe(
+            &mut cache,
+            7,
+            &chunk(2, 1, 200_000, Opcode::Chunk as u8),
+            &[],
+            &config,
+        );
+        assert_eq!(cache.servable_count(), 1);
+        cache.reset();
+        assert_accounting(&cache);
     }
 
     #[test]

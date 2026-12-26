@@ -89,7 +89,7 @@ async fn image_relay_governor_covers_both_scene_channels_and_fanout_modes() {
     }
     let index = state
         .net_ids
-        .add_or_find_for_peer(image_cache::IMAGE_MANAGER_IDENTIFIER, 1, 10)
+        .add_or_find_for_peer(image_share::IMAGE_MANAGER_IDENTIFIER, 1, 10)
         .unwrap()
         .0;
     // Broadcast costs 39 recipients. It admits one oversized chunk, then debt
@@ -135,7 +135,7 @@ async fn image_relay_populates_cache_and_applies_gif_lock_with_permission_bypass
     add_peer(&state, 1);
     let index = state
         .net_ids
-        .add_or_find_for_peer(image_cache::IMAGE_MANAGER_IDENTIFIER, 1, 10)
+        .add_or_find_for_peer(image_share::IMAGE_MANAGER_IDENTIFIER, 1, 10)
         .unwrap()
         .0;
     // BinaryWriter spawn: opcode, GUID, owner, seven-bit name length, dimensions,
@@ -168,7 +168,7 @@ async fn image_relay_populates_cache_and_applies_gif_lock_with_permission_bypass
         (1, 1)
     );
     // Animation headers and chunks must not reach either cache or relay when locked.
-    state.global_state.write().gifs_locked = true;
+    state.config.write().gifs_locked = true;
     let mut animation = vec![6];
     animation.extend([42; 16]);
     animation.push(1);
@@ -195,7 +195,7 @@ async fn rejected_image_data_is_not_cached_but_cache_controls_still_work() {
     add_peer(&state, 2);
     let index = state
         .net_ids
-        .add_or_find_for_peer(image_cache::IMAGE_MANAGER_IDENTIFIER, 1, 10)
+        .add_or_find_for_peer(image_share::IMAGE_MANAGER_IDENTIFIER, 1, 10)
         .unwrap()
         .0;
     let spawn = |id, owner: u16| {
@@ -276,7 +276,7 @@ async fn image_manager_namespace_is_reserved_before_client_registration_and_afte
     let state = server().await;
     let index = state
         .net_ids
-        .find(image_cache::IMAGE_MANAGER_IDENTIFIER)
+        .find(image_share::IMAGE_MANAGER_IDENTIFIER)
         .expect("the server must reserve the image manager before any client registers names");
     assert_eq!(
         state.net_ids.add_or_find_for_peer("ordinary-scene", 1, 1),
@@ -287,14 +287,14 @@ async fn image_manager_namespace_is_reserved_before_client_registration_and_afte
         assert_eq!(
             state
                 .net_ids
-                .add_or_find_for_peer(image_cache::IMAGE_MANAGER_IDENTIFIER, peer, 0),
+                .add_or_find_for_peer(image_share::IMAGE_MANAGER_IDENTIFIER, peer, 0),
             Some((index, true))
         );
     }
     state.net_ids.reset();
     assert_eq!(state.net_ids.find("ordinary-scene"), None);
     assert_eq!(
-        state.net_ids.find(image_cache::IMAGE_MANAGER_IDENTIFIER),
+        state.net_ids.find(image_share::IMAGE_MANAGER_IDENTIFIER),
         Some(index)
     );
     state.shutdown().await.unwrap();
@@ -306,7 +306,7 @@ async fn upload_exemption_requires_reserved_namespace_and_valid_image_framing() 
     add_peer(&state, 1);
     let image_index = state
         .net_ids
-        .add_or_find_for_peer(image_cache::IMAGE_MANAGER_IDENTIFIER, 1, 10)
+        .add_or_find_for_peer(image_share::IMAGE_MANAGER_IDENTIFIER, 1, 10)
         .unwrap()
         .0;
     let ordinary_index = state

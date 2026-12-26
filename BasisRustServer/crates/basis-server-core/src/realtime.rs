@@ -171,7 +171,7 @@ fn voice_allowed(state: &ServerState, peer: PeerId, shout: bool) -> bool {
     state.authenticated_peers.contains_key(&peer)
         && !admin_runtime::is_voice_muted(state, peer)
         && (!shout || state.admin_runtime.is_announcing(peer))
-        && (!state.global_state.read().voice_chat_locked
+        && (!state.config.read().voice_chat_locked
             || peer_has_permission(
                 state,
                 peer,

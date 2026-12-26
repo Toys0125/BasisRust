@@ -418,7 +418,7 @@ mod tests {
 
         let (image, _) = server
             .net_ids
-            .add_or_find_for_peer(crate::image_cache::IMAGE_MANAGER_IDENTIFIER, 0, 10)
+            .add_or_find_for_peer(crate::image_share::IMAGE_MANAGER_IDENTIFIER, 0, 10)
             .unwrap();
         let mut image_chunk = vec![2];
         image_chunk.extend([0; 16]);

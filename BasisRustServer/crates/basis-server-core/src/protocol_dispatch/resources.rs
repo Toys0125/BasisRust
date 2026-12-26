@@ -107,7 +107,7 @@ pub(super) async fn unload(state: &ServerState, peer: PeerId, payload: &[u8]) ->
         .get(&peer)
         .map(|p| p.metadata.player_uuid.clone())
         .unwrap_or_default();
-    let removal_locked = state.global_state.read().content_removal_locked;
+    let removal_locked = state.config.read().content_removal_locked;
     if state
         .resources
         .unload_resource_if(&request.loaded_net_id, |resource| {

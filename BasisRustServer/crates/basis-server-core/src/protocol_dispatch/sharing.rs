@@ -73,7 +73,7 @@ pub(super) async fn content_share(state: &ServerState, peer: PeerId, payload: &[
                 return Ok(());
             }
             let moderator = has_protection_permission(state, peer);
-            let locked = state.global_state.read().content_removal_locked;
+            let locked = state.config.read().content_removal_locked;
             if let Some(server_message) = state
                 .content_share
                 .remove_authorized(peer, request, moderator, locked)

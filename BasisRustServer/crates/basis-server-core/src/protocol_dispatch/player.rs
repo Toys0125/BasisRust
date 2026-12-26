@@ -51,7 +51,7 @@ pub(super) async fn chat(state: &ServerState, peer: PeerId, payload: &[u8]) -> R
     if admin_runtime::is_text_muted(state, peer) {
         return Ok(());
     }
-    if state.global_state.read().text_chat_locked
+    if state.config.read().text_chat_locked
         && !peer_has_permission(
             state,
             peer,
@@ -86,7 +86,7 @@ pub(super) async fn change_avatar(state: &ServerState, peer: PeerId, payload: &[
         channels::AVATAR_CHANGE_KIND_FULL => {
             let avatar =
                 basis_protocol::messages::ClientAvatarChangeMessage::deserialize(&mut reader)?;
-            if state.global_state.read().avatars_locked
+            if state.config.read().avatars_locked
                 && !peer_has_permission(
                     state,
                     peer,
@@ -198,8 +198,12 @@ pub(super) async fn pip_position(state: &ServerState, peer: PeerId, payload: &[u
 pub(super) async fn signal(state: &ServerState, peer: PeerId, payload: &[u8]) -> Result<()> {
     let peers = state.authenticated_peers.clone();
     let transport = state.transport.clone();
-    let direct_connect_allowed = state.config.read().nat_punch_enabled
-        && (!state.global_state.read().direct_connect_locked
+    let (nat_enabled, direct_connect_locked) = {
+        let config = state.config.read();
+        (config.nat_punch_enabled, config.direct_connect_locked)
+    };
+    let direct_connect_allowed = nat_enabled
+        && (!direct_connect_locked
             || peer_has_permission(
                 state,
                 peer,
