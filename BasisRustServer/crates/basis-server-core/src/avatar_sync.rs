@@ -880,92 +880,121 @@ impl<'a> PacketTemplate<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameMode {
+    Current,
+    Keyframe,
+    Delta,
+}
+
+/// A missing current pose leaves tracking untouched. A missing keyframe after
+/// a valid current pose still consumes this generation, as in the direct path.
 #[derive(Clone, Copy)]
-struct TemplateChoice {
-    template: Option<u8>,
+struct FrameChoice<T> {
+    packet: Option<T>,
     valid_current: bool,
     baseline_after: Option<u64>,
     delta: bool,
+}
+
+impl<T> FrameChoice<T> {
+    #[inline]
+    fn map<U>(self, transform: impl FnOnce(T) -> U) -> FrameChoice<U> {
+        FrameChoice {
+            packet: self.packet.map(transform),
+            valid_current: self.valid_current,
+            baseline_after: self.baseline_after,
+            delta: self.delta,
+        }
+    }
+}
+
+#[inline]
+fn select_sender_frame<'a>(
+    sender: &'a PlayerAvatarState,
+    quality: BitQuality,
+    mode: FrameMode,
+    pool: &BytePool,
+    profiler: &BsrProfiler,
+    prefer_full: impl FnOnce(bool) -> bool,
+) -> FrameChoice<(FrameMode, PacketTemplate<'a>)> {
+    let current = sender.current_quality(quality, pool, profiler);
+    let mut choice = FrameChoice {
+        packet: None,
+        valid_current: current.is_some(),
+        baseline_after: None,
+        delta: false,
+    };
+    let Some(current) = current else {
+        return choice;
+    };
+    if mode == FrameMode::Delta && !prefer_full(!current.additional_data.is_empty()) {
+        if let Some(delta) = sender.delta_quality(quality, pool, profiler) {
+            choice.packet = Some((
+                FrameMode::Delta,
+                PacketTemplate::delta(delta, sender.small_id),
+            ));
+            choice.delta = true;
+            return choice;
+        }
+    }
+
+    let current_packet = PacketTemplate::full(current, sender.small_id);
+    if mode == FrameMode::Current {
+        choice.packet = Some((FrameMode::Current, current_packet));
+    } else if !sender.current_is_keyframe() && sender.generation != sender.keyframe_generation {
+        // Replaying an older keyframe would move additional data backwards.
+        // Pause deltas until a real keyframe establishes a common baseline.
+        choice.packet = Some((FrameMode::Current, current_packet));
+        choice.baseline_after = Some(NO_RECEIVER_BASELINE);
+    } else if let Some(keyframe) = sender.keyframe_quality(quality, pool, profiler) {
+        let packet = PacketTemplate::full(keyframe, sender.small_id);
+        // Share one token when current and keyframe point to the same bytes.
+        let same_packet = std::ptr::eq(packet.bytes.as_ref(), current_packet.bytes.as_ref())
+            && packet.channel == current_packet.channel
+            && packet.offset == current_packet.offset;
+        let kind = if same_packet {
+            FrameMode::Current
+        } else {
+            FrameMode::Keyframe
+        };
+        choice.packet = Some((kind, packet));
+        choice.baseline_after = Some(sender.keyframe_generation);
+    }
+    choice
+}
+
+enum SelectedPacket<'a> {
+    Direct(PacketTemplate<'a>),
+    Cohort(u8),
 }
 
 #[derive(Default)]
 struct SenderTemplates<'a> {
     sender_id: PeerId,
     packets: [OnceLock<PacketTemplate<'a>>; 12],
-    // Each mode requests either current full (bypass/deltas disabled),
-    // baseline-establishing full, or delta-if-eligible. Cache the final choice,
-    // including failed/absent packets, to avoid per-receiver materialization.
-    choices: [[OnceLock<TemplateChoice>; 3]; 4],
+    // Cache the complete choice, including absent packets, per quality/mode.
+    choices: [[OnceLock<FrameChoice<u8>>; 3]; 4],
 }
 
 impl<'a> SenderTemplates<'a> {
-    #[allow(clippy::too_many_arguments)]
+    #[inline]
     fn select(
         &self,
-        sender: &'a PlayerAvatarState,
         quality: BitQuality,
-        mode: usize,
-        pool: &BytePool,
-        profiler: &BsrProfiler,
-        prefer_full: impl FnOnce(bool) -> bool,
-    ) -> TemplateChoice {
+        mode: FrameMode,
+        select: impl FnOnce() -> FrameChoice<(FrameMode, PacketTemplate<'a>)>,
+    ) -> FrameChoice<u8> {
         let q = quality as usize;
-        *self.choices[q][mode].get_or_init(|| {
-            let current = sender.current_quality(quality, pool, profiler);
-            let mut choice = TemplateChoice {
-                template: None,
-                valid_current: current.is_some(),
-                baseline_after: None,
-                delta: false,
-            };
-            let Some(current) = current else {
-                return choice;
-            };
-            let (kind, packet) = if mode == 2 && !prefer_full(!current.additional_data.is_empty()) {
-                let delta = sender.delta_quality(quality, pool, profiler);
-                if let Some(delta) = delta {
-                    choice.delta = true;
-                    (2, Some(PacketTemplate::delta(delta, sender.small_id)))
-                } else {
-                    (0, None)
-                }
-            } else {
-                (0, None)
-            };
-            let (kind, packet) = if let Some(packet) = packet {
-                (kind, packet)
-            } else {
-                let newer = !sender.current_is_keyframe()
-                    && sender.generation != sender.keyframe_generation;
-                if mode != 0 {
-                    choice.baseline_after = Some(if newer {
-                        NO_RECEIVER_BASELINE
-                    } else {
-                        sender.keyframe_generation
-                    });
-                }
-                if mode == 0 || newer {
-                    (0, PacketTemplate::full(current, sender.small_id))
-                } else {
-                    let Some(key) = sender.keyframe_quality(quality, pool, profiler) else {
-                        choice.baseline_after = None;
-                        return choice;
-                    };
-                    let packet = PacketTemplate::full(key, sender.small_id);
-                    let current_packet = PacketTemplate::full(current, sender.small_id);
-                    let identical = packet.bytes.as_ptr() == current_packet.bytes.as_ptr()
-                        && packet.bytes.len() == current_packet.bytes.len()
-                        && packet.channel == current_packet.channel
-                        && packet.offset == current_packet.offset;
-                    (if identical { 0 } else { 1 }, packet)
-                }
-            };
-            let slot = q * 3 + kind;
-            self.packets[slot].get_or_init(|| packet);
-            choice.template = Some(slot as u8);
-            choice
+        *self.choices[q][mode as usize].get_or_init(|| {
+            select().map(|(kind, packet)| {
+                let slot = q * 3 + kind as usize;
+                self.packets[slot].get_or_init(|| packet);
+                slot as u8
+            })
         })
     }
+
     fn resolve(&self, token: PacketToken) -> BundleAvatarSend<'a> {
         let packet = self.packets[token.template()]
             .get()
@@ -3023,21 +3052,21 @@ impl AvatarSyncSystem {
                     late.min(interval / 2).min(u64::from(u8::MAX)) as u8
                 }
             };
-            let current_quality = bit_quality_from_index(quality_index);
-            if let (Some(templates), Some(entries)) = (templates, &mut cohort_entries) {
-                let mode = if !config.enable_delta_compression || bypass_reduction {
-                    0
-                } else if !sender_state.current_is_keyframe()
-                    && tracking.baseline_keyframe_generation == sender_state.keyframe_generation
-                    && tracking.baseline_quality == quality_index
-                {
-                    2
-                } else {
-                    1
-                };
-                let choice = templates[peer_index].select(
+            let quality = bit_quality_from_index(quality_index);
+            let mode = if !config.enable_delta_compression || bypass_reduction {
+                FrameMode::Current
+            } else if !sender_state.current_is_keyframe()
+                && tracking.baseline_keyframe_generation == sender_state.keyframe_generation
+                && tracking.baseline_quality == quality_index
+            {
+                FrameMode::Delta
+            } else {
+                FrameMode::Keyframe
+            };
+            let select = || {
+                select_sender_frame(
                     sender_state,
-                    current_quality,
+                    quality,
                     mode,
                     &self.payload_pool,
                     &self.profiler,
@@ -3048,7 +3077,7 @@ impl AvatarSyncSystem {
                                     peer_states,
                                     config,
                                     now_ms,
-                                    current_quality,
+                                    quality,
                                     has_extras,
                                     &self.payload_pool,
                                     &self.profiler,
@@ -3056,161 +3085,74 @@ impl AvatarSyncSystem {
                                 )
                             })
                     },
-                );
-                if choice.valid_current {
-                    entry.record_send(sender_state.generation, now_ms, late_ms);
-                }
-                let Some(template) = choice.template else {
-                    continue;
-                };
-                let tracking = entry.tracking;
-                if let Some(baseline) = choice.baseline_after {
-                    tracking.baseline_keyframe_generation = baseline;
-                    tracking.baseline_quality = quality_index;
-                }
-                let interval = if bypass_reduction {
-                    0
-                } else {
-                    advertised_interval_byte(
-                        tracking.cached_interval_byte,
-                        tracking.cached_interval_ms,
-                        receiver_cycle,
-                        effective_tick_interval_ms,
-                        config.default_interval_ms,
-                    )
-                };
-                entries[peer_index] = PacketToken::new(template, interval);
-                if track_cohort_active
-                    && scratch.cohort_seen_sender[peer_index] != scratch.cohort_epoch
-                {
-                    scratch.cohort_seen_sender[peer_index] = scratch.cohort_epoch;
-                    scratch.cohort_active_indices.push(peer_index);
-                }
-                logical_sends += 1;
-                if diagnostic_active {
-                    diagnostic_items.push((sender_id, quality_index, choice.delta));
-                }
-                continue;
+                )
+            };
+            let choice = if let Some(templates) = templates {
+                templates[peer_index]
+                    .select(quality, mode, select)
+                    .map(SelectedPacket::Cohort)
+            } else {
+                select().map(|(_, packet)| SelectedPacket::Direct(packet))
+            };
+            if choice.valid_current {
+                entry.record_send(sender_state.generation, now_ms, late_ms);
             }
-            let Some(current_packet) =
-                sender_state.current_quality(current_quality, &self.payload_pool, &self.profiler)
-            else {
+            let Some(packet) = choice.packet else {
                 continue;
             };
-            entry.record_send(sender_state.generation, now_ms, late_ms);
             let tracking = entry.tracking;
-            let cached_interval_byte = tracking.cached_interval_byte;
-            let cached_interval_ms = tracking.cached_interval_ms;
-            let baseline_keyframe_generation = tracking.baseline_keyframe_generation;
-            let baseline_quality = tracking.baseline_quality;
-            let interval_byte = if bypass_reduction {
+            if let Some(baseline) = choice.baseline_after {
+                tracking.baseline_keyframe_generation = baseline;
+                tracking.baseline_quality = quality_index;
+            }
+            let interval = if bypass_reduction {
                 0
             } else {
                 advertised_interval_byte(
-                    cached_interval_byte,
-                    cached_interval_ms,
+                    tracking.cached_interval_byte,
+                    tracking.cached_interval_ms,
                     receiver_cycle,
                     effective_tick_interval_ms,
                     config.default_interval_ms,
                 )
             };
-
-            let delta_packet = if config.enable_delta_compression
-                && !bypass_reduction
-                && !sender_state.current_is_keyframe()
-                && baseline_keyframe_generation == sender_state.keyframe_generation
-                && baseline_quality == quality_index
-                && !*bundle_cache.prefer_full[quality_index as usize]
-                    [usize::from(!current_packet.additional_data.is_empty())]
-                .get_or_init(|| {
-                    prefer_full_poses(
-                        peer_states,
-                        config,
-                        now_ms,
-                        current_quality,
-                        !current_packet.additional_data.is_empty(),
-                        &self.payload_pool,
-                        &self.profiler,
-                        &bundle_cache.codec,
-                    )
-                }) {
-                sender_state.delta_quality(current_quality, &self.payload_pool, &self.profiler)
-            } else {
-                None
-            };
-            let send_delta = delta_packet.is_some();
-
-            let (channel, packet_bytes, interval_offset) = if let Some(delta) = delta_packet {
-                if sender_state.small_id {
-                    (channels::DELTA_AVATAR, &delta.bytes_small, 2)
-                } else {
-                    (channels::DELTA_AVATAR, &delta.bytes_large, 3)
-                }
-            } else {
-                // A receiver can need a full frame after a quality/baseline transition even
-                // though the sender's newest state is already newer than the global keyframe.
-                // Re-sending that older keyframe makes additional avatar data move backwards.
-                // Send the current full frame instead and keep deltas paused until the next
-                // real keyframe establishes a baseline both sides agree on.
-                let current_is_newer_than_keyframe = config.enable_delta_compression
-                    && !bypass_reduction
-                    && !sender_state.current_is_keyframe()
-                    && sender_state.generation != sender_state.keyframe_generation;
-                let packet = if config.enable_delta_compression && !bypass_reduction {
-                    if current_is_newer_than_keyframe {
-                        current_packet
-                    } else {
-                        let Some(keyframe) = sender_state.keyframe_quality(
-                            current_quality,
-                            &self.payload_pool,
-                            &self.profiler,
-                        ) else {
-                            continue;
-                        };
-                        keyframe
-                    }
-                } else {
-                    current_packet
-                };
-                if config.enable_delta_compression && !bypass_reduction {
-                    tracking.baseline_keyframe_generation = if current_is_newer_than_keyframe {
-                        NO_RECEIVER_BASELINE
-                    } else {
-                        sender_state.keyframe_generation
-                    };
-                    tracking.baseline_quality = quality_index;
-                }
-                if sender_state.small_id {
-                    (packet.channel_small, &packet.bytes_small, 1)
-                } else {
-                    (packet.channel_large, &packet.bytes_large, 2)
-                }
-            };
             logical_sends += 1;
-            scratch
-                .sent_senders
-                .push((sender_id, sender_state.incarnation));
             if diagnostic_active {
-                diagnostic_items.push((sender_id, quality_index, send_delta));
+                diagnostic_items.push((sender_id, quality_index, choice.delta));
             }
-
-            if config.enable_bundle_compression {
-                bundle.push(BundleAvatarSend {
-                    sender_id,
-                    original_channel: channel,
-                    // The tick's immutable peer snapshot owns these bytes through
-                    // encoding and flush. Only admitted cache keys need a clone.
-                    payload: packet_bytes,
-                    interval_offset,
-                    interval_byte,
-                });
-            } else {
-                direct.push(OutboundAvatarSend::Borrowed {
-                    sender_id: Some(sender_id),
-                    channel,
-                    payload: packet_bytes,
-                    patch: Some((interval_offset, interval_byte)),
-                });
+            match packet {
+                SelectedPacket::Cohort(template) => {
+                    let entries = cohort_entries.as_mut().expect("cohort template table");
+                    entries[peer_index] = PacketToken::new(template, interval);
+                    if track_cohort_active
+                        && scratch.cohort_seen_sender[peer_index] != scratch.cohort_epoch
+                    {
+                        scratch.cohort_seen_sender[peer_index] = scratch.cohort_epoch;
+                        scratch.cohort_active_indices.push(peer_index);
+                    }
+                }
+                SelectedPacket::Direct(packet) => {
+                    scratch
+                        .sent_senders
+                        .push((sender_id, sender_state.incarnation));
+                    if config.enable_bundle_compression {
+                        // The immutable sender snapshot owns these bytes through flush.
+                        bundle.push(BundleAvatarSend {
+                            sender_id,
+                            original_channel: packet.channel,
+                            payload: packet.bytes,
+                            interval_offset: packet.offset,
+                            interval_byte: interval,
+                        });
+                    } else {
+                        direct.push(OutboundAvatarSend::Borrowed {
+                            sender_id: Some(sender_id),
+                            channel: packet.channel,
+                            payload: packet.bytes,
+                            patch: Some((packet.offset, interval)),
+                        });
+                    }
+                }
             }
         }
 
@@ -5206,6 +5148,62 @@ mod tests {
     }
 
     #[test]
+    fn frame_selection_never_replays_an_old_keyframe_or_uses_a_bypassed_baseline() {
+        let config = AvatarSyncConfig {
+            enable_delta_compression: true,
+            ..receiver_build_test_config()
+        };
+        let profiler = BsrProfiler::new(false);
+        let pool = BytePool::new();
+        let now = Instant::now();
+        let mut sender =
+            PlayerAvatarState::new(1, [0.0; 3], 5, 1, test_frame(300, 255, 0, false), now);
+        sender.advance_frame(test_frame(300, 0, 0, true), 6, &config, now, &pool);
+        assert!(!sender.current_is_keyframe());
+        let current = sender
+            .current_quality(BitQuality::High, &pool, &profiler)
+            .unwrap();
+        for (mode, prefer_full, baseline, delta) in [
+            (FrameMode::Current, false, None, false),
+            (
+                FrameMode::Keyframe,
+                false,
+                Some(NO_RECEIVER_BASELINE),
+                false,
+            ),
+            (FrameMode::Delta, true, Some(NO_RECEIVER_BASELINE), false),
+            (FrameMode::Delta, false, None, true),
+        ] {
+            let choice = select_sender_frame(
+                &sender,
+                BitQuality::High,
+                mode,
+                &pool,
+                &profiler,
+                |extras| {
+                    assert!(extras);
+                    assert!(mode == FrameMode::Delta);
+                    prefer_full
+                },
+            );
+            assert_eq!(choice.baseline_after, baseline);
+            assert_eq!(choice.delta, delta);
+            let (_, packet) = choice.packet.unwrap();
+            if delta {
+                assert_eq!(packet.channel, channels::DELTA_AVATAR);
+                assert_eq!(packet.offset, 3);
+            } else {
+                assert_eq!(
+                    packet.channel,
+                    channels::PLAYER_AVATAR_HIGH_ADDITIONAL_LARGE
+                );
+                assert_eq!(packet.bytes.as_ptr(), current.bytes_large.as_ptr());
+                assert_eq!(packet.offset, 2);
+            }
+        }
+    }
+
+    #[test]
     fn equal_cohort_choices_resolve_to_the_same_packet_and_patch() {
         let peers = receiver_build_test_peers_from_ids([1, 300], &[]);
         let pool = BytePool::new();
@@ -5213,13 +5211,18 @@ mod tests {
         for (_, sender) in &peers {
             let templates = SenderTemplates::default();
             for quality in [BitQuality::VeryLow, BitQuality::Medium, BitQuality::High] {
-                let current = templates.select(sender, quality, 0, &pool, &profiler, |_| false);
-                let key = templates.select(sender, quality, 1, &pool, &profiler, |_| false);
+                let select = |mode| {
+                    templates.select(quality, mode, || {
+                        select_sender_frame(sender, quality, mode, &pool, &profiler, |_| false)
+                    })
+                };
+                let current = select(FrameMode::Current);
+                let key = select(FrameMode::Keyframe);
                 // This fixture's keyframe and current frame share the same allocation.
-                assert_eq!(current.template, key.template);
+                assert_eq!(current.packet, key.packet);
                 assert_eq!(current.baseline_after, None);
                 assert_eq!(key.baseline_after, Some(sender.keyframe_generation));
-                let output = templates.resolve(PacketToken::new(key.template.unwrap(), 73));
+                let output = templates.resolve(PacketToken::new(key.packet.unwrap(), 73));
                 let packet = sender.current_quality(quality, &pool, &profiler).unwrap();
                 let actual = PacketTemplate::full(packet, sender.small_id);
                 assert_eq!(output.original_channel, actual.channel);
