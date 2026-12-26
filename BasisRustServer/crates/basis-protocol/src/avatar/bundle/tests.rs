@@ -140,7 +140,21 @@ fn optimized_bundle_frames_match_reference_on_homogeneous_and_ragged_groups() {
         })
         .collect();
     for homogeneous in [Some(12), Some(DELTA_CHANNEL), None] {
-        for n in [0, 1, 8, 63, 64, 65, 254, 255, 256, 530] {
+        for n in [
+            0,
+            1,
+            8,
+            SMALL_DELTA_ROWS - 1,
+            SMALL_DELTA_ROWS,
+            SMALL_DELTA_ROWS + 1,
+            63,
+            64,
+            65,
+            254,
+            255,
+            256,
+            530,
+        ] {
             let slices: Vec<_> = payloads[..n]
                 .iter()
                 .enumerate()
@@ -191,6 +205,25 @@ fn bundle_raw_limit_includes_run_headers_and_lengths() {
         interval_patch: None,
     };
     assert!(try_encode_avatar_bundle_slices(&[item, empty]).is_err());
+}
+
+#[test]
+fn delta_patch_offsets_are_checked_before_narrowing_at_the_raw_limit() {
+    let payload = vec![0x2a; u16::MAX as usize - 4];
+    for offset in [payload.len() - 1, payload.len(), 1 << 16, usize::MAX] {
+        let item = AvatarBundleSlice {
+            original_channel: DELTA_CHANNEL,
+            payload: &payload,
+            interval_patch: Some((offset, 0xff)),
+        };
+        let frame = try_encode_avatar_bundle_slices(&[item]).unwrap();
+        let decoded = decode_avatar_bundle(&frame.bytes).unwrap();
+        let mut expected = payload.clone();
+        if let Some(byte) = expected.get_mut(offset) {
+            *byte = 0xff;
+        }
+        assert_eq!(decoded[0].payload, expected);
+    }
 }
 
 #[test]
@@ -264,8 +297,10 @@ fn avatar_bundle_zstd_cached_context_matches_fresh_frames_across_levels() {
 
     // Reusing the context must produce independent frames identical to the former fresh
     // context path, even after changing levels and returning to the previous level.
+    let mut buffer = vec![0; zstd_safe::compress_bound(raw.len())];
     for level in [-2, 3, -2] {
-        let cached = compress_avatar_bundle_zstd(&raw, level).unwrap();
+        let written = compress_avatar_bundle_zstd(&raw, level, &mut buffer).unwrap();
+        let cached = &buffer[..written];
         let fresh = compress_avatar_bundle_zstd_fresh(&raw, level).unwrap();
         assert_eq!(cached, fresh, "compressed frame differs at level {level}");
 
@@ -275,13 +310,68 @@ fn avatar_bundle_zstd_cached_context_matches_fresh_frames_across_levels() {
                 | (avatar_bundle_dictionary::GENERATION << BUNDLE_DICTIONARY_SHIFT),
         );
         frame.extend_from_slice(&(raw.len() as u16).to_le_bytes());
-        frame.extend_from_slice(&cached);
+        frame.extend_from_slice(cached);
         let decoded = decode_avatar_bundle(&frame).unwrap();
         assert_eq!(decoded.len(), payloads.len());
         for (item, expected) in decoded.iter().zip(&payloads) {
             assert_eq!(&item.payload, expected);
         }
     }
+}
+
+#[test]
+fn bundle_codecs_reuse_and_reclaim_the_same_thread_scratch() {
+    clear_current_thread_avatar_bundle_zstd_context();
+    let payload = [0x5a; 180];
+    let items: Vec<_> = (0..100)
+        .map(|i| AvatarBundleSlice {
+            original_channel: if i % 2 == 0 { DELTA_CHANNEL } else { 12 },
+            payload: &payload,
+            interval_patch: Some((i, i as u8)),
+        })
+        .collect();
+    let lz4 = AvatarBundleCompression::Lz4;
+    let zstd = AvatarBundleCompression::ZstdDictionary { level: -2 };
+    let encode = |items: &[AvatarBundleSlice<'_>], codec| {
+        let frame = try_encode_avatar_bundle_slices_with_compression(items, codec).unwrap();
+        assert_eq!(frame.bytes, reference_bundle(items, codec).unwrap().bytes);
+        frame
+    };
+
+    // Warm both bounds and the stable grouping workspace with a mixed batch.
+    encode(&items, lz4);
+    let warm = encode(&items, zstd);
+    let allocations = || {
+        BUNDLE_SCRATCH.with_borrow(|scratch| {
+            (
+                scratch.raw.as_ptr(),
+                scratch.compressed.as_ptr(),
+                scratch.indices.as_ptr(),
+            )
+        })
+    };
+    let original = allocations();
+    for codec in [
+        zstd,
+        lz4,
+        AvatarBundleCompression::ZstdDictionary { level: 3 },
+        zstd,
+    ] {
+        for batch in [&items[..1], &items[..16], &items[..]] {
+            encode(batch, codec);
+            assert_eq!(allocations(), original);
+        }
+    }
+
+    AVATAR_BUNDLE_ZSTD_CONTEXT.with_borrow(|cached| assert!(cached.is_some()));
+    clear_current_thread_avatar_bundle_zstd_context();
+    BUNDLE_SCRATCH.with_borrow(|scratch| {
+        assert_eq!(scratch.raw.capacity(), 0);
+        assert_eq!(scratch.compressed.capacity(), 0);
+        assert_eq!(scratch.indices.capacity(), 0);
+    });
+    AVATAR_BUNDLE_ZSTD_CONTEXT.with_borrow(|cached| assert!(cached.is_none()));
+    assert_eq!(encode(&items, zstd).bytes, warm.bytes);
 }
 
 #[test]
