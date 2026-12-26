@@ -204,8 +204,7 @@ async fn run(
                 && peer_ids.iter().all(|(client_index, peer)| {
                     let expected_id = (*client_index * args.operations + expected) as u16;
                     state
-                        .message_subscriptions
-                        .get(peer)
+                        .subscriptions(*peer)
                         .is_some_and(|set| set.len() == 1 && set.contains(&expected_id))
                 })
         })
@@ -221,8 +220,7 @@ async fn run(
                 .filter_map(|(client_index, peer)| {
                     let expected_id = (*client_index * args.operations + expected) as u16;
                     let actual = state
-                        .message_subscriptions
-                        .get(peer)
+                        .subscriptions(*peer)
                         .map(|set| set.iter().copied().collect::<Vec<_>>());
                     (actual.as_deref() != Some(&[expected_id][..]))
                         .then_some(format!("{peer:?}:{actual:?}"))
@@ -259,8 +257,7 @@ async fn run(
     if peer_ids.iter().any(|(client_index, peer)| {
         let expected_id = (*client_index * args.operations + args.operations) as u16;
         state
-            .message_subscriptions
-            .get(peer)
+            .subscriptions(*peer)
             .is_none_or(|set| set.len() != 1 || !set.contains(&expected_id))
     }) {
         anyhow::bail!("final subscription set did not contain the final unique ID");

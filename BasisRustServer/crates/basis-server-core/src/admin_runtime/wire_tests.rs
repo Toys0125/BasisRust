@@ -610,7 +610,15 @@ async fn voice_continues_while_avatar_input_is_blocked() {
     .await
     .unwrap();
     let runtime = state.peer_runtime(sender_id).unwrap();
-    let avatar_lock = runtime.uplink.lock();
+    // Block only the avatar consumer, never the async thread driving voice.
+    let (locked, ready) = oneshot::channel();
+    let (release, resume) = oneshot::channel();
+    let blocker = tokio::task::spawn_blocking(move || {
+        let _guard = runtime.uplink.lock();
+        let _ = locked.send(());
+        let _ = resume.blocking_recv();
+    });
+    ready.await.unwrap();
     sender
         .send(
             channels::DELTA_AVATAR,
@@ -631,7 +639,8 @@ async fn voice_continues_while_avatar_input_is_blocked() {
         .expect("avatar input blocked voice");
         assert_eq!(payload, [sender_id as u8, sequence, 0, 0xf8, 0]);
     }
-    drop(avatar_lock);
+    release.send(()).unwrap();
+    blocker.await.unwrap();
     state.shutdown().await.unwrap();
     let _ = shutdown.send(());
 }

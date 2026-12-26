@@ -12,7 +12,7 @@ use std::{
 #[derive(Debug, Default)]
 pub(super) struct PeerRuntime {
     pub(super) uplink: Mutex<UplinkDeltaState>,
-    subscriptions: Mutex<Option<HashSet<u16>>>,
+    subscriptions: Mutex<Option<Arc<HashSet<u16>>>>,
     scene: Mutex<Option<SceneEgressBucket>>,
     jiggle: Mutex<Option<JiggleTokenBucket>>,
 }
@@ -61,7 +61,7 @@ struct JiggleTokenBucket {
 impl PeerRuntime {
     pub(super) fn subscribe(&self, ids: Vec<u16>) {
         let subscriptions = ids.into_iter().collect();
-        *self.subscriptions.lock() = Some(subscriptions);
+        *self.subscriptions.lock() = Some(Arc::new(subscriptions));
     }
 
     fn allow_scene(&self, rate: f64, bytes: u64, now: Instant) -> bool {
@@ -106,7 +106,7 @@ impl PeerRuntime {
 
 impl ConnectedPeer {
     /// Current registry subscription, including an explicitly empty list.
-    pub fn message_subscriptions(&self) -> Option<HashSet<u16>> {
+    pub fn message_subscriptions(&self) -> Option<Arc<HashSet<u16>>> {
         self.runtime.subscriptions.lock().clone()
     }
 }
@@ -138,8 +138,8 @@ impl ServerState {
             .is_some_and(|runtime| runtime.allow_jiggle(Instant::now()))
     }
 
-    #[cfg(test)]
-    pub(super) fn subscriptions(&self, peer_id: PeerId) -> Option<HashSet<u16>> {
+    /// Take a snapshot without copying registry contents or retaining a roster guard.
+    pub fn subscriptions(&self, peer_id: PeerId) -> Option<Arc<HashSet<u16>>> {
         self.peer_runtime(peer_id)?.subscriptions.lock().clone()
     }
 }
@@ -164,8 +164,8 @@ mod tests {
         assert!(!snapshot.runtime.allow_jiggle(now));
         assert!(!snapshot.runtime.allow_scene(100.0, 1, now));
         assert_eq!(
-            snapshot.message_subscriptions(),
-            Some(HashSet::from([5, 42]))
+            snapshot.message_subscriptions().as_deref(),
+            Some(&HashSet::from([5, 42]))
         );
         assert_eq!(snapshot.runtime.uplink.lock().baseline, [9, 8]);
         assert!(next.runtime.allow_jiggle(now));
