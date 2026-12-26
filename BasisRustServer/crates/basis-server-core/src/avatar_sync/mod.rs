@@ -246,6 +246,7 @@ impl AvatarSyncSystem {
         self.live_players.read().contains_key(&peer_id)
     }
 
+    #[inline]
     fn monotonic_millis(&self) -> u64 {
         self.monotonic_origin.elapsed().as_millis() as u64
     }

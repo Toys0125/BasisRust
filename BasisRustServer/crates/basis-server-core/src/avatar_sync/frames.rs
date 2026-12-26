@@ -613,8 +613,6 @@ impl AvatarSyncSystem {
         Ok(())
     }
 
-    #[inline]
-
     pub(super) fn process_pending_updates(&self, config: &AvatarSyncConfig) -> usize {
         let drain_start = Instant::now();
         let keys = self
