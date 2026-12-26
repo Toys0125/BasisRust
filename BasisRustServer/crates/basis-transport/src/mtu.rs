@@ -1,8 +1,8 @@
 //! Fixed payload limits and probe negotiation for each connection.
-use crate::fragment::{MAX_INCOMING_FRAGMENT_PARTS, MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES};
+use crate::fragment::MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES;
 use crate::wire::{
     DeliveryMethod, PacketProperty, LITENETLIB_CHANNELED_HEADER_SIZE,
-    LITENETLIB_FRAGMENTED_HEADER_SIZE, LITENETLIB_MTU_STEPS,
+    LITENETLIB_FRAGMENTED_HEADER_SIZE, LITENETLIB_MTU_STEPS, MAX_RELIABLE_FRAGMENT_PARTS,
 };
 use crate::{wire, PeerId, Result, TransportError, TransportHandle};
 use std::net::SocketAddr;
@@ -134,7 +134,7 @@ impl TransportHandle {
                 let fixed_limit = self
                     .initial_mtu
                     .saturating_sub(LITENETLIB_FRAGMENTED_HEADER_SIZE)
-                    .saturating_mul(MAX_INCOMING_FRAGMENT_PARTS);
+                    .saturating_mul(MAX_RELIABLE_FRAGMENT_PARTS);
                 let max_payload = if self.fixed_mtu {
                     MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES.min(fixed_limit)
                 } else {

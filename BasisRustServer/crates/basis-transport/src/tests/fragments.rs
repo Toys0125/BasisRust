@@ -1,8 +1,7 @@
 use super::{admission_packet, loopback_addr, test_peer_state};
 use crate::fragment::{
     FragmentInsertError, IncomingFragment, IncomingFragmentState, MAX_INCOMING_FRAGMENT_ASSEMBLIES,
-    MAX_INCOMING_FRAGMENT_BYTES_PER_PEER, MAX_INCOMING_FRAGMENT_PARTS,
-    MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES,
+    MAX_INCOMING_FRAGMENT_BYTES_PER_PEER, MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES,
 };
 use crate::peer::PeerState;
 use crate::receive::{parse_message_packet, process_packet};
@@ -18,7 +17,7 @@ use crate::reorder_budget::{
 use crate::wire::{
     ack_bit, reliable_window_capacity, DeliveryMethod, PacketProperty, DEFAULT_WINDOW_SIZE,
     LITENETLIB_FRAGMENTED_HEADER_SIZE, LITENETLIB_INITIAL_MTU, LITENETLIB_MTU_STEPS,
-    RELIABLE_FRAGMENT_PAYLOAD_SIZE,
+    MAX_RELIABLE_FRAGMENT_PARTS, RELIABLE_FRAGMENT_PAYLOAD_SIZE,
 };
 use crate::{
     sealed_inbound, ConnectionRequest, DisconnectReason, ServerEvent, TransportError,
@@ -473,7 +472,7 @@ fn reliable_fragment_sender_matches_receiver_message_bounds() {
     );
     let channel_id = DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableOrdered);
     let outgoing = peer.send.outgoing_reliable.lock();
-    assert_eq!(outgoing[&channel_id].len(), MAX_INCOMING_FRAGMENT_PARTS);
+    assert_eq!(outgoing[&channel_id].len(), MAX_RELIABLE_FRAGMENT_PARTS);
     assert!(outgoing[&channel_id]
         .iter()
         .all(|packet| packet.fragment.is_some()));
@@ -866,14 +865,14 @@ async fn fragment_reservations_prevent_channel_stalls_and_allow_128_parts() {
     let boundary_channel =
         DeliveryMethod::channel_id(channels::AUTH_IDENTITY, DeliveryMethod::ReliableOrdered);
     let boundary_payload = vec![0xA5; MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES];
-    for part in 0..MAX_INCOMING_FRAGMENT_PARTS {
+    for part in 0..MAX_RELIABLE_FRAGMENT_PARTS {
         let start = part * RELIABLE_FRAGMENT_PAYLOAD_SIZE;
         let end = (start + RELIABLE_FRAGMENT_PAYLOAD_SIZE).min(boundary_payload.len());
         let packet = send_part(
             boundary_channel,
             33,
             part,
-            MAX_INCOMING_FRAGMENT_PARTS,
+            MAX_RELIABLE_FRAGMENT_PARTS,
             &boundary_payload[start..end],
         );
         // send_part encodes the same part sequence and metadata used by the wire.

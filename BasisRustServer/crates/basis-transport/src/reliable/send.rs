@@ -1,5 +1,5 @@
 //! Reliable send queues, packet construction, send windows and session fences.
-use crate::fragment::{MAX_INCOMING_FRAGMENT_PARTS, MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES};
+use crate::fragment::MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES;
 use crate::peer::PeerState;
 use crate::reliable::staging::try_peer_send_turn;
 use crate::reliable::{
@@ -11,7 +11,8 @@ use crate::stats::TransportStats;
 use crate::wire::reliable_window_capacity;
 use crate::wire::{
     DeliveryMethod, PacketProperty, ReliableFragment, ReliablePart,
-    LITENETLIB_CHANNELED_HEADER_SIZE, LITENETLIB_FRAGMENTED_HEADER_SIZE, MAX_SEQUENCE,
+    LITENETLIB_CHANNELED_HEADER_SIZE, LITENETLIB_FRAGMENTED_HEADER_SIZE,
+    MAX_RELIABLE_FRAGMENT_PARTS, MAX_SEQUENCE,
 };
 use crate::{PeerSession, TransportHandle};
 use basis_protocol::io::NetWriter;
@@ -322,7 +323,7 @@ pub(crate) fn dequeue_reliable_window(
 fn cold_drop_oversized_reliable(total_fragments: usize) {
     warn!(
         "dropping reliable payload requiring {total_fragments} fragments; transport limit is {}",
-        MAX_INCOMING_FRAGMENT_PARTS
+        MAX_RELIABLE_FRAGMENT_PARTS
     );
 }
 
@@ -374,7 +375,7 @@ fn enqueue_reliable_batch_fenced(
         };
         if fragmented
             && (payload.len() > MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES
-                || fragment_count > MAX_INCOMING_FRAGMENT_PARTS)
+                || fragment_count > MAX_RELIABLE_FRAGMENT_PARTS)
         {
             cold_drop_oversized_reliable(fragment_count);
             return None;

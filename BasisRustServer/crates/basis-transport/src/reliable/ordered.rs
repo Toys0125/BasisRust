@@ -1,10 +1,13 @@
 //! Ordered receive cursors, retryable admission and bounded backlog draining.
-use crate::fragment::{FragmentInsertError, IncomingFragment, MAX_INCOMING_FRAGMENT_PARTS};
+use crate::fragment::{FragmentInsertError, IncomingFragment};
 use crate::peer::PeerState;
 use crate::reliable::ack::queue_ack;
 use crate::reliable::MAX_ORDERED_DRAIN_PER_PEER_PER_PASS;
 use crate::reorder_budget::ReorderBudgetToken;
-use crate::wire::{relative_sequence, DeliveryMethod, DEFAULT_WINDOW_SIZE, MAX_SEQUENCE};
+use crate::wire::{
+    relative_sequence, DeliveryMethod, DEFAULT_WINDOW_SIZE, MAX_RELIABLE_FRAGMENT_PARTS,
+    MAX_SEQUENCE,
+};
 use crate::{OrderedEvent, PeerSession, Result, ServerEvent, TransportError, TransportHandle};
 use bytes::Bytes;
 use std::collections::HashMap;
@@ -139,8 +142,8 @@ fn buffered_fragment_parts(
     receive: &OrderedReceiveGuard<'_>,
     channel_id: u8,
     fragment: IncomingFragment,
-) -> [bool; MAX_INCOMING_FRAGMENT_PARTS] {
-    let mut present = [false; MAX_INCOMING_FRAGMENT_PARTS];
+) -> [bool; MAX_RELIABLE_FRAGMENT_PARTS] {
+    let mut present = [false; MAX_RELIABLE_FRAGMENT_PARTS];
     if let Some(state) = receive.get(&channel_id) {
         for retained in state.future.values() {
             if let Some(buffered) = retained.fragment {

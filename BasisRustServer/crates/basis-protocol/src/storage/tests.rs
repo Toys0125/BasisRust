@@ -114,7 +114,9 @@ fn storage_writers_check_ids_names_and_lengths_without_panicking() {
     };
     let bytes = write_request_borrowed(StorageOp::Set, 1, "s", "k", &reply.value).unwrap();
     assert_eq!(read_request(&bytes).unwrap().value, reply.value);
-    assert_eq!(read_reply(&write_reply(&reply).unwrap()).unwrap(), reply);
+    let encoded = write_reply(&reply).unwrap();
+    assert_eq!(encoded.len(), MAX_GET_REPLY_BYTES);
+    assert_eq!(read_reply(&encoded).unwrap(), reply);
     reply.value.push(0);
     let overflow = Err(NetWriteError::LengthOverflow {
         length: MAX_VALUE_BYTES + 1,

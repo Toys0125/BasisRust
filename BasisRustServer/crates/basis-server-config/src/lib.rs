@@ -1,7 +1,11 @@
 //! Flat, PascalCase Basis server configuration and live edit policy.
 use anyhow::{Context, Result};
 use basis_atomic_file::Symlinks;
-use basis_transport::TransportConfig;
+use basis_protocol::storage::MAX_GET_REPLY_BYTES;
+use basis_transport::{
+    wire::{LITENETLIB_FRAGMENTED_HEADER_SIZE, MAX_RELIABLE_FRAGMENT_PARTS},
+    TransportConfig,
+};
 use serde::{Deserialize, Serialize};
 use std::{env, fmt, fs, path::Path};
 
@@ -327,18 +331,12 @@ impl ServerConfig {
 
     pub fn validate_transport(&self) -> Result<()> {
         TransportConfig::from(self).validate()?;
-        // Storage values may be 65,535 bytes and the successful GET reply adds a
-        // 14-byte protocol envelope. Reliable fragmentation reserves ten bytes
-        // per fragment and the receiver accepts at most 128 fragments.
-        const MAX_STORAGE_GET_REPLY: usize = 65_535 + 14;
-        const RELIABLE_FRAGMENT_HEADER: usize = 10;
-        const MAX_RELIABLE_FRAGMENTS: usize = 128;
+        const MIN_STORAGE_MTU: usize = MAX_GET_REPLY_BYTES.div_ceil(MAX_RELIABLE_FRAGMENT_PARTS)
+            + LITENETLIB_FRAGMENTED_HEADER_SIZE;
         if self.storage_enabled && self.mtu_override != 0 {
-            let mtu = self.mtu_override as usize;
             anyhow::ensure!(
-                (mtu - RELIABLE_FRAGMENT_HEADER) * MAX_RELIABLE_FRAGMENTS >= MAX_STORAGE_GET_REPLY,
-                "MtuOverride is too small for maximum-size storage replies; use at least {} bytes or disable StorageEnabled",
-                MAX_STORAGE_GET_REPLY.div_ceil(MAX_RELIABLE_FRAGMENTS) + RELIABLE_FRAGMENT_HEADER
+                self.mtu_override as usize >= MIN_STORAGE_MTU,
+                "MtuOverride is too small for maximum-size storage replies; use at least {MIN_STORAGE_MTU} bytes or disable StorageEnabled"
             );
         }
         Ok(())

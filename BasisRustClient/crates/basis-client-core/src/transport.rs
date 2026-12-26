@@ -1,7 +1,8 @@
 use basis_transport::wire::{
     build_ack_packet, build_reliable_sequenced_ack, relative_sequence, DeliveryMethod,
     ACK_BITMAP_SIZE, ACK_PACKET_SIZE, DEFAULT_WINDOW_SIZE, LITENETLIB_CHANNELED_HEADER_SIZE,
-    LITENETLIB_FRAGMENTED_HEADER_SIZE, LITENETLIB_FRAGMENT_HEADER_SIZE, MAX_SEQUENCE,
+    LITENETLIB_FRAGMENTED_HEADER_SIZE, LITENETLIB_FRAGMENT_HEADER_SIZE,
+    MAX_RELIABLE_FRAGMENT_PARTS, MAX_SEQUENCE,
 };
 pub(crate) use basis_transport::wire::{parse_packet, LITENETLIB_MAX_MTU};
 use std::{
@@ -27,8 +28,7 @@ pub(crate) const SHARED_SNAPSHOT_REFRESH_TICKS: usize = 64;
 pub(crate) const INITIAL_START_ATTEMPTS: usize = 3;
 const MAX_REASSEMBLIES: usize = DEFAULT_WINDOW_SIZE / 2;
 const MAX_FRAGMENT_SIZE: usize = LITENETLIB_MAX_MTU - LITENETLIB_FRAGMENTED_HEADER_SIZE;
-const MAX_REASSEMBLY_BYTES: usize = DEFAULT_WINDOW_SIZE * MAX_FRAGMENT_SIZE;
-const MAX_REASSEMBLY_PARTS: usize = 128;
+const MAX_REASSEMBLY_BYTES: usize = MAX_RELIABLE_FRAGMENT_PARTS * MAX_FRAGMENT_SIZE;
 const FRAGMENT_EXPIRY: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
@@ -113,7 +113,7 @@ impl ReliableFragmentReassembler {
         let data = &payload[LITENETLIB_FRAGMENT_HEADER_SIZE..];
         // LiteNetLib derives fragment data length from the negotiated MTU. A peer may
         // therefore send smaller pieces than our own sender's fixed 1014-byte pieces.
-        if !(2..=MAX_REASSEMBLY_PARTS).contains(&total)
+        if !(2..=MAX_RELIABLE_FRAGMENT_PARTS).contains(&total)
             || part >= total
             || data.len() > MAX_FRAGMENT_SIZE
         {
@@ -464,7 +464,11 @@ mod fragment_tests {
         );
         assert!(receiver.entries.is_empty());
         assert_eq!(
-            receiver.push(96, &packet(3, 0, MAX_REASSEMBLY_PARTS + 1, &full), now),
+            receiver.push(
+                96,
+                &packet(3, 0, MAX_RELIABLE_FRAGMENT_PARTS + 1, &full),
+                now
+            ),
             FragmentResult::Invalid
         );
         for id in 4..(4 + MAX_REASSEMBLIES) {

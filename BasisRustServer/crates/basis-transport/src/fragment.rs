@@ -2,7 +2,8 @@
 use crate::{
     reorder_budget::{PeerReorderUsage, ReorderBudget, ReorderBudgetToken},
     wire::{
-        LITENETLIB_FRAGMENTED_HEADER_SIZE, LITENETLIB_MTU_STEPS, RELIABLE_FRAGMENT_PAYLOAD_SIZE,
+        LITENETLIB_FRAGMENTED_HEADER_SIZE, LITENETLIB_MTU_STEPS, MAX_RELIABLE_FRAGMENT_PARTS,
+        RELIABLE_FRAGMENT_PAYLOAD_SIZE,
     },
 };
 use bytes::Bytes;
@@ -10,9 +11,8 @@ use std::{collections::HashMap, sync::Arc};
 
 pub(crate) const MAX_INCOMING_FRAGMENT_ASSEMBLIES: usize = 4;
 pub(crate) const MAX_INCOMING_FRAGMENT_BYTES_PER_PEER: usize = 128 * 1024;
-pub(crate) const MAX_INCOMING_FRAGMENT_PARTS: usize = 128;
 pub(crate) const MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES: usize =
-    MAX_INCOMING_FRAGMENT_PARTS * RELIABLE_FRAGMENT_PAYLOAD_SIZE;
+    MAX_RELIABLE_FRAGMENT_PARTS * RELIABLE_FRAGMENT_PAYLOAD_SIZE;
 const MAX_FRAGMENT_PAYLOAD: usize =
     LITENETLIB_MTU_STEPS[LITENETLIB_MTU_STEPS.len() - 1] - LITENETLIB_FRAGMENTED_HEADER_SIZE;
 
@@ -26,7 +26,7 @@ pub(crate) struct IncomingFragment {
 impl IncomingFragment {
     pub(crate) fn valid_payload(self, len: usize) -> bool {
         self.total >= 2
-            && self.total as usize <= MAX_INCOMING_FRAGMENT_PARTS
+            && self.total as usize <= MAX_RELIABLE_FRAGMENT_PARTS
             && self.part < self.total
             && (1..=MAX_FRAGMENT_PAYLOAD).contains(&len)
     }

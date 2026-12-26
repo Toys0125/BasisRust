@@ -9,6 +9,8 @@ use unicode_general_category::{get_general_category, GeneralCategory};
 
 pub const MAX_NAME_BYTES: usize = 64;
 pub const MAX_VALUE_BYTES: usize = u16::MAX as usize;
+/// A successful Get adds the operation, request ID, status, usage, limit and value length.
+pub const MAX_GET_REPLY_BYTES: usize = MAX_VALUE_BYTES + 1 + 2 + 1 + 4 + 4 + 2;
 pub const DEFAULT_BYTES_PER_PLAYER: usize = 16_384;
 pub const MAX_BYTES_PER_PLAYER: usize = 1_048_576;
 
