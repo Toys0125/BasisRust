@@ -90,7 +90,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tracing::{error, info, warn};
 use x25519_dalek::{EphemeralSecret, PublicKey};
 
@@ -521,6 +521,7 @@ pub struct ServerState {
     pending_leaves: Arc<Mutex<Vec<PeerId>>>,
     retiring_peer_ids: Arc<DashMap<PeerId, ()>>,
     shutdown: Arc<AtomicBool>,
+    shutdown_watch: watch::Sender<bool>,
     tick_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     workers: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     disconnect_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -752,6 +753,7 @@ impl ServerState {
             pending_leaves: Arc::new(Mutex::new(Vec::new())),
             retiring_peer_ids: Arc::new(DashMap::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown_watch: watch::Sender::new(false),
             tick_thread: Arc::new(Mutex::new(None)),
             workers: Arc::new(Mutex::new(Vec::new())),
             disconnect_tasks: Arc::new(Mutex::new(Vec::new())),
@@ -801,7 +803,7 @@ impl ServerState {
                 lifecycle_events,
                 shutdown_rx,
             )),
-            spawn_database_snapshot_loop(state.database.clone(), state.shutdown.clone()),
+            spawn_database_snapshot_loop(state.database.clone(), state.shutdown_signal()),
             // Keep lifecycle maintenance after the existing worker entries: some
             // lifecycle tests intentionally control worker index zero.
             spawn_p2p_lifecycle_loop(state.clone()),
@@ -1050,10 +1052,16 @@ impl ServerState {
         )
     }
 
+    fn shutdown_signal(&self) -> ShutdownSignal {
+        ShutdownSignal(self.shutdown_watch.subscribe())
+    }
+
     pub async fn shutdown(&self) -> Result<()> {
         if self.shutdown.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        // Retain the signal even when a worker has not subscribed yet.
+        self.shutdown_watch.send_replace(true);
         self.transport.shutdown();
         self.realtime.wake_shutdown();
         // Save before waiting on any worker: native work or an in-flight handler
@@ -1266,11 +1274,30 @@ fn evict_oldest_jiggle_bucket(buckets: &mut HashMap<PeerId, JiggleTokenBucket>) 
     }
 }
 
+/// Async workers subscribe once. Only timer waits are interrupted, so a
+/// shutdown still lets an in-progress persistence or maintenance pass finish.
+struct ShutdownSignal(watch::Receiver<bool>);
+
+impl ShutdownSignal {
+    async fn wait(&mut self) {
+        // wait_for checks the current value first, including for late subscribers.
+        let _ = self.0.wait_for(|&stopping| stopping).await;
+    }
+
+    async fn wait_for_timer(&mut self, timer: impl std::future::Future) -> bool {
+        tokio::select! {
+            biased;
+            _ = self.wait() => false,
+            _ = timer => true,
+        }
+    }
+}
+
 const DATABASE_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(30);
 
 fn spawn_database_snapshot_loop(
     database: PersistentDatabase,
-    shutdown: Arc<AtomicBool>,
+    mut shutdown: ShutdownSignal,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut snapshots = tokio::time::interval_at(
@@ -1278,22 +1305,12 @@ fn spawn_database_snapshot_loop(
             DATABASE_SNAPSHOT_INTERVAL,
         );
         snapshots.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut shutdown_checks = tokio::time::interval(Duration::from_millis(100));
-        loop {
-            tokio::select! {
-                _ = snapshots.tick() => {
-                    let database = database.clone();
-                    match tokio::task::spawn_blocking(move || database.save_if_dirty()).await {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(error)) => error!("periodic world database snapshot failed: {error:#}"),
-                        Err(error) => error!("periodic world database snapshot task failed: {error}"),
-                    }
-                }
-                _ = shutdown_checks.tick() => {
-                    if shutdown.load(Ordering::Acquire) {
-                        return;
-                    }
-                }
+        while shutdown.wait_for_timer(snapshots.tick()).await {
+            let database = database.clone();
+            match tokio::task::spawn_blocking(move || database.save_if_dirty()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => error!("periodic world database snapshot failed: {error:#}"),
+                Err(error) => error!("periodic world database snapshot task failed: {error}"),
             }
         }
     })
@@ -1438,11 +1455,8 @@ fn spawn_image_replay_loop(state: ServerState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(25));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            if state.shutdown.load(Ordering::Relaxed) {
-                break;
-            }
+        let mut shutdown = state.shutdown_signal();
+        while shutdown.wait_for_timer(interval.tick()).await {
             let batches = state
                 .image_governor
                 .pump(&state.config.read(), Instant::now());
@@ -1457,24 +1471,12 @@ fn spawn_p2p_lifecycle_loop(state: ServerState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut shutdown_checks = tokio::time::interval(Duration::from_millis(100));
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    if state.shutdown.load(Ordering::Acquire) {
-                        break;
-                    }
-                    state
-                        .p2p_broker
-                        .maintain_lifecycle(&state.transport, tokio::time::Instant::now())
-                        .await;
-                }
-                _ = shutdown_checks.tick() => {
-                    if state.shutdown.load(Ordering::Acquire) {
-                        break;
-                    }
-                }
-            }
+        let mut shutdown = state.shutdown_signal();
+        while shutdown.wait_for_timer(interval.tick()).await {
+            state
+                .p2p_broker
+                .maintain_lifecycle(&state.transport, tokio::time::Instant::now())
+                .await;
         }
     })
 }
@@ -1615,7 +1617,10 @@ async fn event_loop_with_handler<F, Fut>(
     let mut join_flush = tokio::time::interval(JOIN_BATCH_FLUSH_INTERVAL);
     join_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     join_flush.tick().await;
-    while !state.shutdown.load(Ordering::Relaxed) {
+    let mut stopping = state.shutdown_signal();
+    let stopped = stopping.wait();
+    tokio::pin!(stopped);
+    while !state.shutdown.load(Ordering::Acquire) {
         if !ingress_open.iter().any(|open| *open) {
             break;
         }
@@ -1675,9 +1680,8 @@ async fn event_loop_with_handler<F, Fut>(
                 }
                 continue;
             }
-            _ = &mut shutdown => {
-                break;
-            }
+            _ = &mut shutdown => break,
+            _ = &mut stopped => break,
             event = events.recv(), if ingress_open[0] && workers.available_permits() > 0 => {
                 match event {
                     Some(event) => event.into(),
@@ -1870,9 +1874,13 @@ async fn lifecycle_loop<F, Fut>(
     let disconnects = Arc::new(Semaphore::new(LIFECYCLE_WORKERS_PER_CLASS));
     let mut handlers = tokio::task::JoinSet::new();
     let mut open = [true, true];
-    while !state.shutdown.load(Ordering::Relaxed) && open.iter().any(|open| *open) {
+    let mut stopping = state.shutdown_signal();
+    let stopped = stopping.wait();
+    tokio::pin!(stopped);
+    while !state.shutdown.load(Ordering::Acquire) && open.iter().any(|open| *open) {
         let (event, workers) = tokio::select! {
             _ = &mut shutdown => break,
+            _ = &mut stopped => break,
             completed = handlers.join_next(), if !handlers.is_empty() => {
                 if let Some(Err(err)) = completed {
                     warn!("lifecycle handler failed to join: {err}");
@@ -6181,11 +6189,8 @@ fn spawn_content_expiry_loop(state: ServerState) -> tokio::task::JoinHandle<()> 
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tick.tick().await;
-            if state.shutdown.load(Ordering::Relaxed) {
-                break;
-            }
+        let mut shutdown = state.shutdown_signal();
+        while shutdown.wait_for_timer(tick.tick()).await {
             for spawn in state.resources.timed_out_preloads() {
                 broadcast_spawn_preloaded(&state, spawn).await;
             }
@@ -7169,6 +7174,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn shutdown_wakes_pending_and_late_subscribers_without_advancing_time() {
+        let (sender, receiver) = watch::channel(false);
+        let mut waiting = ShutdownSignal(receiver);
+        let task = tokio::spawn(async move {
+            waiting
+                .wait_for_timer(tokio::time::sleep(DATABASE_SNAPSHOT_INTERVAL))
+                .await
+        });
+        tokio::task::yield_now().await;
+        let now = tokio::time::Instant::now();
+        sender.send_replace(true);
+        assert!(!task.await.unwrap());
+        let mut late = ShutdownSignal(sender.subscribe());
+        assert!(!late.wait_for_timer(std::future::ready(())).await);
+        assert_eq!(tokio::time::Instant::now(), now);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn periodic_database_snapshot_worker_persists_dirty_state_and_stops() {
         let path =
             std::env::temp_dir().join(format!("basis-periodic-{}.json", uuid::Uuid::new_v4()));
@@ -7177,8 +7200,8 @@ mod tests {
             name: "periodic".into(),
             json_payload: serde_json::json!(1),
         });
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let worker = spawn_database_snapshot_loop(database.clone(), shutdown.clone());
+        let (shutdown, receiver) = watch::channel(false);
+        let worker = spawn_database_snapshot_loop(database.clone(), ShutdownSignal(receiver));
         tokio::task::yield_now().await;
         tokio::time::advance(DATABASE_SNAPSHOT_INTERVAL - Duration::from_millis(1)).await;
         assert!(
@@ -7206,7 +7229,7 @@ mod tests {
             restored.get("periodic").unwrap().json_payload,
             serde_json::json!(2)
         );
-        shutdown.store(true, Ordering::Release);
+        shutdown.send_replace(true);
         tokio::time::timeout(Duration::from_secs(1), worker)
             .await
             .expect("the snapshot worker must stop promptly")

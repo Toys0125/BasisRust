@@ -97,10 +97,10 @@ pub async fn start_rest_api_server(state: ServerState) -> Result<SocketAddr> {
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     let local_addr = listener.local_addr()?;
     let app = registration_router(runtime.clone());
-    let shutdown = state.shutdown.clone();
+    let mut shutdown = state.shutdown_signal();
     let worker = tokio::spawn(async move {
         if let Err(err) = axum::serve(listener, app)
-            .with_graceful_shutdown(wait_for_shutdown(shutdown))
+            .with_graceful_shutdown(async move { shutdown.wait().await })
             .await
         {
             tracing::warn!("REST API server stopped: {err}");
@@ -112,12 +112,6 @@ pub async fn start_rest_api_server(state: ServerState) -> Result<SocketAddr> {
     state.workers.lock().push(worker);
     info!("REST API listening on http://{local_addr}/api/");
     Ok(local_addr)
-}
-
-async fn wait_for_shutdown(shutdown: Arc<std::sync::atomic::AtomicBool>) {
-    while !shutdown.load(Ordering::Acquire) {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
 }
 
 fn registration_router(runtime: RestApiRuntime) -> Router {
@@ -192,8 +186,10 @@ async fn gate_request(
         )
             .into_response()
     } else {
+        let mut shutdown = runtime.state.shutdown_signal();
         tokio::select! {
-            _ = wait_for_shutdown(runtime.state.shutdown.clone()) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            biased;
+            _ = shutdown.wait() => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             result = tokio::time::timeout(Duration::from_secs(30), next.run(request)) => {
                 result.unwrap_or_else(|_| StatusCode::REQUEST_TIMEOUT.into_response())
             }
@@ -400,9 +396,12 @@ async fn switch_world(State(runtime): State<RestApiRuntime>, request: Request) -
         }
         tasks.spawn(async move {
             info!("REST API switch world scheduled: {net_id_for_task} delay={delay}s");
-            tokio::select! {
-                _ = wait_for_shutdown(state.shutdown.clone()) => return,
-                _ = tokio::time::sleep(Duration::from_secs(delay as u64)) => {}
+            let mut shutdown = state.shutdown_signal();
+            if !shutdown
+                .wait_for_timer(tokio::time::sleep(Duration::from_secs(delay as u64)))
+                .await
+            {
+                return;
             }
             match server_load_world(&state, resource).await {
                 Ok(true) => {}
@@ -1292,6 +1291,54 @@ mod tests {
         assert_eq!(resources[0].load_strategy, LOAD_STRATEGY_SYNCHRONIZED);
         assert!(resources[0].persist);
         state.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_pending_and_late_requests_and_scheduled_switches() {
+        let (state, _shutdown, runtime) = fixture().await;
+        let switch = r#"{"url":"https://example.com/world#secret!", "delay":300}"#;
+        assert_eq!(
+            request(&runtime, "POST", "/api/worlds/switch", switch)
+                .await
+                .0,
+            StatusCode::OK
+        );
+
+        let guard = state.resource_operations.lock().await;
+        let blocked = request(&runtime, "POST", "/api/worlds", switch);
+        tokio::pin!(blocked);
+        tokio::select! {
+            biased;
+            _ = &mut blocked => panic!("request should be waiting for resource operations"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(
+            runtime.permits.available_permits(),
+            MAX_CONCURRENT_REQUESTS - 1
+        );
+        state.shutdown().await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), blocked)
+                .await
+                .unwrap()
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(runtime.permits.available_permits(), MAX_CONCURRENT_REQUESTS);
+        drop(guard);
+        assert_eq!(
+            request(&runtime, "GET", "/api/players", "").await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            runtime.delayed.lock().await.join_next(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(state.resources.all_resources().is_empty());
     }
 
     #[tokio::test]

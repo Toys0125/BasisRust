@@ -146,8 +146,8 @@ pub(super) fn spawn_permission_updates(state: ServerState) -> tokio::task::JoinH
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(50));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        while !state.shutdown.load(Ordering::Relaxed) {
-            interval.tick().await;
+        let mut shutdown = state.shutdown_signal();
+        while shutdown.wait_for_timer(interval.tick()).await {
             if let Err(err) = sync_permission_changes(&state).await {
                 warn!("permission update failed: {err:#}");
             }

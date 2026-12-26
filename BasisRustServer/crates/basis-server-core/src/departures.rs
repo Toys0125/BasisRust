@@ -14,11 +14,11 @@ pub(super) const LEAVE_BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) fn spawn_leave_broadcast_loop(state: ServerState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(LEAVE_BROADCAST_INTERVAL).await;
-            if state.shutdown.load(Ordering::Relaxed) {
-                break;
-            }
+        let mut shutdown = state.shutdown_signal();
+        while shutdown
+            .wait_for_timer(tokio::time::sleep(LEAVE_BROADCAST_INTERVAL))
+            .await
+        {
             flush_pending_leaves(&state).await;
         }
     })

@@ -38,7 +38,7 @@ impl EventDiagnostics {
         };
         let diagnostics = Arc::new(Self::default());
         let reporter = diagnostics.clone();
-        let shutdown = state.shutdown.clone();
+        let mut shutdown = state.shutdown_signal();
         let event_future_bytes = std::mem::size_of_val(&handle_event(
             state,
             ServerEvent::UnconnectedRequest {
@@ -63,7 +63,7 @@ impl EventDiagnostics {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                tick.tick().await;
+                let running = shutdown.wait_for_timer(tick.tick()).await;
                 let runtime = tokio::runtime::Handle::current().metrics();
                 let counters = [
                     &reporter.spawned,
@@ -91,7 +91,7 @@ impl EventDiagnostics {
                     reporter.event_queue_depth.load(Ordering::Relaxed)).is_err()
                     || file.flush().is_err()
                 { break; }
-                if shutdown.load(Ordering::Relaxed) {
+                if !running {
                     break;
                 }
             }
