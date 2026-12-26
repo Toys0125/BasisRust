@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 basis-protocol = { path = "../basis-protocol" }
+basis-server-config.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 time.workspace = true

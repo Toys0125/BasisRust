@@ -1,24 +1,23 @@
 //! Benchmark-only Basis static-image share/replay workload.
 use crate::client::BasisClient;
+use crate::population::ManagedClients;
+use crate::shutdown::Shutdown;
 use anyhow::{bail, Context, Result};
 use basis_protocol::{
     channels,
     io::NetWriter,
-    messages::{BasisSerialize, SceneDataMessage},
+    messages::{BasisSerialize, NetIdMessage, SceneDataMessage},
 };
 use serde::Serialize;
 use std::{
     collections::HashSet,
     fs::File,
     io::Write,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::{
-    sync::{Mutex as AsyncMutex, Notify},
-    time,
-};
+use tokio::{sync::Notify, time};
 
 pub const IMAGE_MANAGER_IDENTIFIER: &str = "BasisImagePickupManager";
 const CHUNK_BYTES: usize = 16 * 1024;
@@ -103,7 +102,6 @@ struct Pair {
     received: usize,
     started: Option<Instant>,
     completed_us: Option<u64>,
-    phase: u8,
     spawn_seen: bool,
 }
 
@@ -146,6 +144,19 @@ impl std::fmt::Debug for ImageBenchmarkSession {
             .field("options", &self.options)
             .field("image_bytes", &self.bytes.len())
             .finish()
+    }
+}
+
+impl Metrics {
+    fn receiving_pair(&mut self, index: usize) -> Option<&mut Pair> {
+        let pair = &mut self.pairs[index];
+        // The workload sets the epoch before requesting any cache replay.
+        // Check it under the metrics lock instead of touching disk per chunk.
+        if pair.expected_cache && self.cache_epoch.is_none() {
+            return None;
+        }
+        pair.started.get_or_insert_with(Instant::now);
+        Some(pair)
     }
 }
 
@@ -199,7 +210,6 @@ impl ImageBenchmarkSession {
                     received: 0,
                     started: None,
                     completed_us: None,
-                    phase: 0,
                     spawn_seen: false,
                 });
                 let _ = owner;
@@ -237,7 +247,51 @@ impl ImageBenchmarkSession {
         }))
     }
 
-    pub async fn wait_ready(&self, timeout: Duration) -> Result<()> {
+    pub(crate) async fn prepare(
+        &self,
+        clients: &[Arc<BasisClient>],
+        shutdown: &Shutdown,
+    ) -> Result<()> {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => bail!("shutdown before image manager IDs were ready"),
+            result = self.assign_network_ids(clients) => result?,
+        }
+        self.set_owner_peers(clients)
+    }
+
+    async fn assign_network_ids(&self, clients: &[Arc<BasisClient>]) -> Result<()> {
+        let mut writer = NetWriter::new();
+        NetIdMessage {
+            player_id: IMAGE_MANAGER_IDENTIFIER.to_owned(),
+        }
+        .serialize(&mut writer)?;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            for client in clients.iter().take(self.client_count()) {
+                if client
+                    .hooks
+                    .image_network_id
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == u16::MAX
+                    && client.metadata_state().is_some()
+                {
+                    client
+                        .send_reliable_ordered(channels::NET_ID_ASSIGN, writer.as_slice())
+                        .await?;
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.wait_ready(remaining.min(Duration::from_secs(3))).await {
+                Err(error) if Instant::now() < deadline => {
+                    tracing::warn!("retrying manager network-id assignment for clients still missing an id: {error:#}");
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn wait_ready(&self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         let mut last_pending_log = Instant::now();
         loop {
@@ -294,11 +348,12 @@ impl ImageBenchmarkSession {
         self.notify.notify_waiters();
     }
 
-    pub fn set_owner_peers(&self, clients: &[Arc<BasisClient>]) -> Result<()> {
+    fn set_owner_peers(&self, clients: &[Arc<BasisClient>]) -> Result<()> {
         let mut ids = Vec::with_capacity(self.options.sharers);
         for client in clients.iter().take(self.options.sharers) {
             ids.push(
                 client
+                    .transport
                     .remote_peer_id
                     .try_lock()
                     .ok()
@@ -542,14 +597,12 @@ impl ImageBenchmarkSession {
                 return;
             }
             let mut m = self.metrics.lock().unwrap();
-            let pair = &mut m.pairs[receiver * self.options.sharers + owner];
-            if pair.expected_cache && !Path::new(&self.options.cache_start_file).exists() {
+            let pair_index = receiver * self.options.sharers + owner;
+            let Some(pair) = m.receiving_pair(pair_index) else {
                 return;
-            }
-            pair.phase = if pair.expected_cache { 2 } else { 1 };
+            };
             pair.spawn_seen = true;
-            pair.started.get_or_insert_with(Instant::now);
-            self.complete_pair_if_ready(&mut m, receiver * self.options.sharers + owner);
+            self.complete_pair_if_ready(&mut m, pair_index);
             return;
         };
         let idx = chunk_index.unwrap();
@@ -564,12 +617,9 @@ impl ImageBenchmarkSession {
         let mut m = self.metrics.lock().unwrap();
         let pair_index = receiver * self.options.sharers + owner;
         let new_unique = {
-            let pair = &mut m.pairs[pair_index];
-            if pair.expected_cache && !Path::new(&self.options.cache_start_file).exists() {
+            let Some(pair) = m.receiving_pair(pair_index) else {
                 return;
-            }
-            pair.phase = if pair.expected_cache { 2 } else { 1 };
-            pair.started.get_or_insert_with(Instant::now);
+            };
             if pair.seen[idx] {
                 false
             } else {
@@ -694,7 +744,11 @@ fn ensure_image_sender_connected(
     client: &BasisClient,
     session: &ImageBenchmarkSession,
 ) -> Result<()> {
-    if !client.connected.load(std::sync::atomic::Ordering::Acquire) {
+    if !client
+        .transport
+        .connected
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
         session.metrics.lock().unwrap().send_errors += 1;
         bail!("image benchmark sender {} disconnected", client.index);
     }
@@ -724,6 +778,7 @@ async fn send_image(
     }
     let payload = event_scene_payload(
         client
+            .hooks
             .image_network_id
             .load(std::sync::atomic::Ordering::Acquire),
         &recipients,
@@ -745,7 +800,7 @@ async fn send_image(
         );
     for index in 0..session.chunks {
         ensure_image_sender_connected(&client, &session)?;
-        while client.pending_reliable.lock().await.len() >= 64 {
+        while client.transport.pending_reliable.lock().await.len() >= 64 {
             ensure_image_sender_connected(&client, &session)?;
             time::sleep(Duration::from_millis(20)).await;
         }
@@ -759,6 +814,7 @@ async fn send_image(
         chunk.extend_from_slice(&session.bytes[offset..offset + len]);
         let payload = event_scene_payload(
             client
+                .hooks
                 .image_network_id
                 .load(std::sync::atomic::Ordering::Acquire),
             &recipients,
@@ -787,17 +843,19 @@ async fn send_image(
 }
 
 pub async fn run_workload(
-    clients: Arc<AsyncMutex<Vec<Arc<BasisClient>>>>,
+    clients: ManagedClients,
     session: Arc<ImageBenchmarkSession>,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    shutdown: Shutdown,
 ) -> Result<()> {
-    while !Path::new(&session.options.live_start_file).exists() {
-        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-            bail!("shutdown before live marker");
-        }
-        time::sleep(Duration::from_millis(50)).await;
+    if !shutdown
+        .wait_for_marker(&session.options.live_start_file, Duration::from_millis(50))
+        .await
+    {
+        bail!("shutdown before live marker");
     }
     session.metrics.lock().unwrap().live_epoch = Some(Instant::now());
+    let cancelled = shutdown.cancelled();
+    tokio::pin!(cancelled);
     let population = clients.lock().await.clone();
     let owner_peers = session.owner_peers.lock().unwrap().clone();
     let cache_first = session.options.clients - session.options.cache_recipients;
@@ -838,27 +896,30 @@ pub async fn run_workload(
             session.log("live_complete")?;
             break;
         }
-        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+        if shutdown.is_requested() {
             bail!("shutdown during live image transfer");
         }
         if let Err(err) = session.log("progress") {
             tracing::warn!("failed to write image benchmark progress: {err:#}");
         }
-        time::timeout(Duration::from_secs(1), session.notify.notified())
-            .await
-            .ok();
-    }
-    while !Path::new(&session.options.cache_start_file).exists() {
-        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-            bail!("shutdown before cache marker");
+        tokio::select! {
+            _ = &mut cancelled => bail!("shutdown during live image transfer"),
+            _ = session.notify.notified() => {}
+            _ = time::sleep(Duration::from_secs(1)) => {}
         }
-        time::sleep(Duration::from_millis(50)).await;
+    }
+    if !shutdown
+        .wait_for_marker(&session.options.cache_start_file, Duration::from_millis(50))
+        .await
+    {
+        bail!("shutdown before cache marker");
     }
     session.metrics.lock().unwrap().cache_epoch = Some(Instant::now());
     loop {
         for (receiver, owner) in session.pending_offers() {
             let client = &population[receiver];
             let recipient = client
+                .transport
                 .remote_peer_id
                 .lock()
                 .await
@@ -870,6 +931,7 @@ pub async fn run_workload(
                 .collect::<Vec<_>>();
             let payload = event_scene_payload(
                 client
+                    .hooks
                     .image_network_id
                     .load(std::sync::atomic::Ordering::Acquire),
                 &[recipient],
@@ -884,15 +946,17 @@ pub async fn run_workload(
         if progress.live_completed + progress.cache_completed >= expected {
             break;
         }
-        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+        if shutdown.is_requested() {
             bail!("shutdown during image cache replay");
         }
         if let Err(err) = session.log("progress") {
             tracing::warn!("failed to write image benchmark progress: {err:#}");
         }
-        time::timeout(Duration::from_secs(1), session.notify.notified())
-            .await
-            .ok();
+        tokio::select! {
+            _ = &mut cancelled => bail!("shutdown during image cache replay"),
+            _ = session.notify.notified() => {}
+            _ = time::sleep(Duration::from_secs(1)) => {}
+        }
     }
     session.log("final")?;
     Ok(())
@@ -900,19 +964,17 @@ pub async fn run_workload(
 
 async fn finish_image_senders(
     senders: &mut tokio::task::JoinSet<Result<()>>,
-    shutdown: &std::sync::atomic::AtomicBool,
+    shutdown: &Shutdown,
 ) -> Result<()> {
     // Observe completion order so a failed task is not hidden behind another
     // sender waiting for ACKs, and release all task-owned sockets/data on failure.
-    let mut stop_check = time::interval(Duration::from_millis(50));
+    let cancelled = shutdown.cancelled();
+    tokio::pin!(cancelled);
     while !senders.is_empty() {
         let result = tokio::select! {
-            _ = stop_check.tick() => {
-                if shutdown.load(std::sync::atomic::Ordering::Acquire) {
-                    senders.shutdown().await;
-                    bail!("shutdown during image transfer");
-                }
-                continue;
+            _ = &mut cancelled => {
+                senders.shutdown().await;
+                bail!("shutdown during image transfer");
             }
             result = senders.join_next() => result,
         };
@@ -931,12 +993,14 @@ async fn finish_image_senders(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[tokio::test]
     async fn disconnected_image_sender_reports_failure_instead_of_upload_completion() {
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client = crate::tests::test_client(0, server.local_addr().unwrap()).await;
         client
+            .transport
             .connected
             .store(false, std::sync::atomic::Ordering::Release);
         let session = session(4, 1, Path::new(""));
@@ -975,7 +1039,7 @@ mod tests {
         ready.await.unwrap();
         senders.spawn(async { bail!("injected sender failure") });
 
-        let shutdown = std::sync::atomic::AtomicBool::new(false);
+        let shutdown = Shutdown::new();
         let err = time::timeout(
             Duration::from_secs(1),
             finish_image_senders(&mut senders, &shutdown),
@@ -989,10 +1053,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_interrupts_manager_id_assignment() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_with_output(4, 1, &dir.path().join("cache"), dir.path().join("log"));
+        let shutdown = Shutdown::new();
+        let setup = session.prepare(&[], &shutdown);
+        tokio::pin!(setup);
+        tokio::select! {
+            biased;
+            _ = &mut setup => panic!("cannot be ready without clients"),
+            _ = std::future::ready(()) => {}
+        }
+        shutdown.request();
+        let error = time::timeout(Duration::from_millis(500), setup)
+            .await
+            .expect("shutdown must interrupt pending image manager ID assignment")
+            .unwrap_err();
+        assert!(error.to_string().contains("shutdown"));
+    }
+
+    #[tokio::test]
     async fn shutdown_aborts_and_joins_blocked_image_senders() {
         let resource = Arc::new(());
         let held_resource = resource.clone();
-        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown = Shutdown::new();
         let (started, ready) = tokio::sync::oneshot::channel();
         let mut senders = tokio::task::JoinSet::new();
         senders.spawn(async move {
@@ -1008,7 +1092,7 @@ mod tests {
             (result, senders.is_empty())
         });
         tokio::task::yield_now().await;
-        shutdown.store(true, std::sync::atomic::Ordering::Release);
+        shutdown.request();
         let (result, empty) = time::timeout(Duration::from_secs(1), waiter)
             .await
             .expect("shutdown must interrupt blocked image senders")
@@ -1023,8 +1107,11 @@ mod tests {
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         for (stage, successful_sends) in [("spawn", 0), ("chunk", 1)] {
             let client = crate::tests::test_client(0, server.local_addr().unwrap()).await;
-            *client.sealed_outbound.lock().unwrap() =
-                Some(([7; 32], i64::MAX as u64 - successful_sends));
+            *client.auth.sealed_outbound.lock().unwrap() =
+                Some(basis_transport::OutboundSeal::test_with_counter(
+                    &[7; 32],
+                    i64::MAX - successful_sends,
+                ));
             let session = session(4, 1, Path::new(""));
             let result = time::timeout(
                 Duration::from_secs(1),
@@ -1138,6 +1225,32 @@ mod tests {
         wire.extend_from_slice(&77u16.to_le_bytes());
         wire.extend_from_slice(&payload);
         session.observe(receiver, 77, &wire);
+    }
+
+    #[test]
+    fn cache_chunks_and_spawns_require_the_workload_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("cache");
+        std::fs::write(&marker, "").unwrap();
+        let session = session(6, 1, &marker);
+        let send = || {
+            observe_packet(&session, 5, 0, OP_SPAWN, 0, &[]);
+            observe_packet(&session, 5, 0, OP_CHUNK, 0, &session.bytes[..CHUNK_BYTES]);
+        };
+        send();
+        {
+            let mut metrics = session.metrics.lock().unwrap();
+            let pair = &metrics.pairs[5 * session.options.sharers];
+            assert!(!pair.spawn_seen && pair.started.is_none());
+            assert_eq!(pair.received, 0);
+            metrics.cache_epoch = Some(Instant::now());
+        }
+        std::fs::remove_file(marker).unwrap();
+        send();
+        let metrics = session.metrics.lock().unwrap();
+        let pair = &metrics.pairs[5 * session.options.sharers];
+        assert!(pair.spawn_seen && pair.started.is_some());
+        assert_eq!(pair.received, 1);
     }
 
     #[test]

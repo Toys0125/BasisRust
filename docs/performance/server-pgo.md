@@ -114,6 +114,13 @@ must exit zero; forced signal termination cannot qualify or train a release.
 
 ## CI and artifact workflow
 
+When retrying an older release tag, the workflow checks out that revision in
+a separate directory and runs its own PGO driver. The composite action and
+[release packager](../../scripts/perf/stage_release.py) come from the workflow
+revision. Staging checks the selected qualification, source commit, native
+target, binaries, configuration files and report before creating the archive.
+The README comes from the requested release tag.
+
 Workflow actions use upstream stable major release tags, and the Rust installer
 uses `dtolnay/rust-toolchain@stable`, rather than action commit hashes. These
 tags receive upstream updates within their release line. The PGO compiler stays

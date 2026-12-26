@@ -1,20 +1,19 @@
 //! Opt-in 16 KiB storage writes with correlated readback verification.
-use crate::{client::BasisClient, simulation::cadence_seed};
+use crate::{
+    client::BasisClient, population::ManagedClients, shutdown::Shutdown, simulation::cadence_seed,
+};
 use anyhow::Result;
-use basis_protocol::{channels, storage::StorageOp, NetReader, NetWriter};
+use basis_protocol::channels;
+use basis_protocol::storage::{
+    read_reply_borrowed, write_request_borrowed, StorageOp, StorageReply, StorageStatus,
+};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex as StdMutex,
-    },
+    sync::{atomic::Ordering, Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
-use tokio::{
-    sync::{Mutex, Notify},
-    time,
-};
+use tokio::time;
 
 pub(crate) const VALUE_BYTES: usize = 16_384;
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -66,7 +65,7 @@ struct Metrics {
     gets_sent: u64,
     gets_ok: u64,
     verified: u64,
-    statuses: [u64; 11],
+    statuses: [u64; StorageStatus::NotAllowed as usize + 1],
     corrupt: u64,
     malformed: u64,
     send_errors: u64,
@@ -134,45 +133,16 @@ fn value(index: usize, generation: i64, sequence: u64) -> Vec<u8> {
     bytes
 }
 fn request(op: StorageOp, id: u16, bytes: &[u8]) -> Vec<u8> {
-    let mut writer = NetWriter::with_capacity(bytes.len() + 32);
-    writer.put_u8(op as u8);
-    writer.put_u16(id);
-    writer.put_bytes_with_length(b"load-test").unwrap();
-    writer.put_bytes_with_length(b"state").unwrap();
-    if op == StorageOp::Set {
-        writer.put_bytes_with_length(bytes).unwrap();
-    }
-    writer.into_vec()
+    write_request_borrowed(op, id, "load-test", "state", bytes)
+        .expect("storage workload uses nonzero IDs, fixed names and bounded values")
 }
-struct Reply<'a> {
-    op: StorageOp,
-    id: u16,
-    status: usize,
-    value: &'a [u8],
-}
-fn reply(payload: &[u8]) -> Option<Reply<'_>> {
-    let mut reader = NetReader::new(payload);
-    let op = StorageOp::try_from(reader.get_u8().ok()?).ok()?;
-    if !matches!(op, StorageOp::Set | StorageOp::Get) {
-        return None;
+
+fn reply(payload: &[u8]) -> Option<StorageReply<&[u8]>> {
+    // Reject unrelated operations before the decoder can allocate a Keys list.
+    match StorageOp::try_from(*payload.first()?).ok()? {
+        StorageOp::Set | StorageOp::Get => read_reply_borrowed(payload),
+        _ => None,
     }
-    let id = reader.get_u16().ok()?;
-    let status = reader.get_u8().ok()? as usize;
-    if id == 0 || status > 10 || reader.get_i32().ok()? < 0 || reader.get_i32().ok()? < 0 {
-        return None;
-    }
-    let value = if status == 0 && op == StorageOp::Get {
-        let size = reader.get_u16().ok()? as usize;
-        reader.get_bytes(size).ok()?
-    } else {
-        &[]
-    };
-    (reader.remaining() == 0).then_some(Reply {
-        op,
-        id,
-        status,
-        value,
-    })
 }
 
 impl PersistenceSession {
@@ -190,12 +160,16 @@ impl PersistenceSession {
             state: StdMutex::new(State::default()),
         }
     }
-    fn measurement(&self, state: &mut State, now: Instant) -> (bool, bool) {
+    // Probe the start marker once per workload tick, including during warmup.
+    fn update_measurement_start(&self, state: &mut State, now: Instant) {
         if state.measurement_start.is_none()
             && self.start_file.as_ref().is_none_or(|path| path.exists())
         {
             state.measurement_start = Some(now);
         }
+    }
+
+    fn measurement(&self, state: &State, now: Instant) -> (bool, bool) {
         match state.measurement_start {
             Some(start) => {
                 let finished = self
@@ -256,7 +230,7 @@ impl PersistenceSession {
             } = &mut *state;
             let Some(connection) = connections
                 .get_mut(&client.index)
-                .filter(|connection| connection.generation == client.connect_time)
+                .filter(|connection| connection.generation == client.transport.connect_time)
             else {
                 return;
             };
@@ -274,7 +248,7 @@ impl PersistenceSession {
             }
             let mut pending = connection.pending.take().unwrap();
             if pending.measured {
-                metrics.statuses[parsed.status] += 1;
+                metrics.statuses[parsed.status as usize] += 1;
                 if parsed.op == StorageOp::Set {
                     metrics
                         .set_latency
@@ -284,10 +258,10 @@ impl PersistenceSession {
                         .get_latency
                         .record(now.duration_since(pending.phase));
                 }
-            } else if parsed.status != 0 {
+            } else if parsed.status != StorageStatus::Ok {
                 metrics.warmup_failures += 1;
             }
-            if parsed.status != 0 {
+            if parsed.status != StorageStatus::Ok {
                 return;
             }
             if parsed.op == StorageOp::Set {
@@ -302,8 +276,12 @@ impl PersistenceSession {
                 connection.pending = Some(pending);
                 Some((id, request(StorageOp::Get, id, &[])))
             } else {
-                let correct =
-                    parsed.value == value(client.index, client.connect_time, pending.sequence);
+                let correct = parsed.value
+                    == value(
+                        client.index,
+                        client.transport.connect_time,
+                        pending.sequence,
+                    );
                 if pending.measured {
                     metrics.gets_ok += 1;
                     if correct {
@@ -327,7 +305,7 @@ impl PersistenceSession {
                 .await
                 .is_err()
             {
-                self.send_failed(client.index, client.connect_time, id);
+                self.send_failed(client.index, client.transport.connect_time, id);
             }
         }
     }
@@ -399,51 +377,51 @@ impl PersistenceSession {
 }
 
 pub(crate) async fn run(
-    clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
-    shutdown: Arc<AtomicBool>,
-    stop: Arc<Notify>,
+    clients: ManagedClients,
+    shutdown: Shutdown,
     session: Arc<PersistenceSession>,
 ) {
     let mut ticker = time::interval(Duration::from_millis(25));
     ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let cancelled = shutdown.cancelled();
+    tokio::pin!(cancelled);
     loop {
-        tokio::select! { _ = stop.notified() => break, _ = ticker.tick() => {} }
-        if shutdown.load(Ordering::Acquire) {
+        tokio::select! { _ = &mut cancelled => break, _ = ticker.tick() => {} }
+        if shutdown.is_requested() {
             break;
         }
         let now = Instant::now();
         {
             let mut state = session.state.lock().unwrap();
-            session.measurement(&mut state, now);
+            session.update_measurement_start(&mut state, now);
         }
         if !session.enabled {
             continue;
         }
         let snapshot = clients.lock().await.clone();
         for client in snapshot {
-            if shutdown.load(Ordering::Acquire) {
+            if shutdown.is_requested() {
                 break;
             }
-            if !client.in_use.load(Ordering::Acquire)
-                || !client.connected.load(Ordering::Acquire)
+            if !client.transport.in_use.load(Ordering::Acquire)
+                || !client.transport.connected.load(Ordering::Acquire)
                 || client.metadata_state().is_none()
             {
                 continue;
             }
-            let backpressure = client.pending_reliable.lock().await.len() >= 256;
+            let backpressure = client.transport.pending_reliable.lock().await.len() >= 256;
             let now = Instant::now();
             let send = {
                 let mut state = session.state.lock().unwrap();
-                let (measured, finished) = session.measurement(&mut state, now);
+                let (measured, finished) = session.measurement(&state, now);
                 let State {
                     connections,
                     metrics,
                     ..
                 } = &mut *state;
-                if connections
-                    .get(&client.index)
-                    .is_some_and(|connection| connection.generation != client.connect_time)
-                {
+                if connections.get(&client.index).is_some_and(|connection| {
+                    connection.generation != client.transport.connect_time
+                }) {
                     if let Some(pending) = connections
                         .remove(&client.index)
                         .and_then(|connection| connection.pending)
@@ -458,7 +436,7 @@ pub(crate) async fn run(
                 let connection = connections
                     .entry(client.index)
                     .or_insert_with(|| Connection {
-                        generation: client.connect_time,
+                        generation: client.transport.connect_time,
                         next_due: now
                             + Duration::from_micros(
                                 (cadence_seed(client.index, 91)
@@ -469,7 +447,7 @@ pub(crate) async fn run(
                         sequence: 0,
                         pending: None,
                     });
-                if connection.generation != client.connect_time {
+                if connection.generation != client.transport.connect_time {
                     continue;
                 }
                 if connection
@@ -514,7 +492,7 @@ pub(crate) async fn run(
                     request(
                         StorageOp::Set,
                         id,
-                        &value(client.index, client.connect_time, sequence),
+                        &value(client.index, client.transport.connect_time, sequence),
                     ),
                 ))
             };
@@ -524,7 +502,7 @@ pub(crate) async fn run(
                     .await
                     .is_err()
                 {
-                    session.send_failed(client.index, client.connect_time, id);
+                    session.send_failed(client.index, client.transport.connect_time, id);
                 }
             }
         }
@@ -547,7 +525,8 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use basis_protocol::storage::{read_request, write_reply, StorageReply, StorageStatus};
+    use basis_protocol::storage::{read_request, write_reply};
+
     #[test]
     fn storage_payload_is_exact_size_varies_and_uses_real_protocol() {
         let bytes = value(7, 99, 1);
@@ -558,6 +537,11 @@ mod tests {
         assert_eq!(parsed.value, bytes);
         assert_eq!(parsed.id, 12);
         assert_eq!(parsed.scope, "load-test");
+        assert_eq!(parsed.key, "state");
+        assert_eq!(
+            request(StorageOp::Get, 0x1234, &[]),
+            b"\0\x34\x12\x09\0load-test\x05\0state"
+        );
         let mut reply_bytes = write_reply(&StorageReply {
             op: StorageOp::Get,
             id: 13,
@@ -568,10 +552,47 @@ mod tests {
             keys: vec![],
         })
         .unwrap();
-        assert_eq!(reply(&reply_bytes).unwrap().value, bytes);
+        let data = reply(&reply_bytes).unwrap().value;
+        assert_eq!(data, bytes);
+        assert!(std::ptr::eq(
+            data,
+            &reply_bytes[reply_bytes.len() - VALUE_BYTES..]
+        ));
         reply_bytes.pop();
         assert!(reply(&reply_bytes).is_none());
     }
+
+    #[test]
+    fn workload_accepts_only_get_and_set_replies_including_errors() {
+        for op in [
+            StorageOp::Get,
+            StorageOp::Set,
+            StorageOp::Delete,
+            StorageOp::Keys,
+            StorageOp::Usage,
+            StorageOp::Clear,
+        ] {
+            for status in [StorageStatus::Ok, StorageStatus::NotAllowed] {
+                let payload = write_reply(&StorageReply {
+                    op,
+                    id: 1,
+                    status,
+                    used: 0,
+                    limit: 0,
+                    value: vec![],
+                    keys: vec!["state".into()],
+                })
+                .unwrap();
+                let parsed = reply(&payload);
+                if matches!(op, StorageOp::Get | StorageOp::Set) {
+                    assert_eq!(parsed.unwrap().status, status);
+                } else {
+                    assert!(parsed.is_none());
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn replies_are_correlated_and_readbacks_are_verified_before_success() {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -581,7 +602,7 @@ mod tests {
         session.state.lock().unwrap().connections.insert(
             1,
             Connection {
-                generation: client.connect_time,
+                generation: client.transport.connect_time,
                 next_due: now,
                 next_id: 3,
                 sequence: 1,
@@ -614,7 +635,7 @@ mod tests {
             .await;
         response.op = StorageOp::Get;
         response.id = 4;
-        response.value = value(1, client.connect_time, 0);
+        response.value = value(1, client.transport.connect_time, 0);
         session
             .observe(&client, &write_reply(&response).unwrap())
             .await;
@@ -642,9 +663,9 @@ mod tests {
             .observe(&client, &write_reply(&response).unwrap())
             .await;
         assert_eq!(session.state.lock().unwrap().metrics.corrupt, 1);
-        session.cancel(1, client.connect_time + 1);
+        session.cancel(1, client.transport.connect_time + 1);
         assert!(session.state.lock().unwrap().connections.contains_key(&1));
-        session.cancel(1, client.connect_time);
+        session.cancel(1, client.transport.connect_time);
         assert!(!session.state.lock().unwrap().connections.contains_key(&1));
     }
     #[test]
@@ -661,11 +682,13 @@ mod tests {
         );
         let now = Instant::now();
         let mut state = State::default();
-        assert_eq!(session.measurement(&mut state, now), (false, false));
+        session.update_measurement_start(&mut state, now);
+        assert_eq!(session.measurement(&state, now), (false, false));
         std::fs::write(marker, []).unwrap();
-        assert_eq!(session.measurement(&mut state, now), (true, false));
+        session.update_measurement_start(&mut state, now);
+        assert_eq!(session.measurement(&state, now), (true, false));
         assert_eq!(
-            session.measurement(&mut state, now + Duration::from_secs(2)),
+            session.measurement(&state, now + Duration::from_secs(2)),
             (false, true)
         );
         let mut hist = Histogram::default();

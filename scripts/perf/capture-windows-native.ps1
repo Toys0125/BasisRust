@@ -1,7 +1,6 @@
 param(
     [Parameter(Mandatory = $true)][string]$OutputDirectory,
     [Parameter(Mandatory = $true)][string]$TriggerFile,
-    [Parameter(Mandatory = $true)][string]$RtkPath,
     [int]$CaptureSeconds = 30,
     [switch]$IncludeClr,
     [string]$FirewallRemoteAddress = '',
@@ -29,6 +28,7 @@ function Save-CaptureState([string]$phase) {
 }
 
 try {
+    $wprPath = (Get-Command -Name wpr.exe -CommandType Application -ErrorAction Stop).Source
     $principal = [Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         throw 'Windows CPU stack tracing requires an administrator token.'
@@ -56,7 +56,7 @@ try {
     $profileName = if ($IncludeClr) { 'BasisCpuClr' } else { 'BasisCpu' }
     $captureState.profile = $profilePath + '!' + $profileName
     $captureState.includeClr = [bool]$IncludeClr
-    $captureState.startOutput = (& $RtkPath proxy wpr -start $captureState.profile -filemode -instancename $instance 2>&1 | Out-String)
+    $captureState.startOutput = (& $wprPath -start $captureState.profile -filemode -instancename $instance 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 0) { throw "WPR start failed with exit code $LASTEXITCODE." }
     $recording = $true
     $captureState.startedUtc = [DateTime]::UtcNow.ToString('o')
@@ -68,7 +68,7 @@ try {
     }
     $captureState.stoppedUtc = [DateTime]::UtcNow.ToString('o')
     Save-CaptureState 'merging'
-    $captureState.stopOutput = (& $RtkPath proxy wpr -stop $tracePath -instancename $instance 2>&1 | Out-String)
+    $captureState.stopOutput = (& $wprPath -stop $tracePath -instancename $instance 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 0) { throw "WPR stop failed with exit code $LASTEXITCODE." }
     $recording = $false
     $captureState.traceBytes = (Get-Item -LiteralPath $tracePath).Length
@@ -79,7 +79,7 @@ try {
     exit 1
 } finally {
     if ($recording) {
-        & $RtkPath proxy wpr -cancel -instancename $instance *> (Join-Path $captureRoot 'native-cancel.log')
+        & $wprPath -cancel -instancename $instance *> (Join-Path $captureRoot 'native-cancel.log')
     }
     if ($firewallCreated) {
         # Keep the narrowly scoped rule through the outer workload window,

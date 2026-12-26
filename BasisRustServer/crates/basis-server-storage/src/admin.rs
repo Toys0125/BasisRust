@@ -1,5 +1,5 @@
 //! Local operator operations. Inspections contain names and sizes, never values.
-use crate::player::PlayerRecord;
+use crate::player::{valid_owner, PlayerRecord};
 use std::{collections::BTreeMap, fmt};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,10 +13,7 @@ pub enum StorageAdminAction {
 impl StorageAdminAction {
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         if let Self::Inspect(owner) | Self::Wipe(owner) = self {
-            anyhow::ensure!(
-                !owner.is_empty() && owner.len() <= 4096,
-                "invalid player identity"
-            );
+            anyhow::ensure!(valid_owner(owner), "invalid player identity");
         }
         Ok(())
     }

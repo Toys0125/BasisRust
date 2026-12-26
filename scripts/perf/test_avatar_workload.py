@@ -1,16 +1,16 @@
 """Avatar benchmark gates require actual application and sustained senders."""
 import csv
-import importlib.util
 import io
+import json
 import pathlib
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-spec = importlib.util.spec_from_file_location('avatar_workload', pathlib.Path(__file__).with_name('run-avatar-workload.py'))
-runner = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(runner)
+from harness import avatar as runner
+from harness.capture import observed_senders
+from harness.observer import observer_metrics, read_observer, sender_interval
 
 
 class AvatarCaptureTests(unittest.TestCase):
@@ -123,7 +123,7 @@ class AvatarCaptureTests(unittest.TestCase):
                      socket_sent_full='100', socket_sent_delta='0')
         for start, end in [('1', '1'), ('2', '3'), ('3', '3')]:
             second = dict(first, remote_peer_id_start=start, remote_peer_id_end=end)
-            self.assertIsNone(runner.observed_senders([first, second], {'2'}, 2))
+            self.assertIsNone(observed_senders([first, second], {'2'}, 2))
 
     def test_walk_checks_all_distances_and_still_detects_loss_and_staleness(self):
         for delivered, stale, failures in [(100, 0, []), (90, 0, ['per_peer_ratio']),
@@ -212,6 +212,131 @@ class AvatarCaptureTests(unittest.TestCase):
                 self.assertEqual(tree.findtext('BSRMaxDegreeOfParallelism'), '2')
                 self.assertEqual(tree.findtext('BSRSendPhaseBudgetPercent'), '65')
                 self.assertEqual(tree.findtext('BSRSMillisecondDefaultInterval'), '20' if profile == 'unity' else '50')
+
+    def test_recorded_interval_overrides_legacy_index_for_cadence_and_delivery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory)
+            samples = self.capture(output)
+            with (output / "observer.csv").open("a") as stream:
+                stream.write("peer_id,updates\n81,100\n")
+            for interval, passed in [(90, True), (20, False)]:
+                # Index 1 historically meant 20 ms. New captures describe
+                # their actual cadence, even without a logical index.
+                (output / "observer.sender.csv").write_text(
+                    "logical_client_index,remote_peer_id_start,remote_peer_id_end,socket_sent_full,"
+                    "socket_sent_delta,send_errors,connected_at_end,nominal_interval_ms\n"
+                    "0,99,99,500,0,0,true,20\n"
+                    f"1,81,81,100,0,0,true,{interval}\n")
+                result = runner.summarize_capture(output, 2, 10, samples, 0, 0, 90, mixed=True)
+                self.assertEqual(result["valid"], passed)
+                self.assertEqual(result["by_interval_ms"], {interval: {"peers": 1, "applied": 100, "expected": 100}})
+            self.assertEqual(sender_interval({"nominal_interval_ms": "77"}, 90, True), 77)
+            self.assertEqual(sender_interval({"nominal_interval_ms": "25"}, 20, False), 25)
+
+    def test_legacy_cadence_fallback_only_for_absent_column(self):
+        for index, expected in [(0, 90), (1, 20), (22, 50), (23, 90)]:
+            self.assertEqual(sender_interval({"logical_client_index": str(index)}, 90, True), expected)
+        for value in ("0", "-1", "1.2", "nan", "", None):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "nominal_interval_ms"):
+                sender_interval({"nominal_interval_ms": value, "logical_client_index": "1"}, 90, True)
+
+    def test_all_observer_sections_and_bom_stay_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "observer.csv"
+            path.write_text("metric,value\nnear_peers,1\nobserved_channel,packets\n52,50\n"
+                            "all_peer_id,updates\n52,30\npeer_id,updates,p95_gap_ms\n52,10,60\n"
+                            "completed_observer_segment,peer_id,updates\n1,52,7\n", encoding="utf-8-sig")
+            data = read_observer(path)
+            self.assertEqual(observer_metrics(path), {"near_peers": "1"})
+            self.assertEqual(data.metrics, observer_metrics(path))
+            self.assertEqual(data.channels, {"52": 50})
+            self.assertEqual(data.all_updates, {"52": 30})
+            self.assertEqual(data.near_updates, {"52": 10})
+            self.assertTrue(data.completed_segment)
+            path.write_text("metric,value\nnear_peers,1\npeer_id,updates\n52,1\n52,2\n")
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                read_observer(path)
+
+    def test_empty_zero_negative_and_nonfinite_durations_fail_with_context(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory)
+            for samples in ([], [{}], *([{"elapsed_seconds": value}] for value in (0, -1, float("nan"), float("inf")))):
+                with self.subTest(samples=samples), self.assertRaisesRegex(ValueError, "samples|elapsed_seconds"):
+                    runner.summarize_capture(path, 2, 10, samples, 0, 0)
+
+    def test_mixed_fixture_is_distinct_and_rejects_missing_or_ambiguous_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory)
+            self.assertEqual(runner.server_fixture("mixed", path).name, "mixed-server.xml")
+            self.assertEqual(runner.server_fixture("rust-walk", path).name, "walk-server.xml")
+            with patch.object(runner, "FIXTURES", path):
+                for xml in ("", "<BSRMaxDegreeOfParallelism/>" * 2):
+                    fixture = path / "avatar-1500-server.xml"
+                    source = f"<Configuration>{xml}</Configuration>"
+                    fixture.write_text(source)
+                    with self.assertRaisesRegex(ValueError, "BSRMaxDegreeOfParallelism"):
+                        runner.server_fixture("unity", path, send_workers=2)
+                    self.assertEqual(fixture.read_text(), source)
+
+    def test_mocked_mixed_silent_control_keeps_optional_health_error_and_releases_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            output = root / "capture"
+            binary = root / "dummy"
+            binary.write_bytes(b"unused fixture")
+            args = ["--output", str(output), "--server", str(binary), "--client", str(binary),
+                    "--clients", "2", "--profile", "mixed", "--warmup-seconds", "0",
+                    "--window-seconds", "10", "--voice-speaker-percent", "0"]
+            server, client = Mock(pid=1, returncode=0), Mock(pid=2, returncode=0)
+            server.poll.return_value = client.poll.return_value = None
+
+            def measure(*_):
+                self.assertFalse((output / "observe-start.marker").exists())
+                samples = self.capture(output)
+                (output / "observer.sender.csv").write_text(
+                    "nominal_interval_ms,socket_sent_full,socket_sent_delta,send_errors,connected_at_end\n"
+                    "90,100,0,0,true\n20,500,0,0,true\n")
+                return samples
+
+            with patch.object(runner.ProcessTree, "start", side_effect=[server, client]) as start, \
+                    patch.object(runner.ProcessTree, "close") as close, \
+                    patch.object(runner.ProcessTree, "stop") as stop, \
+                    patch.object(runner, "select_port", side_effect=[1234, 2345]), \
+                    patch.object(runner, "wait_for_server"), patch.object(runner, "wait_for_avatars", return_value={}), \
+                    patch.object(runner, "measure", side_effect=measure), patch.object(runner.time, "sleep"), \
+                    patch.object(runner, "health", side_effect=TimeoutError("late response")), \
+                    patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(runner.main(args), 0)
+            self.assertEqual(start.call_count, 2)
+            server_env, client_env = (call.kwargs["env"] for call in start.call_args_list)
+            self.assertEqual(server_env["BASIS_AVATAR_DIAGNOSTIC_OBSERVER_FILE"], str(output / "observer.id"))
+            self.assertEqual(client_env["BASIS_AVATAR_DIAGNOSTIC_OBSERVER_FILE"], str(output / "observer.id"))
+            self.assertEqual(client_env["BASIS_CLIENT_SHARED_RECEIVE"], "0")
+            self.assertEqual(client_env["BASIS_CLIENT_LOAD_SINK_FILTER"], "0")
+            self.assertNotIn("BASIS_VOICE_DIAGNOSTIC_CSV", client_env)
+            command = start.call_args_list[1].args[0]
+            self.assertIn("--mixed-avatar-cadence", command)
+            self.assertNotIn("--voice", command)
+            client.stdin.write.assert_called_once_with(b"quit 100 0\n")
+            stop.assert_called_once_with(server, timeout=30)
+            close.assert_called_once()
+            self.assertTrue((output / "samples.csv").is_file())
+            self.assertTrue((output / "mixed-server.xml").is_file())
+            summary = json.loads((output / "summary.json").read_text())
+            self.assertTrue(summary["valid"])
+            self.assertEqual(summary["final_health_error"], "TimeoutError: late response")
+            self.assertEqual(json.loads((output / "workload.json").read_text())["voice_speaker_percent"], 0)
+
+    def test_server_exit_during_measurement_stops_sampling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = Mock(output=pathlib.Path(directory), window_seconds=10, health_port=2345)
+            server, client = Mock(pid=1, returncode=23), Mock(pid=2)
+            server.poll.side_effect = [None, None, 23]
+            client.poll.return_value = None
+            with patch.object(runner, "native_sampler"), patch.object(runner, "health") as health:
+                with self.assertRaisesRegex(RuntimeError, "server exited unexpectedly: 23"):
+                    runner.measure(args, server, client, None)
+            health.assert_called_once()
 
     def test_invalid_delivery_gates_fail_before_startup(self):
         for flag, value in [('--min-applied-ratio', '1.01'), ('--min-peer-ratio', '-0.1'),

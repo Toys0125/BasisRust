@@ -1,54 +1,25 @@
 use super::*;
 
+use crate::test_support::{connected_peer, loopback_config, ready_message, start_test_server};
+
 async fn server() -> ServerState {
-    let (state, _shutdown) = ServerState::start(
-        ServerConfig {
-            has_file_support: false,
-            use_auth: false,
-            use_auth_identity: false,
-            set_port: 0,
-            override_auto_discovery_of_ipv: true,
-            ipv4_address: "127.0.0.1".into(),
-            image_share_egress_megabits_per_second: 1,
-            image_share_egress_enforcement_percent: 100,
-            ..ServerConfig::default()
-        },
-        &std::env::temp_dir(),
-    )
-    .await
-    .unwrap();
+    let (state, _, _) = start_test_server(ServerConfig {
+        use_auth_identity: false,
+        image_share_egress_megabits_per_second: 1,
+        image_share_egress_enforcement_percent: 100,
+        ..loopback_config()
+    })
+    .await;
     state
 }
 
 fn add_peer(state: &ServerState, id: PeerId) {
-    let metadata = ClientMetaDataMessage {
-        player_uuid: format!("image-test-{id}"),
-        player_display_name: format!("Peer {id}"),
-        player_platform: "linux".into(),
-    };
     state.authenticated_peers.insert(
         id,
-        ConnectedPeer {
+        connected_peer(
             id,
-            metadata: metadata.clone(),
-            ready: ReadyMessage {
-                player_meta_data_message: metadata,
-                client_avatar_change_message: basis_protocol::messages::ClientAvatarChangeMessage {
-                    load_mode: 0,
-                    byte_array: Vec::new(),
-                    local_avatar_index: 0,
-                    arm_scale: 1.0,
-                    leg_scale: 1.0,
-                    torso_scale: 1.0,
-                },
-                local_avatar_sync_message:
-                    basis_protocol::messages::LocalAvatarSyncMessage::empty_high(),
-            },
-            session: None,
-            identity_verified: false,
-            scene_pending: Arc::new(AtomicU64::new(0)),
-            upload_bucket: Arc::new(Mutex::new(upload_budget::Bucket::default())),
-        },
+            ready_message(&format!("image-test-{id}"), &format!("Peer {id}")),
+        ),
     );
 }
 
@@ -88,7 +59,7 @@ async fn image_relay_governor_covers_both_scene_channels_and_fanout_modes() {
     }
     let index = state
         .net_ids
-        .add_or_find_for_peer(image_cache::IMAGE_MANAGER_IDENTIFIER, 1, 10)
+        .add_or_find_for_peer(image_share::IMAGE_MANAGER_IDENTIFIER, 1, 10)
         .unwrap()
         .0;
     // Broadcast costs 39 recipients. It admits one oversized chunk, then debt
@@ -134,7 +105,7 @@ async fn image_relay_populates_cache_and_applies_gif_lock_with_permission_bypass
     add_peer(&state, 1);
     let index = state
         .net_ids
-        .add_or_find_for_peer(image_cache::IMAGE_MANAGER_IDENTIFIER, 1, 10)
+        .add_or_find_for_peer(image_share::IMAGE_MANAGER_IDENTIFIER, 1, 10)
         .unwrap()
         .0;
     // BinaryWriter spawn: opcode, GUID, owner, seven-bit name length, dimensions,
@@ -167,7 +138,7 @@ async fn image_relay_populates_cache_and_applies_gif_lock_with_permission_bypass
         (1, 1)
     );
     // Animation headers and chunks must not reach either cache or relay when locked.
-    state.global_state.write().gifs_locked = true;
+    state.config.write().gifs_locked = true;
     let mut animation = vec![6];
     animation.extend([42; 16]);
     animation.push(1);
@@ -194,7 +165,7 @@ async fn rejected_image_data_is_not_cached_but_cache_controls_still_work() {
     add_peer(&state, 2);
     let index = state
         .net_ids
-        .add_or_find_for_peer(image_cache::IMAGE_MANAGER_IDENTIFIER, 1, 10)
+        .add_or_find_for_peer(image_share::IMAGE_MANAGER_IDENTIFIER, 1, 10)
         .unwrap()
         .0;
     let spawn = |id, owner: u16| {
@@ -275,7 +246,7 @@ async fn image_manager_namespace_is_reserved_before_client_registration_and_afte
     let state = server().await;
     let index = state
         .net_ids
-        .find(image_cache::IMAGE_MANAGER_IDENTIFIER)
+        .find(image_share::IMAGE_MANAGER_IDENTIFIER)
         .expect("the server must reserve the image manager before any client registers names");
     assert_eq!(
         state.net_ids.add_or_find_for_peer("ordinary-scene", 1, 1),
@@ -286,14 +257,14 @@ async fn image_manager_namespace_is_reserved_before_client_registration_and_afte
         assert_eq!(
             state
                 .net_ids
-                .add_or_find_for_peer(image_cache::IMAGE_MANAGER_IDENTIFIER, peer, 0),
+                .add_or_find_for_peer(image_share::IMAGE_MANAGER_IDENTIFIER, peer, 0),
             Some((index, true))
         );
     }
     state.net_ids.reset();
     assert_eq!(state.net_ids.find("ordinary-scene"), None);
     assert_eq!(
-        state.net_ids.find(image_cache::IMAGE_MANAGER_IDENTIFIER),
+        state.net_ids.find(image_share::IMAGE_MANAGER_IDENTIFIER),
         Some(index)
     );
     state.shutdown().await.unwrap();
@@ -305,7 +276,7 @@ async fn upload_exemption_requires_reserved_namespace_and_valid_image_framing() 
     add_peer(&state, 1);
     let image_index = state
         .net_ids
-        .add_or_find_for_peer(image_cache::IMAGE_MANAGER_IDENTIFIER, 1, 10)
+        .add_or_find_for_peer(image_share::IMAGE_MANAGER_IDENTIFIER, 1, 10)
         .unwrap()
         .0;
     let ordinary_index = state
@@ -371,9 +342,6 @@ async fn upload_exemption_requires_reserved_namespace_and_valid_image_framing() 
         channels::SCENE,
         DeliveryMethod::ReliableOrdered,
         Bytes::from(ordinary),
-        false,
-        false,
-        false,
     )
     .await
     .unwrap();
@@ -385,9 +353,6 @@ async fn upload_exemption_requires_reserved_namespace_and_valid_image_framing() 
         channels::SCENE,
         DeliveryMethod::ReliableOrdered,
         Bytes::from(malformed_image),
-        false,
-        false,
-        false,
     )
     .await
     .unwrap();
@@ -399,9 +364,6 @@ async fn upload_exemption_requires_reserved_namespace_and_valid_image_framing() 
         channels::SCENE,
         DeliveryMethod::ReliableOrdered,
         Bytes::from(valid_image),
-        false,
-        false,
-        false,
     )
     .await
     .unwrap();

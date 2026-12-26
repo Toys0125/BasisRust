@@ -1,8 +1,5 @@
-use crate::transport::LITENETLIB_MAX_MTU;
-use crate::transport::{SOCKET_BUFFER_SIZE, SOCKET_TTL};
 use anyhow::{anyhow, Result};
-use basis_transport::PacketProperty;
-use basis_transport::LITENETLIB_INITIAL_MTU;
+use basis_transport::wire::{validate_mtu_probe, PacketProperty, SOCKET_BUFFER_SIZE, SOCKET_TTL};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 #[cfg(target_os = "linux")]
@@ -24,22 +21,13 @@ pub(crate) fn any_local_addr(remote: SocketAddr) -> SocketAddr {
 }
 
 pub(crate) fn mtu_probe_reply(packet: &[u8], connection_number: u8) -> Option<Vec<u8>> {
-    // Match Linux's shared receiver: only echo a complete LiteNetLib probe so
-    // the server can safely increase its per-peer datagram packing limit.
-    if !(LITENETLIB_INITIAL_MTU..=LITENETLIB_MAX_MTU).contains(&packet.len())
-        || packet[0] != (PacketProperty::MtuCheck as u8 | (connection_number << 5))
-    {
-        return None;
-    }
-    let mtu = i32::from_le_bytes(packet[1..5].try_into().ok()?);
-    if usize::try_from(mtu).ok() != Some(packet.len())
-        || packet[13..packet.len() - 4].iter().any(|&byte| byte != 0)
-        || packet[packet.len() - 4..] != packet[1..5]
-    {
+    // Async dispatch borrows the datagram, including probes inside a Merged
+    // packet. Only copy a validated probe, leaving the receive buffer intact.
+    if !validate_mtu_probe(packet, connection_number) {
         return None;
     }
     let mut reply = packet.to_vec();
-    reply[0] = (reply[0] & 0xe0) | PacketProperty::MtuOk as u8;
+    reply[0] = PacketProperty::MtuOk as u8 | (connection_number << 5);
     Some(reply)
 }
 
@@ -60,11 +48,23 @@ pub(crate) fn bind_udp_socket(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(socket.into())
 }
 
+/// Linux receive ownership and BPF filtering are separate decisions. An
+/// unfiltered sink can still use the shared receiver after authentication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReceivePolicy {
+    Dedicated,
+    SharedUnfiltered,
+    SharedFiltered { receive_voice: bool },
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn configure_load_sink_socket(
     socket: &UdpSocket,
-    receive_voice: bool,
+    policy: ReceivePolicy,
 ) -> std::io::Result<()> {
+    let ReceivePolicy::SharedFiltered { receive_voice } = policy else {
+        return Ok(());
+    };
     // Drop only standalone unreliable fanout for non-observer load sinks.
     // Both merged formats can also carry raw reliable messages and ACKs, so
     // userspace must retain their control entries before discarding bulk data.
@@ -141,7 +141,7 @@ pub(crate) fn configure_load_sink_socket(
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn configure_load_sink_socket(
     _socket: &UdpSocket,
-    _receive_voice: bool,
+    _policy: ReceivePolicy,
 ) -> std::io::Result<()> {
     Ok(())
 }

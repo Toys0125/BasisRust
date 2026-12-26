@@ -1,5 +1,6 @@
 //! Per-connection application upload admission, before coalescing or fanout.
 use super::*;
+use crate::benchmark_validation::Counter;
 
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
 pub const BURST_SECONDS: u64 = 2;
@@ -66,25 +67,23 @@ pub struct UploadBudgetSnapshot {
     pub image_exempt_bytes: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum UploadRejection {
+    StaleSession,
+    RateLimited,
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct UploadBudget {
     pub rate: AtomicU64,
-    #[cfg(any(feature = "benchmark-validation", test))]
-    accepted_messages: AtomicU64,
-    #[cfg(any(feature = "benchmark-validation", test))]
-    accepted_bytes: AtomicU64,
-    #[cfg(any(feature = "benchmark-validation", test))]
-    rejected_messages: AtomicU64,
-    #[cfg(any(feature = "benchmark-validation", test))]
-    rejected_bytes: AtomicU64,
-    #[cfg(any(feature = "benchmark-validation", test))]
-    reliable_rejections: AtomicU64,
-    #[cfg(any(feature = "benchmark-validation", test))]
-    oversized_reliable_messages: AtomicU64,
-    #[cfg(any(feature = "benchmark-validation", test))]
-    image_exempt_messages: AtomicU64,
-    #[cfg(any(feature = "benchmark-validation", test))]
-    image_exempt_bytes: AtomicU64,
+    accepted_messages: Counter,
+    accepted_bytes: Counter,
+    rejected_messages: Counter,
+    rejected_bytes: Counter,
+    reliable_rejections: Counter,
+    oversized_reliable_messages: Counter,
+    image_exempt_messages: Counter,
+    image_exempt_bytes: Counter,
 }
 
 #[cfg(not(any(feature = "benchmark-validation", test)))]
@@ -133,62 +132,69 @@ impl UploadBudget {
     pub fn new(rate: u64) -> Self {
         Self {
             rate: AtomicU64::new(rate),
-            #[cfg(any(feature = "benchmark-validation", test))]
-            accepted_messages: AtomicU64::new(0),
-            #[cfg(any(feature = "benchmark-validation", test))]
-            accepted_bytes: AtomicU64::new(0),
-            #[cfg(any(feature = "benchmark-validation", test))]
-            rejected_messages: AtomicU64::new(0),
-            #[cfg(any(feature = "benchmark-validation", test))]
-            rejected_bytes: AtomicU64::new(0),
-            #[cfg(any(feature = "benchmark-validation", test))]
-            reliable_rejections: AtomicU64::new(0),
-            #[cfg(any(feature = "benchmark-validation", test))]
-            oversized_reliable_messages: AtomicU64::new(0),
-            #[cfg(any(feature = "benchmark-validation", test))]
-            image_exempt_messages: AtomicU64::new(0),
-            #[cfg(any(feature = "benchmark-validation", test))]
-            image_exempt_bytes: AtomicU64::new(0),
+            ..Self::default()
         }
     }
 
-    pub fn admit(&self, bucket: &Mutex<Bucket>, bytes: usize, delivery: DeliveryMethod) -> bool {
+    /// Charge this connection before coalescing or fanout. A stale event must
+    /// neither spend a replacement's budget nor trigger its disconnection.
+    pub(super) fn admit_upload(
+        &self,
+        peers: &DashMap<PeerId, ConnectedPeer>,
+        peer: PeerId,
+        session: Option<&PeerSession>,
+        bytes: usize,
+        delivery: DeliveryMethod,
+    ) -> Result<(), UploadRejection> {
+        let bucket = peers
+            .get(&peer)
+            .and_then(|connected| {
+                let matches = match (session, connected.session.as_ref()) {
+                    (Some(expected), Some(current)) => current.same_connection(expected),
+                    (None, None) => true, // Sessionless application fixtures.
+                    _ => false,
+                };
+                matches.then(|| connected.upload_bucket.clone())
+            })
+            .ok_or(UploadRejection::StaleSession)?;
+        // Release the map guard before taking the per-connection lock.
+        self.admit(&bucket, bytes, delivery)
+            .then_some(())
+            .ok_or(UploadRejection::RateLimited)
+    }
+
+    fn admit(&self, bucket: &Mutex<Bucket>, bytes: usize, delivery: DeliveryMethod) -> bool {
         let rate = self.rate.load(Ordering::Relaxed);
+        let reliable = !best_effort(delivery);
         let allowed = bucket
             .lock()
-            .admit_at(rate, bytes, Instant::now(), !best_effort(delivery));
-        #[cfg(any(feature = "benchmark-validation", test))]
-        {
-            if allowed {
-                if rate != 0
-                    && !best_effort(delivery)
-                    && (bytes as u128) > u128::from(rate) * u128::from(BURST_SECONDS)
-                {
-                    self.oversized_reliable_messages
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                self.accepted_messages.fetch_add(1, Ordering::Relaxed);
-                self.accepted_bytes
-                    .fetch_add(bytes as u64, Ordering::Relaxed);
-            } else {
-                self.rejected_messages.fetch_add(1, Ordering::Relaxed);
-                self.rejected_bytes
-                    .fetch_add(bytes as u64, Ordering::Relaxed);
-                if !best_effort(delivery) {
-                    self.reliable_rejections.fetch_add(1, Ordering::Relaxed);
-                }
+            .admit_at(rate, bytes, Instant::now(), reliable);
+        if allowed {
+            if rate != 0
+                && reliable
+                && (bytes as u128) > u128::from(rate) * u128::from(BURST_SECONDS)
+            {
+                self.oversized_reliable_messages
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            self.accepted_messages.fetch_add(1, Ordering::Relaxed);
+            self.accepted_bytes
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+        } else {
+            self.rejected_messages.fetch_add(1, Ordering::Relaxed);
+            self.rejected_bytes
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+            if reliable {
+                self.reliable_rejections.fetch_add(1, Ordering::Relaxed);
             }
         }
         allowed
     }
 
-    pub fn exempt_image(&self, _bytes: usize) {
-        #[cfg(any(feature = "benchmark-validation", test))]
-        {
-            self.image_exempt_messages.fetch_add(1, Ordering::Relaxed);
-            self.image_exempt_bytes
-                .fetch_add(_bytes as u64, Ordering::Relaxed);
-        }
+    pub fn exempt_image(&self, bytes: usize) {
+        self.image_exempt_messages.fetch_add(1, Ordering::Relaxed);
+        self.image_exempt_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     #[cfg(any(feature = "benchmark-validation", test))]
@@ -211,6 +217,19 @@ impl UploadBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{
+        connect_transport, loopback_config, peer_with_session, start_test_server,
+        test_connected_peer, test_ready_message,
+    };
+
+    async fn upload_server(rate: u64) -> (ServerState, tokio::sync::oneshot::Sender<()>) {
+        let (server, shutdown, _) = start_test_server(ServerConfig {
+            max_upload_bytes_per_second_per_player: rate,
+            ..loopback_config()
+        })
+        .await;
+        (server, shutdown)
+    }
 
     #[test]
     fn strict_burst_refill_and_oversized_packets() {
@@ -334,18 +353,7 @@ mod tests {
 
     #[tokio::test]
     async fn ingress_charges_once_before_fanout_preserves_images_and_realtime_admission() {
-        let config = ServerConfig {
-            has_file_support: false,
-            use_auth: false,
-            set_port: 0,
-            override_auto_discovery_of_ipv: true,
-            ipv4_address: "127.0.0.1".into(),
-            max_upload_bytes_per_second_per_player: 100,
-            ..ServerConfig::default()
-        };
-        let (server, _shutdown) = ServerState::start(config, &std::env::temp_dir())
-            .await
-            .unwrap();
+        let (server, _shutdown) = upload_server(100).await;
         assert!(!server
             .status_text_with_detail(false)
             .contains("UploadBudget:"));
@@ -360,7 +368,7 @@ mod tests {
         for id in 0..3 {
             server
                 .authenticated_peers
-                .insert(id, crate::tests::test_connected_peer(id));
+                .insert(id, test_connected_peer(id));
         }
         let mut writer = NetWriter::new();
         SceneDataMessage {
@@ -378,9 +386,6 @@ mod tests {
             channels::SCENE,
             DeliveryMethod::Unreliable,
             payload.clone(),
-            true,
-            false,
-            false,
         )
         .await
         .unwrap();
@@ -394,9 +399,6 @@ mod tests {
             channels::SCENE,
             DeliveryMethod::Unreliable,
             payload.clone(),
-            true,
-            false,
-            false,
         )
         .await
         .unwrap();
@@ -407,9 +409,6 @@ mod tests {
             channels::SCENE,
             DeliveryMethod::Unreliable,
             payload,
-            true,
-            false,
-            false,
         )
         .await
         .unwrap();
@@ -418,7 +417,7 @@ mod tests {
 
         let (image, _) = server
             .net_ids
-            .add_or_find_for_peer(crate::image_cache::IMAGE_MANAGER_IDENTIFIER, 0, 10)
+            .add_or_find_for_peer(crate::image_share::IMAGE_MANAGER_IDENTIFIER, 0, 10)
             .unwrap();
         let mut image_chunk = vec![2];
         image_chunk.extend([0; 16]);
@@ -450,22 +449,16 @@ mod tests {
             channels::SCENE,
             DeliveryMethod::ReliableOrdered,
             image_payload,
-            true,
-            false,
-            false,
         )
         .await
         .unwrap();
         assert_eq!(server.upload_budget_snapshot().image_exempt_bytes, 300029);
         assert_eq!(server.upload_budget_snapshot().rejected_messages, 1);
 
-        server
-            .authenticated_peers
-            .insert(0, crate::tests::test_connected_peer(0));
+        server.authenticated_peers.insert(0, test_connected_peer(0));
         server.avatar_sync.register_player(0);
         let mut pose = NetWriter::new();
-        crate::tests::test_connected_peer(0)
-            .ready
+        test_ready_message()
             .local_avatar_sync_message
             .serialize(&mut pose)
             .unwrap();
@@ -482,19 +475,13 @@ mod tests {
             .upload_budget
             .admit(&bucket, pose.len(), DeliveryMethod::Unreliable));
         let before = server.upload_budget_snapshot().accepted_bytes;
-        handle_message(
+        assert!(ingest_avatar(
             &server,
             0,
             None,
             channels::PLAYER_AVATAR_HIGH,
-            DeliveryMethod::Unreliable,
-            pose,
-            false,
-            true,
-            true,
-        )
-        .await
-        .unwrap();
+            &pose
+        ));
         assert_eq!(server.upload_budget_snapshot().accepted_bytes, before);
         server.shutdown().await.unwrap();
     }
@@ -502,50 +489,14 @@ mod tests {
     #[tokio::test]
     async fn reliable_excess_disconnects_the_exact_connection_with_explicit_reason() {
         use basis_transport::PacketProperty;
-        use tokio::{net::UdpSocket, time::timeout};
-        let config = ServerConfig {
-            has_file_support: false,
-            use_auth: false,
-            set_port: 0,
-            override_auto_discovery_of_ipv: true,
-            ipv4_address: "127.0.0.1".into(),
+        use tokio::time::timeout;
+        let (server, mut events) = ServerState::manual_ingress(ServerConfig {
             max_upload_bytes_per_second_per_player: 100,
-            ..ServerConfig::default()
-        };
-        let (original, _shutdown) = ServerState::start(config, &std::env::temp_dir())
-            .await
-            .unwrap();
-        let (transport, mut events) = TransportHandle::bind("127.0.0.1:0".parse().unwrap())
-            .await
-            .unwrap();
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        socket
-            .connect(transport.local_addr().unwrap())
-            .await
-            .unwrap();
-        let mut writer = NetWriter::new();
-        writer.put_u8(PacketProperty::ConnectRequest as u8);
-        writer.put_i32(basis_protocol::version::LITENETLIB_PROTOCOL_ID);
-        writer.put_i64(1);
-        writer.put_i32(0);
-        writer.put_u8(16);
-        writer.put_bytes(&[0; 16]);
-        socket.send(writer.as_slice()).await.unwrap();
-        let ServerEvent::ConnectionRequest(request) =
-            timeout(Duration::from_secs(2), events.recv())
-                .await
-                .unwrap()
-                .unwrap()
-        else {
-            panic!("expected connection request");
-        };
-        let session = transport.accept_session(&request).await.unwrap();
-        let mut buffer = [0; 1024];
-        socket.recv(&mut buffer).await.unwrap();
-        let mut server = original.clone();
-        server.transport = transport.clone();
-        let mut peer = crate::tests::test_connected_peer(session.peer_id());
-        peer.session = Some(session.clone());
+            ..loopback_config()
+        })
+        .await;
+        let (socket, session) = connect_transport(&server.transport, &mut events).await;
+        let peer = peer_with_session(&session);
         assert!(server
             .upload_budget
             .admit(&peer.upload_bucket, 200, DeliveryMethod::Unreliable));
@@ -557,12 +508,10 @@ mod tests {
             channels::SERVER_BOUND,
             DeliveryMethod::ReliableOrdered,
             Bytes::from_static(b"excess"),
-            true,
-            false,
-            false,
         )
         .await
         .unwrap();
+        let mut buffer = [0; 1024];
         let len = timeout(Duration::from_secs(2), socket.recv(&mut buffer))
             .await
             .unwrap()
@@ -574,9 +523,8 @@ mod tests {
         assert!(String::from_utf8_lossy(&buffer[..len])
             .contains("Application upload rate limit exceeded"));
         assert_eq!(server.upload_budget_snapshot().reliable_rejections, 1);
-        assert!(transport.peer_session(session.peer_id()).is_none());
-        original.shutdown().await.unwrap();
-        transport.shutdown();
+        assert!(server.transport.peer_session(session.peer_id()).is_none());
+        server.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -592,49 +540,13 @@ mod tests {
         const PAYLOAD_BYTES: usize = 126_000;
         const PAYLOAD_FRAGMENTS: u16 =
             PAYLOAD_BYTES.div_ceil(RELIABLE_FRAGMENT_PAYLOAD_SIZE) as u16;
-        let config = ServerConfig {
-            has_file_support: false,
-            use_auth: false,
-            set_port: 0,
-            override_auto_discovery_of_ipv: true,
-            ipv4_address: "127.0.0.1".into(),
+        let (server, mut events) = ServerState::manual_ingress(ServerConfig {
             max_upload_bytes_per_second_per_player: 62_000,
-            ..ServerConfig::default()
-        };
-        let (original, _) = ServerState::start(config, &std::env::temp_dir())
-            .await
-            .unwrap();
-        let (transport, mut events) = TransportHandle::bind("127.0.0.1:0".parse().unwrap())
-            .await
-            .unwrap();
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        socket
-            .connect(transport.local_addr().unwrap())
-            .await
-            .unwrap();
-        let mut writer = NetWriter::new();
-        writer.put_u8(PacketProperty::ConnectRequest as u8);
-        writer.put_i32(basis_protocol::version::LITENETLIB_PROTOCOL_ID);
-        writer.put_i64(1);
-        writer.put_i32(0);
-        writer.put_u8(16);
-        writer.put_bytes(&[0; 16]);
-        socket.send(writer.as_slice()).await.unwrap();
-        let ServerEvent::ConnectionRequest(request) =
-            timeout(Duration::from_secs(2), events.recv())
-                .await
-                .unwrap()
-                .unwrap()
-        else {
-            panic!("expected connection request");
-        };
-        let session = transport.accept_session(&request).await.unwrap();
-        let mut buffer = [0; 1024];
-        socket.recv(&mut buffer).await.unwrap();
-        let mut server = original.clone();
-        server.transport = transport.clone();
-        let mut peer = crate::tests::test_connected_peer(session.peer_id());
-        peer.session = Some(session.clone());
+            ..loopback_config()
+        })
+        .await;
+        let (socket, session) = connect_transport(&server.transport, &mut events).await;
+        let peer = peer_with_session(&session);
         server.authenticated_peers.insert(peer.id, peer);
 
         async fn send_and_handle(
@@ -688,19 +600,9 @@ mod tests {
             assert_eq!(event.3, DeliveryMethod::ReliableOrdered);
             assert_eq!(event.4.len(), payload.len());
             assert!(event.4.iter().all(|byte| *byte == 7));
-            handle_message(
-                server,
-                event.0,
-                Some(&event.1),
-                event.2,
-                event.3,
-                event.4,
-                false,
-                false,
-                false,
-            )
-            .await
-            .unwrap();
+            handle_message(server, event.0, Some(&event.1), event.2, event.3, event.4)
+                .await
+                .unwrap();
         }
 
         send_and_handle(
@@ -736,7 +638,6 @@ mod tests {
         assert_eq!(rejected.rejected_bytes, PAYLOAD_BYTES as u64);
         assert_eq!(rejected.reliable_rejections, 1);
         assert_eq!(rejected.oversized_reliable_messages, 1);
-        original.shutdown().await.unwrap();
-        transport.shutdown();
+        server.shutdown().await.unwrap();
     }
 }
