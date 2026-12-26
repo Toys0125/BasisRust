@@ -1,4 +1,3 @@
-import importlib.util
 import csv
 import json
 import pathlib
@@ -8,10 +7,7 @@ import unittest
 from unittest.mock import patch
 
 
-ANALYZER_PATH = pathlib.Path(__file__).with_name("analyze-windows-voice.py")
-spec = importlib.util.spec_from_file_location("analyze_windows_voice", ANALYZER_PATH)
-analyzer = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(analyzer)
+from harness import voice_analysis as analyzer
 
 
 class AnalyzeReceiptMetricsTests(unittest.TestCase):
@@ -162,23 +158,28 @@ class AnalyzeReceiptMetricsTests(unittest.TestCase):
             audio = capture / "audio"
             audio.mkdir()
             (capture / "voice.sample.bin").write_bytes(struct.pack("<HBBH", 1, 1, 20, 1) + b"x")
-            with patch.object(analyzer.shutil, "which", side_effect=lambda name: None if name == "ffmpeg" else "/usr/bin/rtk"):
+            with patch.object(analyzer.shutil, "which", return_value=None):
                 result = analyzer.validate_samples(capture, audio)
         self.assertFalse(result["valid"])
         self.assertIn("ffmpeg", result["error"])
         self.assertIn("error", result["decodes"][0])
 
-    def test_voice_decode_reports_missing_rtk(self):
+    def test_voice_decode_invokes_only_ffmpeg_without_a_proxy(self):
         with tempfile.TemporaryDirectory() as temporary:
             capture = pathlib.Path(temporary)
             audio = capture / "audio"
             audio.mkdir()
+            (audio / "clip.opus").write_bytes(analyzer.opus_ogg([(b"x", 20)]))
             (capture / "voice.sample.bin").write_bytes(struct.pack("<HBBH", 1, 1, 20, 1) + b"x")
-            with patch.object(analyzer.shutil, "which", side_effect=lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None):
+            with patch.object(analyzer.shutil, "which", return_value="/bin/ffmpeg") as which, \
+                    patch.object(analyzer.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                run.return_value.stdout = struct.pack("<f", 0.5) * 960
+                run.return_value.stderr = b""
                 result = analyzer.validate_samples(capture, audio)
-        self.assertFalse(result["valid"])
-        self.assertIn("rtk", result["error"])
-        self.assertIn("error", result["decodes"][0])
+            which.assert_called_once_with("ffmpeg")
+            self.assertEqual(run.call_args.args[0][0], "/bin/ffmpeg")
+        self.assertTrue(result["valid"], result)
 
     def test_voice_decode_timeout_is_invalid(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -186,7 +187,7 @@ class AnalyzeReceiptMetricsTests(unittest.TestCase):
             audio = capture / "audio"
             audio.mkdir()
             (capture / "voice.sample.bin").write_bytes(struct.pack("<HBBH", 1, 1, 20, 1) + b"x")
-            with patch.object(analyzer.runner, "ogg_packets", return_value=[b"x"]), \
+            with patch.object(analyzer, "ogg_packets", return_value=[b"x"]), \
                  patch.object(analyzer.shutil, "which", return_value="/tool"), \
                  patch.object(analyzer.subprocess, "run", side_effect=__import__("subprocess").TimeoutExpired("ffmpeg", 60)):
                 result = analyzer.validate_samples(capture, audio)

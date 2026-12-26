@@ -6,7 +6,6 @@ training/evaluation is retained and retried at a lower fixed population; only a
 fully valid attempt can produce a distributable. Smoke mode never packages.
 """
 import argparse
-import importlib.util
 import io
 import json
 import os
@@ -20,6 +19,7 @@ import tarfile
 from xml.dom import minidom
 
 import avatar_benchmark
+from harness import settings
 from avatar_benchmark import run_workload, select_port, workload_metadata, write_json
 from avatar_tuning import run_order, sha256
 from server_pgo_analysis import summarize_pgo
@@ -181,9 +181,7 @@ class Pipeline:
                                             'version': command_output([str(self.llvm), '--version'])})
         self.profiles = self.root / 'profiles'
         self.profiles.mkdir()
-        spec = importlib.util.spec_from_file_location('pgo_settings', ROOT / 'scripts/perf/tune-avatar-settings.py')
-        self.settings = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.settings)
+        self.settings = settings
         self.manifest['host_controls'] = host_controls()
         self.manifest['host'] = {'platform': platform.platform(), 'logical_cpus': os.cpu_count(),
                                  'server_cpus': options.server_cpus, 'client_cpus': options.client_cpus}
@@ -286,15 +284,13 @@ class Pipeline:
 
     def cohort(self, directory, clients, binaries, training=False):
         self.verify_source()
-        args_list = ['--server', binaries['baseline']['path'], '--client', self.client['path'],
-                     '--output', str(directory), '--clients', str(clients),
-                     '--warmup-seconds', str(self.options.warmup_seconds), '--window-seconds', str(self.options.window_seconds),
-                     '--repeats', '2', '--rayon-threads', '4', '--tokio-workers', '4', '--client-workers', '4',
-                     '--additional-avatar-bytes', '128', '--scene-data-bytes', '128', '--scene-data-interval-ms', '200']
-        for key in ('server_cpus', 'client_cpus'):
-            if getattr(self.options, key):
-                args_list += ['--' + key.replace('_', '-'), getattr(self.options, key)]
-        args = self.settings.parser().parse_args(args_list)
+        args = self.settings.ExperimentOptions(
+            server=Path(binaries['baseline']['path']), client=Path(self.client['path']),
+            output=directory, clients=clients, warmup_seconds=self.options.warmup_seconds,
+            window_seconds=self.options.window_seconds, repeats=2, rayon_threads=4,
+            tokio_workers=4, client_workers=4, additional_avatar_bytes=128,
+            scene_data_bytes=128, scene_data_interval_ms=200,
+            server_cpus=self.options.server_cpus, client_cpus=self.options.client_cpus)
         args.avatar_motion = getattr(self.options, 'avatar_motion', 'fixed')
         self.settings.validate(args)
         args.port = select_port(socket.SOCK_DGRAM, 0)

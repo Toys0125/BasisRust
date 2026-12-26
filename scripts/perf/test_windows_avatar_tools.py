@@ -1,27 +1,120 @@
 """Check comparison identity and Windows ownership using isolated local children.
 
 Run with `python -B scripts/perf/test_windows_avatar_tools.py`.
-Fixtures are retained in a new ignored captures directory for each invocation.
+Each test cleans up its own temporary fixtures.
 """
 import ctypes
+import csv
+import io
 import json
 import os
 import pathlib
 import socket
+import shlex
 import subprocess
 import sys
 import time
 import unittest
-import uuid
+from unittest.mock import Mock, patch
+import tempfile
 
-from windows_process_job import WindowsProcessJob
+from harness import remote_client, windows_avatar
+from harness.windows_job import WindowsProcessJob
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-CAPTURE = ROOT/'captures'/('avatar-tools-tests-'+uuid.uuid4().hex)
-CAPTURE.mkdir(parents=True)
+
+class TemporaryFixture(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = pathlib.Path(temporary.name)
 
 
-class ComparisonTests(unittest.TestCase):
+class CaptureTests(TemporaryFixture):
+    def options(self, *extra):
+        binary = self.directory / "dummy"
+        binary.write_bytes(b"fake binary")
+        with patch.object(windows_avatar, "select_port", side_effect=[1234, 2345]):
+            return windows_avatar.parse_options([
+                "--output", str(self.directory / "capture"), "--clients", "2", "--server", str(binary),
+                "--client", str(binary), *extra])
+
+    def test_mocked_working_set_guard_keeps_partial_measurement_and_exit_metadata(self):
+        args = self.options("--max-server-working-set-mib", "1", "--voice-speaker-percent", "0")
+        args.output.mkdir()
+        (args.output / "server.log").write_text("active_states=2\n")
+        server, client = Mock(pid=123, returncode=0), Mock(pid=456, returncode=0)
+        server.poll.return_value = client.poll.return_value = None
+        metrics = {"cpu_seconds": 1, "kernel_cpu_seconds": .4, "user_cpu_seconds": .6,
+                   "working_set_bytes": 2**20, "commit_charge_bytes": 2**20}
+        with patch.object(windows_avatar.ProcessTree, "start", side_effect=[server, client]) as start, \
+                patch.object(windows_avatar.ProcessTree, "stop") as stop, \
+                patch.object(windows_avatar, "wait_for_server"), \
+                patch.object(windows_avatar, "wait_for_avatars", return_value={}), \
+                patch.object(windows_avatar, "avatar_population", return_value={"players_online": 2, "active_states": 2}), \
+                patch.object(windows_avatar, "sample_process", return_value=metrics), \
+                patch.object(windows_avatar, "git_revision", return_value="test"), \
+                patch.object(windows_avatar.platform, "platform", return_value="test"), \
+                patch.object(windows_avatar, "health", return_value={"players_online": 2}), \
+                patch.object(windows_avatar.time, "sleep"), patch("sys.stdout", new_callable=io.StringIO):
+            windows_avatar.run_capture(args, self.directory / "base")
+        self.assertTrue((args.output / "observe-start.marker").exists())
+        server_env, client_env = (call.kwargs["env"] for call in start.call_args_list)
+        self.assertEqual(server_env[remote_client.OBSERVER_FILE], str(args.output / "observer.id"))
+        self.assertEqual(client_env[remote_client.OBSERVER_FILE], server_env[remote_client.OBSERVER_FILE])
+        self.assertNotIn("BASIS_AVATAR_DIAGNOSTIC_OBSERVER_ID", server_env)
+        self.assertNotIn("--voice", start.call_args_list[1].args[0])
+        self.assertEqual(client_env["BASIS_CLIENT_LOAD_SINK_FILTER"], "0")
+        client.stdin.write.assert_called_once_with(b"quit 100 0\n")
+        stop.assert_called_once_with(server, timeout=20)
+        workload = json.loads((args.output / "workload.json").read_text())
+        self.assertIn("half", workload["warmup_ended_early_reason"])
+        self.assertFalse(workload["measurement_complete"])
+        self.assertIn("limit", workload["measurement_stop_reason"])
+        self.assertEqual(workload["client_exit_code"], 0)
+        with (args.output / "process-metrics.csv").open(newline="") as stream:
+            self.assertEqual(len(list(csv.DictReader(stream))), 1)
+
+    def test_remote_election_uses_the_matching_checkout_and_remote_paths(self):
+        with patch.object(windows_avatar.shutil, "which", return_value="mock-tool"):
+            args = self.options("--remote-ssh", "fixture", "--server-ip", "192.0.2.1",
+                                "--remote-root", "/work tree", "--remote-output", "/out capture")
+        remote = remote_client.RemoteClient(args)
+        command = remote.command(args, {})
+        self.assertEqual(command[0], "ssh")
+        remote_args = shlex.split(command[-1])
+        self.assertIn("/work tree/scripts/perf/remote-avatar-client.py", remote_args)
+        self.assertIn("--relay-observer", remote_args)
+        self.assertIn("/out capture/observe-start.marker", remote_args)
+        self.assertIn("/out capture/observer.csv", remote_args)
+        self.assertNotIn(str(args.output), remote_args)
+        args.no_server_avatar_diagnostics = True
+        self.assertNotIn("--relay-observer", remote_client.RemoteClient(args).command(args, {})[-1])
+
+    def test_remote_warmup_handover_and_late_election(self):
+        election = self.directory / "observer.id"
+        election.write_text("11")
+        process = Mock()
+        process.poll.side_effect = [None, None, None, 0]
+
+        def change_owner(_delay):
+            if election.exists():
+                election.unlink()
+                (self.directory / "observe-start.marker").touch()
+            else:
+                election.write_text("17")
+
+        with patch.object(remote_client.time, "sleep", side_effect=change_owner), \
+                patch("sys.stdout", new_callable=io.StringIO) as events:
+            remote_client._publish_election(self.directory, process)
+        self.assertEqual(events.getvalue().splitlines(), ["11", "-", "17"])
+        election.unlink()
+        remote_client._mirror_election(io.BytesIO(events.getvalue().encode() + b"65536\nunknown\n"), self.directory)
+        self.assertEqual(election.read_text(), "17")
+        self.assertFalse((self.directory / "observer.id.tmp").exists())
+
+
+class ComparisonTests(TemporaryFixture):
     def compare(self, identical=False):
         """Exercise default labels with eight synthetic validated run summaries."""
         metadata = {
@@ -56,7 +149,7 @@ class ComparisonTests(unittest.TestCase):
                          'metadata':dict(metadata, server_binary_sha256=server_hash,
                                          started_unix_seconds=index*120,
                                          finished_unix_seconds=index*120+105)})
-        directory = CAPTURE/('identical' if identical else 'distinct')
+        directory = self.directory/('identical' if identical else 'distinct')
         directory.mkdir()
         manifest = {'runs':[{'name':run['name']} for run in runs]}
         for run in runs:
@@ -81,12 +174,7 @@ class ComparisonTests(unittest.TestCase):
 
 
 @unittest.skipUnless(os.name == 'nt','Windows Job Objects require Windows')
-class ProcessOwnershipTests(unittest.TestCase):
-    def setUp(self):
-        """Use a fresh retained fixture directory for each owned-process test."""
-        self.directory = CAPTURE/self._testMethodName
-        self.directory.mkdir()
-
+class ProcessOwnershipTests(TemporaryFixture):
     def wait_for(self,path):
         """Wait a bounded time for this fixture's readiness signal."""
         deadline = time.monotonic()+15
@@ -178,5 +266,4 @@ class ProcessOwnershipTests(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    print('Retained test fixtures:',CAPTURE,flush=True)
     unittest.main(verbosity=2)

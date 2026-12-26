@@ -1,5 +1,4 @@
-import copy, pathlib, sys, unittest
-sys.path.insert(0,str(pathlib.Path.cwd()/'scripts/perf'))
+import unittest
 
 from server_pgo_analysis import upload_metrics, UPLOAD_COUNTERS
 class UploadIntegrity(unittest.TestCase):

@@ -1,11 +1,9 @@
 """Focused settings validation, sectioned parsing, ranking and tree cleanup tests."""
 import argparse
 import copy
-import importlib.util
 import json
 import os
 import pathlib
-import signal
 import socket
 import subprocess
 import sys
@@ -14,12 +12,12 @@ import time
 import unittest
 from unittest import mock
 
-from avatar_benchmark import ProcessTree, cpu_list, select_port
-from avatar_tuning import delta, interpolate, observer_metrics, rank, run_order, validate_series, xml_values
-
-SPEC = importlib.util.spec_from_file_location('tune_avatar', pathlib.Path(__file__).with_name('tune-avatar-settings.py'))
-CLI = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(CLI)
+from harness.process import ProcessTree, cpu_list
+from harness.server import select_port
+from harness import settings as CLI
+from harness.analysis import delta, interpolate, xml_values
+from harness.observer import observer_metrics
+from harness.ranking import rank, run_order, validate_series
 
 
 def measured_runs():
@@ -84,7 +82,7 @@ class ValidationTests(unittest.TestCase):
     def test_host_lock_rejects_second_owner(self):
         with CLI.experiment_lock():
             result = subprocess.run([sys.executable, '-c',
-                                     "import importlib.util; s=importlib.util.spec_from_file_location('t', 'scripts/perf/tune-avatar-settings.py'); m=importlib.util.module_from_spec(s); s.loader.exec_module(m);\nwith m.experiment_lock(): pass"],
+                                     "from harness.settings import experiment_lock\nwith experiment_lock(): pass"],
                                     cwd=CLI.ROOT, env=dict(os.environ, PYTHONPATH=str(pathlib.Path(__file__).parent.resolve())),
                                     capture_output=True, text=True, timeout=10)
         self.assertNotEqual(result.returncode, 0)
@@ -168,6 +166,13 @@ class ParsingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             delta({'count': '100'}, {'count': '60'}, 'count')
 
+    def test_cpu_interpolation_rejects_zero_time_and_counter_resets(self):
+        for timestamp, seconds, expected in [(0, 2, 'nonpositive'), (2, 0, 'reset')]:
+            samples = [{'monotonic_seconds': 0, 'server': {'cpu_seconds': 1}},
+                       {'monotonic_seconds': timestamp, 'server': {'cpu_seconds': seconds}}]
+            with self.assertRaisesRegex(ValueError, expected):
+                interpolate(samples, 1, 'server')
+
     def test_cpu_fixed_window_interpolation_requires_brackets(self):
         samples = [{'monotonic_seconds': 0, 'server': {'cpu_seconds': 1}},
                    {'monotonic_seconds': 2, 'server': {'cpu_seconds': 5}}]
@@ -223,7 +228,7 @@ class RankingTests(unittest.TestCase):
 @unittest.skipUnless(os.name == 'nt', 'Native Windows affinity requires Windows')
 class WindowsAffinityTests(unittest.TestCase):
     def test_affinity_is_applied_before_child_code_runs(self):
-        from windows_process_job import WindowsProcessJob
+        from harness.windows_job import WindowsProcessJob
         code = """import ctypes,json
 from ctypes import wintypes
 api=ctypes.WinDLL('kernel32', use_last_error=True)

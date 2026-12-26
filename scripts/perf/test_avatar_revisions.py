@@ -1,13 +1,9 @@
 """Capture aggregation must retain failures and reject unmatched/overlapping runs."""
 import copy
-import importlib.util
 import json
-from pathlib import Path
 import unittest
 
-spec = importlib.util.spec_from_file_location('avatar_revisions', Path(__file__).with_name('compare-avatar-revisions.py'))
-cli = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(cli)
+from harness import revisions as cli
 
 
 def runs():
