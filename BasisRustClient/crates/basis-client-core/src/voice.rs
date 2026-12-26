@@ -645,7 +645,7 @@ pub(crate) async fn voice_playback_task(
         cadence,
     } = context;
     let index = client.index;
-    let result = async {
+    let playback = async {
         let non_default_packets = clip
             .packets
             .packets
@@ -670,8 +670,7 @@ pub(crate) async fn voice_playback_task(
             Duration::ZERO
         } else {
             Duration::from_micros(
-                cadence_next(&mut cadence_state)
-                    % (frame_duration.as_micros().max(1) as u64),
+                cadence_next(&mut cadence_state) % (frame_duration.as_micros().max(1) as u64),
             )
         };
         let mut next_packet_at = time::Instant::now() + initial_phase;
@@ -709,7 +708,9 @@ pub(crate) async fn voice_playback_task(
             }
 
             if packet.data.len() > MAX_VOICE_PACKET_BYTES {
-                if let Some(diagnostics) = &client.hooks.voice_diagnostics { diagnostics.skipped(); }
+                if let Some(diagnostics) = &client.hooks.voice_diagnostics {
+                    diagnostics.skipped();
+                }
                 packets_skipped += 1;
                 warn!(
                     "skipping oversized voice packet for client {} from {}: {} bytes",
@@ -718,7 +719,9 @@ pub(crate) async fn voice_playback_task(
                     packet.data.len()
                 );
             } else if packet.duration_ms > MAX_UNITY_VOICE_FRAME_DURATION_MS {
-                if let Some(diagnostics) = &client.hooks.voice_diagnostics { diagnostics.skipped(); }
+                if let Some(diagnostics) = &client.hooks.voice_diagnostics {
+                    diagnostics.skipped();
+                }
                 packets_skipped += 1;
                 warn!(
                     "skipping voice packet for client {} from {}: {}ms exceeds Unity voice max {}ms",
@@ -728,7 +731,10 @@ pub(crate) async fn voice_playback_task(
                     MAX_UNITY_VOICE_FRAME_DURATION_MS
                 );
             } else {
-                let sequence = client.transport.voice_sequence.fetch_add(1, Ordering::SeqCst);
+                let sequence = client
+                    .transport
+                    .voice_sequence
+                    .fetch_add(1, Ordering::SeqCst);
                 let payload = serialize_audio_segment(sequence, &packet.data);
                 let result = client.send_unreliable(channels::VOICE, &payload).await;
                 if let Some(diagnostics) = &client.hooks.voice_diagnostics {
@@ -772,8 +778,14 @@ pub(crate) async fn voice_playback_task(
         }
 
         Ok::<(), anyhow::Error>(())
-    }
-    .await;
+    };
+    // Subscribe once for the entire clip, including the randomized initial
+    // phase. A cancelled clip must still release the speaker's active slot.
+    let result = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => Ok(()),
+        result = playback => result,
+    };
 
     if let Err(err) = result {
         warn!(

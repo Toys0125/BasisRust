@@ -36,18 +36,22 @@ impl ClientRun {
         .map(|library| library.map(Arc::new))
     }
 
-    pub(super) async fn initial_voice(&self) -> Option<Arc<VoiceLibrary>> {
-        if !self.config.voice_enabled {
-            return None;
-        }
+    fn log_voice_settings(&self, state: &str) {
         info!(
-            "voice simulation requested: folder={} speaker_percent={} hearing_distance={} frame_duration_ms={} ffmpeg_reencode={}",
+            "voice simulation {state}: folder={} speaker_percent={} hearing_distance={} frame_duration_ms={} ffmpeg_reencode={}",
             self.config.voice_audio_folder,
             self.config.voice_speaker_percent,
             self.config.voice_hearing_distance,
             self.config.voice_frame_duration_ms,
             !self.args.no_voice_reencode
         );
+    }
+
+    pub(super) async fn initial_voice(&self) -> Option<Arc<VoiceLibrary>> {
+        if !self.config.voice_enabled {
+            return None;
+        }
+        self.log_voice_settings("requested");
         match self.load_voice().await {
             Ok(library) => library,
             Err(err) => {
@@ -110,14 +114,7 @@ impl ClientRun {
         });
         self.start_diagnostics(&mut tasks);
         if let Some(library) = voice.filter(|_| !self.shutdown.is_requested()) {
-            info!(
-            "voice simulation enabled: folder={} speaker_percent={} hearing_distance={} frame_duration_ms={} ffmpeg_reencode={}",
-            self.config.voice_audio_folder,
-            self.config.voice_speaker_percent,
-            self.config.voice_hearing_distance,
-            self.config.voice_frame_duration_ms,
-            !self.args.no_voice_reencode
-        );
+            self.log_voice_settings("enabled");
             tasks.voice = Some(self.start_voice(library));
         }
         if !self.args.no_reconnect && !self.shutdown.is_requested() {

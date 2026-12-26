@@ -1,5 +1,4 @@
 use super::test_client_with_voice_diagnostics;
-#[cfg(unix)]
 use crate::shutdown::Shutdown;
 #[cfg(unix)]
 use crate::voice::VoiceLibrary;
@@ -16,17 +15,59 @@ use std::io::Write;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 #[cfg(unix)]
-use std::sync::{Arc, Mutex as StdMutex};
-#[cfg(unix)]
+use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 use tokio::net::UdpSocket;
 #[cfg(unix)]
 use tokio::sync::Notify;
-#[cfg(unix)]
 use tokio::time;
 #[cfg(unix)]
 use uuid::Uuid;
+
+#[tokio::test]
+async fn shutdown_cancels_pending_voice_phase_without_sending_a_packet() {
+    use crate::simulation::CadenceOptions;
+    use crate::voice::{voice_playback_task, OpusPacket, VoiceClip, VoicePlaybackContext};
+    use tokio::sync::{mpsc, Mutex};
+
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = super::test_client(1, server.local_addr().unwrap()).await;
+    let shutdown = Shutdown::new();
+    let (done_tx, mut done) = mpsc::unbounded_channel();
+    let context = VoicePlaybackContext {
+        clients: Arc::new(Mutex::new(vec![client.clone()])),
+        hearing_distance: 25.0,
+        frame_duration: Duration::from_secs(60),
+        shutdown: shutdown.clone(),
+        done_tx,
+        cadence: CadenceOptions::from(&crate::ClientOptions::default()),
+    };
+    let clip = VoiceClip {
+        path: "test.opus".into(),
+        packets: Arc::new(OggOpusPackets {
+            packets: vec![OpusPacket {
+                data: vec![0xf8, 0xff, 0xfe],
+                duration_ms: 20,
+            }],
+        }),
+    };
+    let playback = voice_playback_task(client.clone(), clip, context);
+    tokio::pin!(playback);
+    tokio::select! {
+        biased;
+        _ = &mut playback => panic!("expected a pending initial phase"),
+        _ = std::future::ready(()) => {}
+    }
+    shutdown.request();
+    time::timeout(Duration::from_millis(500), playback)
+        .await
+        .expect("shutdown must interrupt the pending initial phase");
+    assert_eq!(done.try_recv().unwrap(), client.index);
+    assert_eq!(client.transport.voice_sequence.load(Ordering::Relaxed), 0);
+    assert!(client.transport.pending_reliable.lock().await.is_empty());
+}
 
 #[tokio::test]
 async fn reliable_voice_diagnostics_skip_duplicates_on_direct_merged_and_compact_merged() {
