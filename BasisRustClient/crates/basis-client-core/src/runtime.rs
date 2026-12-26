@@ -1,25 +1,20 @@
-use crate::config::{
-    resolve_relative_to_config, sanitize_voice_distance, sanitize_voice_frame_duration, Config,
-};
-use crate::diagnostics::client_avatar_diagnostic_window;
-use crate::observer::AvatarObserver;
-use crate::observer_session::ObserverSession;
-use crate::population::{
-    add_clients, disconnect_clients_in_batches, failure_reconnect_loop, random_reconnect_loop,
-    wait_for_full_population,
-};
+//! Run lifecycle. Preparation has no network side effects. Once startup has
+//! published a client, both startup errors and normal exits drain the population.
+mod console;
+mod setup;
+mod workloads;
+
+use crate::config::Config;
+use crate::image_benchmark::ImageBenchmarkOptions;
+use crate::population::{add_clients, disconnect_clients_in_batches, ManagedClients};
 use crate::receiver::{shared_maintenance_loop, shared_receive_loop};
 use crate::shutdown::Shutdown;
-use crate::simulation::{movement_workers, CadenceOptions, SpawnLayout};
+use crate::simulation::{CadenceOptions, SpawnLayout};
 use crate::transport::{ConnectOptions, MaintenanceOptions};
-use crate::voice::{voice_workers, VoiceLibrary};
-use crate::voice_diagnostics;
 use crate::{ClientOptions, EnvSettings};
-use anyhow::{anyhow, Context, Result};
-use std::sync::Arc;
+use anyhow::{anyhow, Result};
 use std::time::Duration;
-use tokio::sync::{mpsc, Mutex, Notify};
-use tokio::time;
+use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -76,38 +71,8 @@ impl EnvSettings {
     }
 }
 
-fn mixed_image_options(
-    args: &ClientOptions,
-    config: &Config,
-    settings: &EnvSettings,
-) -> Result<Option<crate::image_benchmark::ImageBenchmarkOptions>> {
-    let Some(dir) = &settings.mixed_image_dir else {
-        return Ok(None);
-    };
-    anyhow::ensure!(
-        args.clients.unwrap_or(config.client_count) >= 8,
-        "mixed image benchmark needs at least eight clients"
-    );
-    Ok(Some(crate::image_benchmark::ImageBenchmarkOptions {
-        config_path: args.config.clone(),
-        ip: args.ip.clone().unwrap_or_else(|| config.ip.clone()),
-        port: args.port.unwrap_or(config.port),
-        image_path: settings
-            .mixed_image_fixture
-            .clone()
-            .unwrap_or_else(|| dir.join("fixture.jpg")),
-        output_path: dir.join("image.jsonl"),
-        live_start_file: dir.join("observe-start.marker"),
-        cache_start_file: dir.join("cache-start.marker"),
-        clients: 8,
-        sharers: 3,
-        cache_recipients: 3,
-        egress_megabits_per_second: 2,
-    }))
-}
-
 pub async fn run_image_benchmark(
-    options: crate::image_benchmark::ImageBenchmarkOptions,
+    options: ImageBenchmarkOptions,
     worker_threads: usize,
 ) -> Result<()> {
     let (tx, rx) = mpsc::unbounded_channel();
@@ -136,601 +101,162 @@ async fn run_internal(
     worker_threads: usize,
     start_console: impl FnOnce() -> mpsc::UnboundedReceiver<ConsoleCommand>,
     settings: EnvSettings,
-    image_options: Option<crate::image_benchmark::ImageBenchmarkOptions>,
+    image_options: Option<ImageBenchmarkOptions>,
 ) -> Result<()> {
     args.validate()?;
-    let shutdown = Shutdown::new();
-    let signal_shutdown = shutdown.clone();
-    let (signal_ready_tx, signal_ready_rx) = tokio::sync::oneshot::channel();
-    let signal_task = tokio::spawn(async move {
-        let result = tokio::select! {
-            biased;
-            result = tokio::signal::ctrl_c() => result,
-            // The first branch registers the listener before this branch signals readiness.
-            _ = async {
-                let _ = signal_ready_tx.send(());
-                std::future::pending::<()>().await;
-            } => unreachable!(),
-        };
-        if let Err(err) = result {
-            warn!("failed to listen for Ctrl+C: {err}");
-            return;
-        }
-        info!("shutdown requested");
-        signal_shutdown.request();
-    });
-    let _run_shutdown = RunShutdown {
-        shutdown: shutdown.clone(),
-        signal_task: signal_task.abort_handle(),
-    };
-    let _ = signal_ready_rx.await;
+    let guard = RunShutdown::install().await;
     info!("tokio runtime workers={worker_threads}");
-    let cadence = CadenceOptions::from(&args);
-    let config_path = args.config.clone();
-    let mut config = Config::load_or_create(&config_path, args.strict_config)?;
-    let image_options = match image_options {
-        Some(standalone) => Some(standalone),
-        None => mixed_image_options(&args, &config, &settings)?,
-    };
-    config.client_settings = settings.clients;
-    config.additional_avatar_bytes = args.additional_avatar_bytes;
-    if let Some(enabled) = args.persistence_upload {
-        config.persistence_upload_enabled = enabled;
-    }
-    if let Some(interval) = args.persistence_interval_secs {
-        config.persistence_upload_interval_seconds = interval;
-    }
-    config.persistence_session =
-        (config.persistence_upload_enabled || args.observe_persistence_csv.is_some()).then(|| {
-            Arc::new(crate::persistence::PersistenceSession::new(
-                config.persistence_upload_enabled,
-                Duration::from_secs(config.persistence_upload_interval_seconds),
-                args.observe_persistence_start_file.clone(),
-                args.observe_persistence_csv
-                    .as_ref()
-                    .map(|_| Duration::from_secs(args.observe_persistence_window_secs)),
-            ))
-        });
-
-    if config.persistence_upload_enabled {
-        info!("persistence uploads enabled: 16384-byte values every {}s/client; requires verified DID, basis.storage.use, and at least 16404 bytes of player quota", config.persistence_upload_interval_seconds);
-    }
-    config.scene_session = (args.scene_data_bytes > 0).then(|| {
-        Arc::new(crate::scene::SceneSession::new(
-            args.scene_data_bytes,
-            args.scene_start_file.clone(),
-            args.clients.unwrap_or(config.client_count),
-        ))
-    });
-    config.image_benchmark = image_options
-        .map(crate::image_benchmark::ImageBenchmarkSession::new)
-        .transpose()?;
-    if let Some(ip) = args.ip {
-        config.ip = ip;
-    }
-    if let Some(port) = args.port {
-        config.port = port;
-    }
-    if let Some(clients) = args.clients {
-        config.client_count = clients;
-    }
-    if args.voice {
-        config.voice_enabled = true;
-    }
-    if let Some(folder) = args.voice_audio_folder {
-        config.voice_audio_folder = folder.to_string_lossy().to_string();
-    } else {
-        config.voice_audio_folder =
-            resolve_relative_to_config(&config_path, &config.voice_audio_folder);
-    }
-    if let Some(percent) = args.voice_speaker_percent {
-        config.voice_speaker_percent = percent.min(100);
-    }
-    if let Some(distance) = args.voice_hearing_distance {
-        config.voice_hearing_distance = sanitize_voice_distance(distance);
-    }
-    if let Some(frame_duration) = args.voice_frame_duration_ms {
-        config.voice_frame_duration_ms = sanitize_voice_frame_duration(frame_duration);
-    }
-    config.observe_avatar_csv = args.observe_avatar_csv.clone();
-    config.avatar_observe_radius = if args.avatar_observe_radius.is_finite() {
-        args.avatar_observe_radius.max(0.0)
-    } else {
-        40.0
-    };
-    config.avatar_observe_expected_peers = args.avatar_observe_expected_peers;
-    config.observe_avatar_start_file = args.observe_avatar_start_file.clone();
-    config.observe_avatar_window = Duration::from_secs(args.observe_avatar_window_secs.max(1));
-    config.observer_session = config.observe_avatar_csv.as_ref().map(|_| {
-        let mut observer = AvatarObserver::new(
-            config.avatar_observe_radius,
-            config.avatar_observe_expected_peers,
-            config.observe_avatar_start_file.clone(),
-            config.observe_avatar_window,
-        );
-        if !args.unity_avatar_policy && !args.no_spread && !args.no_movement {
-            observer.motion = Some(Default::default());
-        }
-        Arc::new(ObserverSession::new(observer))
-    });
-    let voice_reencode = !args.no_voice_reencode;
-    info!(
-        "avatar movement cadence: {} ms, jitter {}%, scheduling {}; positional drift {}",
-        args.movement_interval_ms,
-        args.movement_jitter_percent,
-        if args.sync_batching {
-            "worker-synchronized"
-        } else {
-            "per-client randomized"
-        },
-        if args.no_spread {
-            "disabled"
-        } else {
-            "enabled"
-        },
-    );
-    if args.unity_avatar_policy {
-        info!(
-            "Unity avatar policy enabled: {} FPS frame gate; interval/deltas from server metadata; colocated synthetic yaw trace",
-            args.unity_frame_rate
-        );
-    }
-
-    let mut voice_library = if config.voice_enabled {
-        info!(
-            "voice simulation requested: folder={} speaker_percent={} hearing_distance={} frame_duration_ms={} ffmpeg_reencode={}",
-            config.voice_audio_folder,
-            config.voice_speaker_percent,
-            config.voice_hearing_distance,
-            config.voice_frame_duration_ms,
-            voice_reencode
-        );
-        match VoiceLibrary::load(
-            &config.voice_audio_folder,
-            voice_reencode,
-            config.voice_frame_duration_ms,
-            &shutdown,
-        )
-        .await
-        {
-            Ok(Some(library)) => Some(Arc::new(library)),
-            Ok(None) => None,
-            Err(err) => {
-                warn!("failed to load voice audio library: {err:#}");
-                None
-            }
-        }
-    } else {
-        None
-    };
-    if shutdown.is_requested() {
+    let mut run = ClientRun::prepare(args, settings, guard.shutdown.clone(), image_options)?;
+    let voice = run.initial_voice().await;
+    if run.shutdown.is_requested() {
         return Ok(());
     }
 
-    info!(
-        "starting {} clients against {}:{}",
-        config.client_count, config.ip, config.port
-    );
-    let spawn_layout = SpawnLayout::new(args.spawn_group_size, args.spawn_group_spacing)
-        .with_no_spread(args.no_spread)
-        .with_fixed_positions(args.fixed_spawn_positions);
-    if args.no_spread {
-        info!("no-spread mode enabled: all client positions remain at the origin");
-    }
-    if args.spawn_group_size > 0 {
-        info!(
-            "spawning clients in groups of {} spaced {:.1} units apart; fixed centers={}",
-            args.spawn_group_size, args.spawn_group_spacing, args.fixed_spawn_positions
-        );
+    if let Err(error) = run.connect_population().await {
+        run.shutdown.request();
+        disconnect_clients_in_batches(&run.clients, run.connect.batch_size, Duration::ZERO).await;
+        return Err(error);
     }
 
-    let shared_maintenance_enabled = settings.shared_maintenance;
-    let managed_clients = Arc::new(Mutex::new(Vec::with_capacity(config.client_count)));
-    let maintenance_refresh = Arc::new(Notify::new());
-    let maintenance = MaintenanceOptions {
-        shared: shared_maintenance_enabled,
-        refresh: maintenance_refresh.clone(),
-    };
-    if shared_maintenance_enabled {
-        info!("shared client maintenance enabled");
-        let maintenance_task = tokio::spawn(shared_maintenance_loop(
-            managed_clients.clone(),
-            maintenance_refresh.clone(),
-            shutdown.clone(),
-        ));
-        let maintenance_shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            let result = maintenance_task.await;
-            if maintenance_shutdown.is_requested() {
-                return;
-            }
-            match result {
-                Ok(()) => error!("shared client maintenance worker stopped unexpectedly"),
-                Err(err) => error!("shared client maintenance worker failed: {err}"),
-            }
-            maintenance_shutdown.request();
-        });
-    } else {
-        info!("shared client maintenance disabled; using per-client maintenance timers");
-    }
-
-    let connect = ConnectOptions {
-        batch_size: args.connect_batch_size.max(1),
-        batch_delay: Duration::from_millis(args.connect_batch_delay_ms),
-        timeout: Duration::from_millis(args.connect_timeout_ms),
-        shared_maintenance: shared_maintenance_enabled,
-    };
-    let initial_target = config.client_count;
-    let initial_added = add_clients(
-        &managed_clients,
-        &config,
-        initial_target,
-        spawn_layout,
-        connect,
-        &maintenance,
-        &shutdown,
-    )
-    .await?;
-    if initial_added != initial_target && !shutdown.is_requested() {
-        disconnect_clients_in_batches(&managed_clients, connect.batch_size, Duration::ZERO).await;
-        return Err(anyhow!(
-            "initial client startup stopped after {initial_added}/{initial_target} clients"
-        ));
-    }
-
-    // Hand authenticated sockets to the shared Linux receiver before failure recovery. This keeps
-    // the Tokio runtime free to complete/retry the small number of failed joins instead of asking
-    // it to service hundreds of already-connected per-client receive tasks during the recovery
-    // window.
-    let shared_receive_enabled = settings.receive.shared;
-    if shared_receive_enabled && !shutdown.is_requested() {
-        info!("shared client receive enabled");
-        tokio::spawn(shared_receive_loop(
-            managed_clients.clone(),
-            shutdown.clone(),
-            settings.receive,
-        ));
-    } else if !shared_receive_enabled {
-        info!("shared client receive disabled; using per-client receive tasks");
-    }
-
-    let image_task = if let Some(session) = config.image_benchmark.clone() {
-        let snapshot = managed_clients.lock().await.clone();
-        if let Err(error) = session.prepare(&snapshot, &shutdown).await {
-            shutdown.request();
-            disconnect_clients_in_batches(&managed_clients, connect.batch_size, Duration::ZERO)
-                .await;
-            return Err(error);
-        }
-        let session_for_task = session.clone();
-        let clients_for_task = managed_clients.clone();
-        let shutdown_for_task = shutdown.clone();
-        Some(tokio::spawn(async move {
-            let result = crate::image_benchmark::run_workload(
-                clients_for_task,
-                session_for_task,
-                shutdown_for_task.clone(),
-            )
-            .await;
-            if result.is_err() {
-                shutdown_for_task.request();
-            }
-            result
-        }))
-    } else {
-        None
-    };
-
-    if !args.no_reconnect && !shutdown.is_requested() {
-        tokio::spawn(failure_reconnect_loop(
-            managed_clients.clone(),
-            config.clone(),
-            shutdown.clone(),
-            spawn_layout,
-            connect.timeout,
-            maintenance.clone(),
-        ));
-        let _ = wait_for_full_population(
-            &managed_clients,
-            config.client_count,
-            &shutdown,
-            Duration::from_secs(120),
-        )
-        .await;
-    }
-
-    if !args.no_movement && !shutdown.is_requested() {
-        movement_workers(managed_clients.clone(), shutdown.clone(), cadence).await;
-    }
-    let scene_task = config.scene_session.as_ref().map(|session| {
-        tokio::spawn(crate::scene::run(
-            managed_clients.clone(),
-            shutdown.clone(),
-            session.clone(),
-            Duration::from_millis(args.scene_data_interval_ms),
-            args.scene_data_reliable,
-        ))
-    });
-    let persistence_task = config.persistence_session.as_ref().map(|session| {
-        tokio::spawn(crate::persistence::run(
-            managed_clients.clone(),
-            shutdown.clone(),
-            session.clone(),
-        ))
-    });
-    let observer_id_task = config.observer_session.as_ref().and_then(|session| {
-        settings.observer_file.map(|path| {
-            tokio::spawn(session.clone().publish_id(
-                managed_clients.clone(),
-                path,
-                shutdown.clone(),
-            ))
-        })
-    });
-    let avatar_diagnostic_task = if config.client_settings.avatar_diagnostics {
-        match (
-            config.observe_avatar_start_file.clone(),
-            config.observe_avatar_csv.as_ref(),
-        ) {
-            (Some(marker), Some(observer_csv)) => {
-                let output = observer_csv.with_extension("sender.csv");
-                Some(tokio::spawn(client_avatar_diagnostic_window(
-                    managed_clients.clone(),
-                    marker,
-                    output,
-                    cadence,
-                    config.observe_avatar_window,
-                    shutdown.clone(),
-                )))
-            }
-            _ => {
-                warn!("avatar diagnostics enabled without observer marker/output; sender CSV disabled");
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let voice_diagnostic_task = match (
-        settings.voice_csv,
-        config.client_settings.voice_window.clone(),
-        config.observe_avatar_start_file.clone(),
-    ) {
-        (Some(output), Some(window), Some(marker)) => {
-            Some(tokio::spawn(voice_diagnostics::capture_window(
-                managed_clients.clone(),
-                marker,
-                output,
-                config.observe_avatar_window,
-                window,
-                shutdown.clone(),
-            )))
-        }
-        _ => None,
-    };
-    let mut voice_running = false;
-    if let Some(voice_library) = voice_library.take() {
-        if !shutdown.is_requested() {
-            info!(
-                "voice simulation enabled: folder={} speaker_percent={} hearing_distance={} frame_duration_ms={} ffmpeg_reencode={}",
-                config.voice_audio_folder,
-                config.voice_speaker_percent,
-                config.voice_hearing_distance,
-                config.voice_frame_duration_ms,
-                voice_reencode
-            );
-            tokio::spawn(voice_workers(
-                managed_clients.clone(),
-                config.clone(),
-                voice_library,
-                shutdown.clone(),
-                cadence,
-            ));
-            voice_running = true;
-        }
-    }
-    if !args.no_reconnect && !shutdown.is_requested() {
-        tokio::spawn(random_reconnect_loop(
-            managed_clients.clone(),
-            config.clone(),
-            shutdown.clone(),
-            spawn_layout,
-            args.reconnect_min_secs,
-            args.reconnect_max_secs,
-            maintenance.clone(),
-        ));
-    }
-
-    let mut commands_rx = start_console();
-    let mut console_closed = false;
-    let mut quit_batch_size = args.quit_batch_size.max(1);
-    let mut quit_batch_delay = Duration::from_millis(args.quit_batch_delay_ms);
-    let deadline = async {
-        match args.duration_secs {
-            Some(0) => {}
-            Some(duration) => time::sleep(Duration::from_secs(duration)).await,
-            None => std::future::pending().await,
-        }
-    };
-    let cancelled = shutdown.cancelled();
-    tokio::pin!(deadline, cancelled);
-    loop {
-        tokio::select! {
-            biased;
-            _ = &mut cancelled => break,
-            _ = &mut deadline => break,
-            command = commands_rx.recv(), if !console_closed => {
-                match command {
-                    Some(ConsoleCommand::EnableVoice) => {
-                        if voice_running {
-                            info!("voice simulation is already enabled");
-                        } else {
-                            config.voice_enabled = true;
-                            match VoiceLibrary::load(
-                                &config.voice_audio_folder,
-                                voice_reencode,
-                                config.voice_frame_duration_ms,
-                                &shutdown,
-                            ).await {
-                                Ok(Some(library)) => {
-                                    info!("voice simulation enabled from console");
-                                    tokio::spawn(voice_workers(
-                                        managed_clients.clone(),
-                                        config.clone(),
-                                        Arc::new(library),
-                                        shutdown.clone(),
-                                        cadence,
-                                    ));
-                                    voice_running = true;
-                                }
-                                Ok(None) if shutdown.is_requested() => {},
-                                Ok(None) => warn!("voice command ignored: no usable audio files found"),
-                                Err(err) => warn!("voice command failed: {err:#}"),
-                            }
-                        }
-                    }
-                    Some(ConsoleCommand::AddClients(count)) => {
-                        info!("adding {count} clients from console");
-                        match add_clients(
-                            &managed_clients,
-                            &config,
-                            count,
-                            spawn_layout,
-                            connect,
-                            &maintenance,
-                            &shutdown,
-                        ).await {
-                            Ok(added) => {
-                                config.client_count = config.client_count.saturating_add(added);
-                                info!("added {added} clients; population target is now {}", config.client_count);
-                            }
-                            Err(err) => {
-                                config.client_count = managed_clients.lock().await.len();
-                                warn!(
-                                    "failed to add clients: {err:#}; population target is {}",
-                                    config.client_count
-                                );
-                            }
-                        }
-                    }
-                    Some(ConsoleCommand::Report) => {
-                        if let (Some(path), Some(session)) =
-                            (&config.observe_avatar_csv, &config.observer_session)
-                        {
-                            if let Err(error) = write_avatar_observer_snapshot(path, session) {
-                                warn!("avatar observer report failed: {error:#}");
-                            }
-                        }
-                        if let (Some(path), Some(session)) = (&args.observe_scene_csv, &config.scene_session) {
-                            if let Err(error) = session.write_csv(path) {
-                                warn!("scene observer report failed: {error:#}");
-                            }
-                        }
-                        if config.observe_avatar_csv.is_none() && args.observe_scene_csv.is_none() {
-                            warn!("no observer CSV path configured for report");
-                        }
-                    }
-                    Some(ConsoleCommand::Quit { batch_size, delay_ms }) => {
-                        if let Some(batch_size) = batch_size {
-                            quit_batch_size = batch_size.max(1);
-                        }
-                        if let Some(delay_ms) = delay_ms {
-                            quit_batch_delay = Duration::from_millis(delay_ms);
-                        }
-                        info!(
-                            "shutdown requested from console (batch_size={} delay_ms={})",
-                            quit_batch_size,
-                            quit_batch_delay.as_millis()
-                        );
-                        shutdown.request();
-                    }
-                    None => console_closed = true,
-                }
-            }
-        }
-    }
-    shutdown.request();
-    if let Some(task) = voice_diagnostic_task {
-        match task.await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => warn!("voice diagnostic window failed: {error:#}"),
-            Err(error) => warn!("voice diagnostic task failed: {error}"),
-        }
-    }
-    // Preserve diagnostic failures, but always disconnect the population before returning.
-    let mut shutdown_result = match scene_task {
-        Some(task) => task.await.context("scene workload worker failed"),
-        None => Ok(()),
-    };
-    if let Some(task) = persistence_task {
-        shutdown_result =
-            shutdown_result.and(task.await.context("persistence workload worker failed"));
-    }
-    if let Some(session) = &config.persistence_session {
-        info!("persistence: {}", session.summary());
-    }
-    if let (Some(path), Some(session)) =
-        (&args.observe_persistence_csv, &config.persistence_session)
-    {
-        shutdown_result = shutdown_result.and(session.write_csv(path));
-    }
-    if let Some(task) = image_task {
-        let image_result = task
-            .await
-            .context("image benchmark worker failed")
-            .and_then(|result| result);
-        shutdown_result = shutdown_result.and(image_result);
-    }
-    if let (Some(path), Some(session)) = (&args.observe_scene_csv, &config.scene_session) {
-        shutdown_result = shutdown_result.and(session.write_csv(path));
-    }
-    if let Some(task) = observer_id_task {
-        match task.await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => warn!("observer id publication failed: {error:#}"),
-            Err(error) => warn!("observer id task failed: {error}"),
-        }
-    }
-    if let Some(task) = avatar_diagnostic_task {
-        match task.await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => warn!("avatar sender diagnostic window failed: {error:#}"),
-            Err(error) => warn!("avatar sender diagnostic task failed: {error}"),
-        }
-    }
-    if let (Some(path), Some(session)) = (&config.observe_avatar_csv, &config.observer_session) {
-        let csv_result = write_avatar_observer_snapshot(path, session);
-        shutdown_result = shutdown_result.and(csv_result);
-    }
+    let mut workloads = run.start_workloads(voice).await;
+    let quit = run.listen(start_console(), &mut workloads).await;
+    run.shutdown.request();
+    let result = workloads.finish(&run).await;
     info!(
         "shutting down clients in batches of {} ({}ms between batches)",
-        quit_batch_size,
-        quit_batch_delay.as_millis()
+        quit.batch_size,
+        quit.delay.as_millis()
     );
-    disconnect_clients_in_batches(&managed_clients, quit_batch_size, quit_batch_delay).await;
-    shutdown_result
+    disconnect_clients_in_batches(&run.clients, quit.batch_size, quit.delay).await;
+    result
 }
 
-fn write_avatar_observer_snapshot(path: &std::path::Path, session: &ObserverSession) -> Result<()> {
-    let snapshot = session
-        .lock()
-        .map(|state| state.observer.summary_and_csv(std::time::Instant::now()));
-    if let Some((summary, csv)) = snapshot {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, csv)
-            .with_context(|| format!("writing avatar observer CSV {}", path.display()))?;
-        info!("{summary}; csv={}", path.display());
-    } else {
-        warn!("avatar observer measurement unavailable; no CSV written");
+impl RunShutdown {
+    async fn install() -> Self {
+        let shutdown = Shutdown::new();
+        let signal_shutdown = shutdown.clone();
+        let (signal_ready_tx, signal_ready_rx) = tokio::sync::oneshot::channel();
+        let signal_task = tokio::spawn(async move {
+            let result = tokio::select! {
+                biased;
+                result = tokio::signal::ctrl_c() => result,
+                // The first branch registers the listener before this branch signals readiness.
+                _ = async {
+                    let _ = signal_ready_tx.send(());
+                    std::future::pending::<()>().await;
+                } => unreachable!(),
+            };
+            if let Err(err) = result {
+                warn!("failed to listen for Ctrl+C: {err}");
+                return;
+            }
+            info!("shutdown requested");
+            signal_shutdown.request();
+        });
+        let guard = Self {
+            shutdown,
+            signal_task: signal_task.abort_handle(),
+        };
+        let _ = signal_ready_rx.await;
+        guard
     }
-    Ok(())
+}
+
+struct ClientRun {
+    args: ClientOptions,
+    settings: EnvSettings,
+    config: Config,
+    clients: ManagedClients,
+    shutdown: Shutdown,
+    spawn_layout: SpawnLayout,
+    cadence: CadenceOptions,
+    connect: ConnectOptions,
+    maintenance: MaintenanceOptions,
+}
+
+impl ClientRun {
+    fn start_maintenance(&self) {
+        if self.maintenance.shared {
+            info!("shared client maintenance enabled");
+            let maintenance_task = tokio::spawn(shared_maintenance_loop(
+                self.clients.clone(),
+                self.maintenance.refresh.clone(),
+                self.shutdown.clone(),
+            ));
+            let maintenance_shutdown = self.shutdown.clone();
+            tokio::spawn(async move {
+                let result = maintenance_task.await;
+                if maintenance_shutdown.is_requested() {
+                    return;
+                }
+                match result {
+                    Ok(()) => error!("shared client maintenance worker stopped unexpectedly"),
+                    Err(err) => error!("shared client maintenance worker failed: {err}"),
+                }
+                maintenance_shutdown.request();
+            });
+        } else {
+            info!("shared client maintenance disabled; using per-client maintenance timers");
+        }
+    }
+
+    async fn add(&self, count: usize) -> Result<usize> {
+        add_clients(
+            &self.clients,
+            &self.config,
+            count,
+            self.spawn_layout,
+            self.connect,
+            &self.maintenance,
+            &self.shutdown,
+        )
+        .await
+    }
+
+    async fn connect_population(&self) -> Result<()> {
+        let target = self.config.client_count;
+        info!(
+            "starting {} clients against {}:{}",
+            target, self.config.ip, self.config.port
+        );
+        self.start_maintenance();
+        let added = self.add(target).await?;
+        if added != target && !self.shutdown.is_requested() {
+            return Err(anyhow!(
+                "initial client startup stopped after {added}/{target} clients"
+            ));
+        }
+
+        // Hand authenticated sockets to the shared Linux receiver before failure recovery. This keeps
+        // the Tokio runtime free to complete/retry the small number of failed joins instead of asking
+        // it to service hundreds of already-connected per-client receive tasks during the recovery
+        // window.
+        let shared_receive_enabled = self.settings.receive.shared;
+        if shared_receive_enabled && !self.shutdown.is_requested() {
+            info!("shared client receive enabled");
+            tokio::spawn(shared_receive_loop(
+                self.clients.clone(),
+                self.shutdown.clone(),
+                self.settings.receive,
+            ));
+        } else if !shared_receive_enabled {
+            info!("shared client receive disabled; using per-client receive tasks");
+        }
+
+        if let Some(session) = &self.config.image_benchmark {
+            let snapshot = self.clients.lock().await.clone();
+            session.prepare(&snapshot, &self.shutdown).await?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, Notify};
+    use tokio::time;
 
     #[tokio::test]
     async fn library_rejects_mixed_cadence_conflicts_before_loading_config() {

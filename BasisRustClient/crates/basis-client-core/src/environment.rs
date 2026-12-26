@@ -44,7 +44,7 @@ impl EnvSettings {
         self.tokio_workers
     }
 
-    fn read(get: impl Fn(&str) -> Option<OsString>, cpus: usize) -> Self {
+    pub(crate) fn read(get: impl Fn(&str) -> Option<OsString>, cpus: usize) -> Self {
         let text = |name| get(name).and_then(|value| value.into_string().ok());
         let workers = |name, default, max| {
             text(name)
