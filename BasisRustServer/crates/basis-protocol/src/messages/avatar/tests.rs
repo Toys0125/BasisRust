@@ -177,3 +177,19 @@ fn local_avatar_rejects_missing_minimum_additional_entry_bytes() {
     ));
     assert_eq!(reader.remaining(), 2);
 }
+
+#[test]
+fn ready_avatar_keeps_unknown_quality_bytes_and_uses_the_high_layout() {
+    let sync = LocalAvatarSyncMessage {
+        data_quality_level: 0xff,
+        ..LocalAvatarSyncMessage::empty_high()
+    };
+    let mut writer = NetWriter::new();
+    sync.serialize(&mut writer).unwrap();
+    let mut reader = NetReader::new(writer.as_slice());
+    assert_eq!(
+        LocalAvatarSyncMessage::deserialize(&mut reader).unwrap(),
+        sync
+    );
+    assert_eq!(reader.remaining(), 0);
+}

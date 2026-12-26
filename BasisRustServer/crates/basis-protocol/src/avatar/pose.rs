@@ -1,15 +1,23 @@
 use anyhow::Result;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum BitQuality {
-    VeryLow = 0,
-    Low = 1,
-    Medium = 2,
-    High = 3,
+use crate::wire::u8_enum;
+
+u8_enum! {
+    BitQuality {
+        VeryLow = 0,
+        Low = 1,
+        Medium = 2,
+        High = 3,
+    }
 }
 
 impl BitQuality {
+    /// Decode the quality index sent with an avatar payload.
+    #[inline]
+    pub fn from_index(index: u8) -> Option<Self> {
+        Self::try_from(index).ok()
+    }
+
     pub(crate) const fn index(self) -> usize {
         self as usize
     }
@@ -128,6 +136,24 @@ pub fn write_neutral_rotation_region(payload: &mut [u8], quality: BitQuality) ->
         );
     }
 
+    Ok(())
+}
+
+/// Write the three little-endian signed 24-bit millimetre coordinates at
+/// the start of a pose, leaving the rest of the payload unchanged.
+#[inline]
+pub fn write_position(payload: &mut [u8], position: [f32; 3]) -> Result<()> {
+    anyhow::ensure!(
+        payload.len() >= WRITE_POSITION,
+        "avatar position buffer too small"
+    );
+    // The client uses symmetric limits. Rust's float-to-integer cast maps
+    // NaN to zero and saturates on overflow before the narrower clamp.
+    const LIMIT: i32 = (1 << 23) - 1;
+    for (axis, meters) in payload[..WRITE_POSITION].chunks_exact_mut(3).zip(position) {
+        let mm = ((meters * 1000.0).round() as i32).clamp(-LIMIT, LIMIT);
+        axis.copy_from_slice(&mm.to_le_bytes()[..3]);
+    }
     Ok(())
 }
 

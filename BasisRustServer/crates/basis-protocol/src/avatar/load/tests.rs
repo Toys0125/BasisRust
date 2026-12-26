@@ -46,3 +46,24 @@ fn avatar_network_load_includes_explicit_content_version() {
         assert_eq!(reader.remaining(), 0);
     }
 }
+
+#[test]
+fn avatar_network_load_propagates_oversized_utf8_fields() {
+    use crate::io::NetWriteError;
+
+    let oversized = "\u{e9}".repeat(32_768);
+    for (url, password, version) in [
+        (oversized.as_str(), "", ""),
+        ("", oversized.as_str(), ""),
+        ("", "", oversized.as_str()),
+    ] {
+        let error = encode_avatar_network_load_with_version(url, password, version).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<NetWriteError>(),
+            Some(&NetWriteError::LengthOverflow {
+                length: 65_536,
+                max: 65_535
+            })
+        );
+    }
+}

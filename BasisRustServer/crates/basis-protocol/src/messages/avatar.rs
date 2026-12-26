@@ -200,12 +200,10 @@ impl BasisSerialize for LocalAvatarSyncMessage {
 impl BasisDeserialize for LocalAvatarSyncMessage {
     fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
         let data_quality_level = reader.get_u8()?;
-        let payload_len = match data_quality_level {
-            0 => BitQuality::VeryLow.payload_len(),
-            1 => BitQuality::Low.payload_len(),
-            2 => BitQuality::Medium.payload_len(),
-            _ => BitQuality::High.payload_len(),
-        };
+        // Legacy READY readers use the High layout for unrecognized levels.
+        let payload_len = BitQuality::from_index(data_quality_level)
+            .unwrap_or(BitQuality::High)
+            .payload_len();
         let array = reader.get_bytes(payload_len)?.to_vec();
         let count = reader.get_u8()? as usize;
         let minimum_bytes = count.saturating_add(usize::from(count > 0));

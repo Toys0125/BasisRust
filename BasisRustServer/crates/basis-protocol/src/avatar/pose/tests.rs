@@ -347,7 +347,48 @@ fn v54_repack_sizes_and_shared_fields_match_current_layout() {
 }
 
 #[test]
+fn quality_indices_only_accept_the_four_wire_values() {
+    for (index, quality) in [
+        BitQuality::VeryLow,
+        BitQuality::Low,
+        BitQuality::Medium,
+        BitQuality::High,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(BitQuality::from_index(index as u8), Some(quality));
+        assert_eq!(quality.index(), index);
+    }
+    for index in 4..=u8::MAX {
+        assert_eq!(BitQuality::from_index(index), None);
+    }
+}
+
+#[test]
 fn int24_position_decodes_millimeters() {
-    let payload = [0xe8, 0x03, 0x00, 0x18, 0xfc, 0xff, 0x00, 0x00, 0x00];
+    let expected = [0xe8, 0x03, 0x00, 0x18, 0xfc, 0xff, 0x00, 0x00, 0x00];
+    let mut payload = [0x5a; WRITE_POSITION + 4];
+    write_position(&mut payload, [1.0, -1.0, 0.0]).unwrap();
+    assert_eq!(&payload[..WRITE_POSITION], &expected);
+    assert_eq!(&payload[WRITE_POSITION..], &[0x5a; 4]);
     assert_eq!(read_position(&payload), Some([1.0, -1.0, 0.0]));
+
+    for len in 0..WRITE_POSITION {
+        let mut short = [0xa5; WRITE_POSITION];
+        assert!(write_position(&mut short[..len], [2.0; 3]).is_err());
+        assert_eq!(short, [0xa5; WRITE_POSITION]);
+        assert_eq!(read_position(&short[..len]), None);
+    }
+}
+
+#[test]
+fn int24_position_preserves_client_rounding_and_symmetric_saturation() {
+    let mut payload = [0; WRITE_POSITION];
+    write_position(&mut payload, [0.0005, -0.0005, 0.0004]).unwrap();
+    assert_eq!(payload, [1, 0, 0, 0xff, 0xff, 0xff, 0, 0, 0]);
+    for magnitude in [8_389.0, f32::MAX, f32::INFINITY] {
+        write_position(&mut payload, [magnitude, -magnitude, f32::NAN]).unwrap();
+        assert_eq!(payload, [0xff, 0xff, 0x7f, 1, 0, 0x80, 0, 0, 0]);
+    }
 }
