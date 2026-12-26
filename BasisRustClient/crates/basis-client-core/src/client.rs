@@ -18,14 +18,18 @@ use crate::transport::{
 };
 use anyhow::{anyhow, Result};
 use basis_protocol::channels;
-use basis_protocol::io::NetReader;
-use basis_protocol::io::NetWriter;
-use basis_protocol::messages::{BasisDeserialize, ReadyMessage, ServerNetIdMessage};
+use basis_protocol::io::{NetReader, NetWriter};
+use basis_protocol::messages::{
+    BasisDeserialize, ReadyMessage, ServerNetIdMessage, ServerUniqueIdMessages,
+};
 use basis_protocol::version::LITENETLIB_PROTOCOL_ID;
-use basis_transport::{
-    dotnet_utc_ticks, relative_sequence, DeliveryMethod, PacketProperty, DEFAULT_WINDOW_SIZE,
-    LITENETLIB_CHANNELED_HEADER_SIZE, LITENETLIB_FRAGMENTED_HEADER_SIZE, LITENETLIB_INITIAL_MTU,
-    MAX_SEQUENCE, RELIABLE_FRAGMENT_PAYLOAD_SIZE,
+use basis_transport::framing::{next_compact_entry, next_merged_entry, CompactEntry};
+use basis_transport::wire::{
+    build_ping_packet, build_pong_packet, dotnet_utc_ticks, parse_ack_header,
+    reliable_window_capacity, AckBitmapFilter, AckHeader, DeliveryMethod, PacketProperty,
+    ParsedPacket, ACK_PACKET_SIZE, LITENETLIB_CHANNELED_HEADER_SIZE,
+    LITENETLIB_FRAGMENTED_HEADER_SIZE, LITENETLIB_FRAGMENT_HEADER_SIZE, LITENETLIB_INITIAL_MTU,
+    LITENETLIB_UNRELIABLE_HEADER_SIZE, MAX_SEQUENCE, RELIABLE_FRAGMENT_PAYLOAD_SIZE,
 };
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -38,16 +42,6 @@ use tracing::{debug, info, trace, warn};
 use x25519_dalek::StaticSecret;
 
 pub(crate) const OBSERVER_CANDIDATE_COUNT: usize = 3;
-
-fn read_server_net_id_assignments(payload: &[u8]) -> Option<Vec<ServerNetIdMessage>> {
-    let mut reader = NetReader::new(payload);
-    let count = reader.get_u16().ok()?;
-    let mut messages = Vec::with_capacity(count as usize);
-    for _ in 0..count {
-        messages.push(ServerNetIdMessage::deserialize(&mut reader).ok()?);
-    }
-    Some(messages)
-}
 
 #[derive(Debug)]
 pub(crate) struct BasisClient {
@@ -222,7 +216,7 @@ impl BasisClient {
         if !self.transport.connected.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let mut packet = Vec::with_capacity(2 + payload.len());
+        let mut packet = Vec::with_capacity(LITENETLIB_UNRELIABLE_HEADER_SIZE + payload.len());
         packet.push(PacketProperty::Unreliable as u8 | (self.transport.connection_number << 5));
         packet.push(channel);
         packet.extend_from_slice(payload);
@@ -292,11 +286,7 @@ impl BasisClient {
             let sequence =
                 self.transport.reliable_sequences[channel].load(Ordering::Relaxed) % MAX_SEQUENCE;
             next[channel] = sequence;
-            let start = oldest[channel].unwrap_or(sequence);
-            let span = relative_sequence(sequence, start);
-            if (0..=DEFAULT_WINDOW_SIZE as i32).contains(&span) {
-                capacity[channel] = DEFAULT_WINDOW_SIZE - span as usize;
-            }
+            capacity[channel] = reliable_window_capacity(sequence, oldest[channel]);
         }
 
         let now = SystemTime::now();
@@ -457,17 +447,88 @@ impl BasisClient {
         self.hooks.packet_diagnostics.record(self.index, reason);
     }
 
-    pub(crate) async fn handle_packet(&self, bytes: &[u8]) -> Result<()> {
-        let packet = match parse_packet(bytes) {
-            Some(packet) => packet,
-            None => {
-                self.record_unparsed_packet(bytes);
-                return Ok(());
+    #[inline]
+    pub(crate) fn parse_received_packet<'a>(&self, bytes: &'a [u8]) -> Option<ParsedPacket<'a>> {
+        parse_packet(bytes).or_else(|| {
+            self.record_unparsed_packet(bytes);
+            None
+        })
+    }
+
+    /// The client ACKs a valid prefix even when a later entry is malformed.
+    /// Stop at the first framing error or nested wrapper, without walking it.
+    #[inline]
+    pub(crate) fn merged_entries<'a>(
+        &self,
+        packet: ParsedPacket<'a>,
+    ) -> impl Iterator<Item = CompactEntry<'a>> + use<'_, 'a> {
+        let mut remaining = packet.payload;
+        std::iter::from_fn(move || {
+            if remaining.is_empty() {
+                return None;
             }
+            let entry = match packet.property {
+                PacketProperty::CompactMerged => next_compact_entry(&mut remaining),
+                PacketProperty::Merged => next_merged_entry(&mut remaining).and_then(|bytes| {
+                    match PacketProperty::from_byte(*bytes.first()?) {
+                        Some(PacketProperty::Merged | PacketProperty::CompactMerged) => None,
+                        Some(PacketProperty::Unreliable)
+                            if bytes.len() >= LITENETLIB_UNRELIABLE_HEADER_SIZE =>
+                        {
+                            Some(CompactEntry::Unreliable(
+                                bytes[1],
+                                &bytes[LITENETLIB_UNRELIABLE_HEADER_SIZE..],
+                            ))
+                        }
+                        // Forward short or unknown inner headers to normal packet diagnostics.
+                        _ => Some(CompactEntry::Raw(bytes)),
+                    }
+                }),
+                _ => None,
+            };
+            if entry.is_none() {
+                remaining = &[];
+                self.hooks
+                    .packet_diagnostics
+                    .record(self.index, DropReason::InvalidMerged);
+            }
+            entry
+        })
+    }
+
+    pub(crate) async fn handle_packet(&self, bytes: &[u8]) -> Result<()> {
+        let Some(packet) = self.parse_received_packet(bytes) else {
+            return Ok(());
         };
-        trace!("client {} received {:?}", self.index, packet.property);
         let mut observation_time = None;
-        self.note_received_packet(&mut observation_time);
+        match packet.property {
+            PacketProperty::Merged | PacketProperty::CompactMerged => {
+                self.note_received_packet(packet.property, &mut observation_time);
+                for entry in self.merged_entries(packet) {
+                    match entry {
+                        CompactEntry::Unreliable(channel, payload) => {
+                            self.handle_unreliable_entry(channel, payload, &mut observation_time)
+                                .await;
+                        }
+                        CompactEntry::Raw(inner) => {
+                            if let Some(frame) = self.parse_received_packet(inner) {
+                                self.handle_raw_packet(inner, frame).await?;
+                            }
+                        }
+                    }
+                }
+            }
+            PacketProperty::Unreliable => {
+                self.handle_unreliable_entry(bytes[1], packet.payload, &mut observation_time)
+                    .await;
+            }
+            _ => self.handle_raw_packet(bytes, packet).await?,
+        }
+        Ok(())
+    }
+
+    async fn handle_raw_packet(&self, bytes: &[u8], packet: ParsedPacket<'_>) -> Result<()> {
+        self.note_received_packet(packet.property, &mut None);
         match packet.property {
             PacketProperty::ConnectAccept
                 if bytes.len() == 15
@@ -551,11 +612,8 @@ impl BasisClient {
                 }
             }
             PacketProperty::Ack => {
-                if let Some(sequence) = packet.sequence {
-                    if let Some(channel_id) = packet.channel_id {
-                        self.process_ack(channel_id, sequence, packet.payload)
-                            .await?;
-                    }
+                if let Some(ack) = self.bitmap_ack(bytes) {
+                    self.process_ack(ack).await?;
                 }
             }
             PacketProperty::Channeled => {
@@ -569,146 +627,19 @@ impl BasisClient {
                     .await?;
                 }
             }
-            PacketProperty::Unreliable => {
-                if let (Some(channel), Some(payload)) = (bytes.get(1).copied(), bytes.get(2..)) {
-                    if let Some(diagnostics) = &self.hooks.voice_diagnostics {
-                        diagnostics.receive_with_time(channel, payload, &mut observation_time);
-                    }
-                    self.observe_avatar_channel_with_time(channel, payload, &mut observation_time)
-                        .await;
-                }
-            }
-            PacketProperty::Merged => {
-                let mut pos = 1;
-                while pos + 2 <= bytes.len() {
-                    let size = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
-                    pos += 2;
-                    if size == 0 || pos + size > bytes.len() {
-                        self.hooks
-                            .packet_diagnostics
-                            .record(self.index, DropReason::InvalidMerged);
-                        return Ok(());
-                    }
-                    let entry = &bytes[pos..pos + size];
-                    pos += size;
-                    if matches!(
-                        entry
-                            .first()
-                            .and_then(|byte| PacketProperty::from_byte(*byte)),
-                        Some(PacketProperty::Merged | PacketProperty::CompactMerged)
-                    ) {
-                        self.hooks
-                            .packet_diagnostics
-                            .record(self.index, DropReason::InvalidMerged);
-                        return Ok(());
-                    }
-                    // Zero-alloc fast path for Unreliable entries: the entry
-                    // is already length-validated, so dispatch directly like
-                    // the CompactMerged arm. Anything else (Channeled/Ack for
-                    // the ACK window, Ping, ...) keeps the recursive path.
-                    if entry.len() >= 2 && entry[0] & 0x1f == PacketProperty::Unreliable as u8 {
-                        self.handle_unreliable_entry(entry[1], &entry[2..], &mut observation_time)
-                            .await;
-                        continue;
-                    }
-                    Box::pin(self.handle_packet(entry)).await?;
-                }
-                if pos != bytes.len() {
-                    self.hooks
-                        .packet_diagnostics
-                        .record(self.index, DropReason::InvalidMerged);
-                }
-            }
-            PacketProperty::CompactMerged => {
-                const LONG_LENGTH_FLAG: u8 = 0x80;
-                const RAW_PACKET_FLAG: u8 = 0x40;
-                const CHANNEL_MASK: u8 = 0x3f;
-                let mut pos = 1usize;
-                while pos < bytes.len() {
-                    if bytes.len() - pos < 2 {
-                        self.hooks
-                            .packet_diagnostics
-                            .record(self.index, DropReason::InvalidMerged);
-                        return Ok(());
-                    }
-                    let tag = bytes[pos];
-                    pos += 1;
-                    let is_raw = tag & RAW_PACKET_FLAG != 0;
-                    let channel = tag & CHANNEL_MASK;
-                    if is_raw && channel != 0 {
-                        self.hooks
-                            .packet_diagnostics
-                            .record(self.index, DropReason::InvalidMerged);
-                        return Ok(());
-                    }
-                    let payload_len = if tag & LONG_LENGTH_FLAG != 0 {
-                        if bytes.len() - pos < 2 {
-                            self.hooks
-                                .packet_diagnostics
-                                .record(self.index, DropReason::InvalidMerged);
-                            return Ok(());
-                        }
-                        let len = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
-                        pos += 2;
-                        if len <= u8::MAX as usize {
-                            self.hooks
-                                .packet_diagnostics
-                                .record(self.index, DropReason::InvalidMerged);
-                            return Ok(());
-                        }
-                        len
-                    } else {
-                        let len = bytes[pos] as usize;
-                        pos += 1;
-                        len
-                    };
-                    if payload_len > bytes.len() - pos {
-                        self.hooks
-                            .packet_diagnostics
-                            .record(self.index, DropReason::InvalidMerged);
-                        return Ok(());
-                    }
-                    let payload = &bytes[pos..pos + payload_len];
-                    pos += payload_len;
-                    if is_raw {
-                        if payload_len < 4 {
-                            self.hooks
-                                .packet_diagnostics
-                                .record(self.index, DropReason::InvalidMerged);
-                            return Ok(());
-                        }
-                        let property = PacketProperty::from_byte(payload[0]);
-                        if !matches!(
-                            property,
-                            Some(PacketProperty::Ack | PacketProperty::Channeled)
-                        ) {
-                            self.hooks
-                                .packet_diagnostics
-                                .record(self.index, DropReason::InvalidMerged);
-                            return Ok(());
-                        }
-                        Box::pin(self.handle_packet(payload)).await?;
-                    } else {
-                        // Zero-alloc dispatch: the entry is already
-                        // length-validated above, which is everything
-                        // `parse_packet` would check for an Unreliable
-                        // packet, so run the direct entry dispatch instead
-                        // of synthesizing header bytes (one alloc + memcpy
-                        // + re-parse + Box::pin per entry).
-                        self.handle_unreliable_entry(channel, payload, &mut observation_time)
-                            .await;
-                    }
-                }
-            }
             _ => {}
         }
         Ok(())
     }
 
-    /// Per-packet observer bookkeeping from `handle_packet`'s prologue, split
-    /// out so merged-packet entries can run it without re-entering `handle_packet`.
+    /// Count the wrapper and each valid entry, reusing the timestamp for bulk traffic.
     #[inline]
-    fn note_received_packet(&self, observation_time: &mut Option<std::time::Instant>) {
+    fn note_received_packet(
+        &self,
+        property: PacketProperty,
+        observation_time: &mut Option<std::time::Instant>,
+    ) {
+        trace!("client {} received {:?}", self.index, property);
         if self.transport.connected.load(Ordering::Acquire)
             && self.transport.in_use.load(Ordering::Acquire)
         {
@@ -719,10 +650,7 @@ impl BasisClient {
         }
     }
 
-    /// Direct dispatch for an already-validated Unreliable entry, shared by
-    /// the Merged/CompactMerged arms: the prologue-equivalent bookkeeping +
-    /// Unreliable body, without re-entering `handle_packet` (no re-parse,
-    /// no Box::pin per entry).
+    /// Dispatch a borrowed payload without rebuilding a header for compact entries.
     #[inline]
     async fn handle_unreliable_entry(
         &self,
@@ -730,12 +658,7 @@ impl BasisClient {
         payload: &[u8],
         observation_time: &mut Option<std::time::Instant>,
     ) {
-        trace!(
-            "client {} received {:?}",
-            self.index,
-            PacketProperty::Unreliable
-        );
-        self.note_received_packet(observation_time);
+        self.note_received_packet(PacketProperty::Unreliable, observation_time);
         if let Some(diagnostics) = &self.hooks.voice_diagnostics {
             diagnostics.receive_with_time(channel, payload, observation_time);
         }
@@ -929,7 +852,7 @@ impl BasisClient {
                     return Ok(());
                 }
                 FragmentResult::Invalid => {
-                    warn!(client=self.index, channel_id, sequence, reason=?self.transport.fragment_reassembler.lock().unwrap().last_error(), header=?packet_payload.get(..6), "invalid reliable fragment assembly; deactivating connection");
+                    warn!(client=self.index, channel_id, sequence, reason=?self.transport.fragment_reassembler.lock().unwrap().last_error(), header=?packet_payload.get(..LITENETLIB_FRAGMENT_HEADER_SIZE), "invalid reliable fragment assembly; deactivating connection");
                     if let Some(session) = &self.hooks.image_benchmark {
                         session.note_fragment_error();
                     }
@@ -972,15 +895,14 @@ impl BasisClient {
         }
         match channel {
             channels::NET_ID_ASSIGN => {
-                if let Ok(message) = <ServerNetIdMessage as BasisDeserialize>::deserialize(
-                    &mut NetReader::new(payload),
-                ) {
+                if let Ok(message) = ServerNetIdMessage::deserialize(&mut NetReader::new(payload)) {
                     self.observe_image_network_id(message);
                 }
             }
             channels::NET_ID_ASSIGNS => {
-                if let Some(messages) = read_server_net_id_assignments(payload) {
-                    for message in messages {
+                if let Ok(batch) = ServerUniqueIdMessages::deserialize(&mut NetReader::new(payload))
+                {
+                    for message in batch.messages {
                         self.observe_image_network_id(message);
                     }
                 }
@@ -1058,30 +980,19 @@ impl BasisClient {
                 .take_dirty_channels()
                 .into_iter()
                 .filter_map(|channel_id| {
-                    received
-                        .ack_for_channel(channel_id)
-                        .map(|window| (channel_id, window))
+                    received.ack_for_channel(self.transport.connection_number, channel_id)
                 })
                 .collect::<Vec<_>>()
         };
-        for (channel_id, (window_start, bits)) in pending {
-            let mut packet = Vec::with_capacity(4 + bits.len());
-            packet.push(PacketProperty::Ack as u8 | (self.transport.connection_number << 5));
-            packet.extend_from_slice(&window_start.to_le_bytes());
-            packet.push(channel_id);
-            packet.extend_from_slice(&bits);
-            self.send_connected(&packet).await?;
+        for packet in pending {
+            self.send_connected(packet.as_bytes()).await?;
         }
         Ok(())
     }
 
     pub(crate) async fn send_pong(&self, sequence: u16) -> Result<()> {
-        let mut writer = NetWriter::with_capacity(11);
-        writer.put_u8(PacketProperty::Pong as u8 | (self.transport.connection_number << 5));
-        writer.put_u16(sequence);
-        writer.put_i64(dotnet_utc_ticks());
-        self.send_connected(&writer.into_vec()).await?;
-        Ok(())
+        let pong = build_pong_packet(self.transport.connection_number, sequence);
+        self.send_connected(&pong).await
     }
 
     pub(crate) async fn send_ping(&self) -> Result<()> {
@@ -1089,63 +1000,47 @@ impl BasisClient {
             return Ok(());
         }
         let sequence = self.transport.ping_sequence.fetch_add(1, Ordering::SeqCst);
-        let mut writer = NetWriter::with_capacity(3);
-        writer.put_u8(PacketProperty::Ping as u8 | (self.transport.connection_number << 5));
-        writer.put_u16(sequence);
-        self.send_connected(&writer.into_vec()).await?;
-        Ok(())
+        let ping = build_ping_packet(self.transport.connection_number, sequence);
+        self.send_connected(&ping).await
     }
 
-    pub(crate) async fn process_ack(
-        &self,
-        channel_id: u8,
-        ack_window_start: u16,
-        ack_bits: &[u8],
-    ) -> Result<()> {
-        if ack_bits.len() != (DEFAULT_WINDOW_SIZE - 1) / 8 + 2 {
-            self.hooks
-                .packet_diagnostics
-                .record(self.index, DropReason::InvalidAckSize);
-            return Ok(());
+    /// The client only sends ReliableOrdered messages. Header-only ACKs for
+    /// ReliableSequenced traffic are valid but have no send queue to retire.
+    #[inline]
+    pub(crate) fn bitmap_ack<'a>(&self, bytes: &'a [u8]) -> Option<AckHeader<'a>> {
+        match parse_ack_header(bytes) {
+            Some(ack)
+                if ack.connection_number == self.transport.connection_number
+                    && !ack.bits.is_empty() =>
+            {
+                Some(ack)
+            }
+            None if bytes.len() != ACK_PACKET_SIZE => {
+                self.hooks
+                    .packet_diagnostics
+                    .record(self.index, DropReason::InvalidAckSize);
+                None
+            }
+            _ => None,
         }
+    }
+
+    async fn process_ack(&self, ack: AckHeader<'_>) -> Result<()> {
         let mut pending = self.transport.pending_reliable.lock().await;
-        let Some(local_window_start) = pending
+        let Some(oldest) = pending
             .iter()
-            .filter(|item| item.channel_id == channel_id)
+            .filter(|item| item.channel_id == ack.channel_id)
             .find_map(|item| item.sequence)
         else {
             drop(pending);
             return self.pump_reliable_window().await;
         };
-        // LiteNetLib `ReliableChannel.ProcessAck` bounds check: the window start must be a legal
-        // sequence and within one window ahead of our own oldest unacknowledged packet.
-        if ack_window_start >= MAX_SEQUENCE {
+        let Some(filter) = AckBitmapFilter::new(oldest, ack.window_start, ack.bits) else {
             return Ok(());
-        }
-        let window_rel = relative_sequence(local_window_start, ack_window_start);
-        if window_rel < 0 || window_rel as usize >= DEFAULT_WINDOW_SIZE {
-            return Ok(());
-        }
+        };
         pending.retain(|item| {
-            if item.channel_id != channel_id {
-                return true;
-            }
-            let Some(sequence) = item.sequence else {
-                return true;
-            };
-            // LiteNetLib stops scanning once a pending sequence is 128 or more ahead of this
-            // ACK window. The bitmap repeats every 128 sequences, so omitting this bound lets
-            // a delayed old ACK alias and release newer packets.
-            let relative = relative_sequence(sequence, ack_window_start);
-            // ACK bits are absolute -- `sequence % DEFAULT_WINDOW_SIZE` -- not offsets from the
-            // window start. That is what the server sends, matching LiteNetLib.
-            let pos = sequence as usize % DEFAULT_WINDOW_SIZE;
-            let acked = relative < DEFAULT_WINDOW_SIZE as i32
-                && ack_bits
-                    .get(pos / 8)
-                    .map(|b| (b & (1 << (pos % 8))) != 0)
-                    .unwrap_or(false);
-            !acked
+            item.channel_id != ack.channel_id
+                || !item.sequence.is_some_and(|seq| filter.acknowledges(seq))
         });
         self.transport
             .pending_reliable_active
@@ -1249,13 +1144,15 @@ impl BasisClient {
 #[cfg(test)]
 mod net_id_batch_tests {
     use super::*;
-    use basis_protocol::messages::{
-        BasisSerialize, NetIdMessage, ServerUniqueIdMessages, UshortUniqueIdMessage,
-    };
+    use basis_protocol::messages::{BasisSerialize, NetIdMessage, UshortUniqueIdMessage};
 
-    #[test]
-    fn parses_batched_network_id_assignments() {
-        let expected = vec![
+    #[tokio::test]
+    async fn applies_network_id_assignments_only_after_decoding_the_whole_batch() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = crate::tests::test_client(1, server.local_addr().unwrap()).await;
+        let channel =
+            DeliveryMethod::channel_id(channels::NET_ID_ASSIGNS, DeliveryMethod::ReliableOrdered);
+        let messages = vec![
             ServerNetIdMessage {
                 net_id_message: NetIdMessage {
                     player_id: "BasisImagePickupManager".into(),
@@ -1274,18 +1171,19 @@ mod net_id_batch_tests {
             },
         ];
         let mut writer = NetWriter::new();
-        ServerUniqueIdMessages {
-            messages: expected.clone(),
-        }
-        .serialize(&mut writer)
-        .unwrap();
+        ServerUniqueIdMessages { messages }
+            .serialize(&mut writer)
+            .unwrap();
+        let payload = writer.as_slice();
+        client
+            .handle_channeled(channel, 0, &payload[..payload.len() - 1])
+            .await
+            .unwrap();
         assert_eq!(
-            read_server_net_id_assignments(writer.as_slice()).unwrap(),
-            expected
+            client.hooks.image_network_id.load(Ordering::Acquire),
+            u16::MAX
         );
-        assert!(
-            read_server_net_id_assignments(&writer.as_slice()[..writer.as_slice().len() - 1])
-                .is_none()
-        );
+        client.handle_channeled(channel, 1, payload).await.unwrap();
+        assert_eq!(client.hooks.image_network_id.load(Ordering::Acquire), 23);
     }
 }

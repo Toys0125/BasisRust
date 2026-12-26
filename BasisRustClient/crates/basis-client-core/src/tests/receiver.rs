@@ -1,7 +1,5 @@
 use super::{open_client_datagram, test_client, test_client_with_voice_diagnostics};
-use crate::avatar::{
-    parse_server_avatar_metadata, shared_receive_handoff_ready, ServerAvatarMetadata,
-};
+use crate::avatar::{shared_receive_handoff_ready, ServerAvatarMetadata};
 use crate::net::mtu_probe_reply;
 use crate::observer::AvatarObserver;
 use crate::observer_session::ObserverSession;
@@ -10,7 +8,8 @@ use crate::receiver::shared_receiver_send_mtu_ok;
 use crate::transport::parse_packet;
 use basis_protocol::channels;
 use basis_protocol::io::NetWriter;
-use basis_protocol::messages::{BasisSerialize, ClientMetaDataMessage};
+use basis_protocol::messages::{BasisSerialize, ClientMetaDataMessage, ServerMetaDataMessage};
+use basis_transport::framing::CompactEntry;
 use basis_transport::{DeliveryMethod, PacketProperty};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
@@ -20,38 +19,61 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::time;
 
-#[test]
-fn shared_receive_handoff_waits_for_valid_avatar_metadata() {
+#[tokio::test]
+async fn shared_receive_handoff_waits_for_valid_avatar_metadata() {
     // Other reliable channels may arrive before META_DATA. They must not enable the shared
     // receiver, which acknowledges but intentionally discards application payloads.
     assert!(!shared_receive_handoff_ready(false, false));
     assert!(!shared_receive_handoff_ready(true, false));
+    assert!(!shared_receive_handoff_ready(false, true));
 
-    // The metadata handler publishes readiness only after successful parsing. A malformed or
-    // truncated packet therefore leaves the dedicated handler responsible for retries.
-    assert!(parse_server_avatar_metadata(&[]).is_err());
-    assert!(!shared_receive_handoff_ready(true, false));
-
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = test_client(1, server.local_addr().unwrap()).await;
+    let channel = DeliveryMethod::channel_id(channels::META_DATA, DeliveryMethod::ReliableOrdered);
+    let eligible = &client.transport.shared_receive_eligible;
+    client.handle_channeled(channel, 0, &[]).await.unwrap();
+    assert!(client.metadata_state().is_none());
+    assert!(!eligible.load(Ordering::Acquire));
     let mut writer = NetWriter::new();
-    ClientMetaDataMessage {
-        player_uuid: "test-uuid".to_string(),
-        player_display_name: "test".to_string(),
-        player_platform: "Headless".to_string(),
+    ServerMetaDataMessage {
+        client_meta_data_message: ClientMetaDataMessage {
+            player_uuid: "test-uuid".into(),
+            player_display_name: "test".into(),
+            player_platform: "Headless".into(),
+        },
+        sync_interval: -10,
+        base_multiplier: 0,
+        increase_rate: 0.25,
+        slowest_send_rate: 2.5,
+        peer_limit: 1500,
+        allowed_permissions: vec!["test.custom.permission".into()],
+        denied_permissions: vec![],
+        uplink_delta_enabled: true,
+        image_share_egress_megabits_per_second: 1,
+        image_pickup_range_meters: 2.0,
     }
     .serialize(&mut writer)
     .unwrap();
-    writer.put_i32(20);
-    writer.put_i32(1);
-    writer.put_f32(0.0);
-    writer.put_f32(2.5);
-    writer.put_i32(1500);
-    writer.put_bytes_with_length(&[]).unwrap();
-    writer.put_u16(0);
-    writer.put_u8(1);
-    assert!(parse_server_avatar_metadata(writer.as_slice()).is_ok());
-    assert!(shared_receive_handoff_ready(true, true));
-    // Repeated valid META_DATA is harmless and retains eligibility.
-    assert!(shared_receive_handoff_ready(true, true));
+    let expected = ServerAvatarMetadata {
+        sync_interval_ms: 1,
+        base_multiplier: 1.0,
+        increase_rate: 0.25,
+        slowest_send_rate_secs: 2.5,
+        uplink_delta_enabled: true,
+    };
+    // A later malformed update must leave the last valid metadata in place.
+    for (sequence, payload) in [
+        (1, writer.as_slice()),
+        (2, writer.as_slice()),
+        (3, &[0][..]),
+    ] {
+        client
+            .handle_channeled(channel, sequence, payload)
+            .await
+            .unwrap();
+        assert_eq!(*client.metadata_state(), Some(expected));
+        assert!(eligible.load(Ordering::Acquire));
+    }
 }
 
 #[tokio::test]
@@ -121,6 +143,84 @@ async fn ordinary_receive_rejects_nested_merged_containers_before_dispatch() {
         3
     );
     assert!(!client.transport.ack_pending.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn merged_entries_borrow_raw_packets_and_unreliable_payloads_in_wire_order() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = test_client(1, server.local_addr().unwrap()).await;
+    let raw = [PacketProperty::Channeled as u8 | 0x80, 0, 0, 74, 9];
+    let payload = [42; 256];
+    for (mut bytes, raw_header) in [
+        (
+            vec![
+                PacketProperty::Merged as u8 | 0x20,
+                2,
+                1,
+                PacketProperty::Unreliable as u8 | 0x20,
+                7,
+            ],
+            [5, 0],
+        ),
+        (
+            vec![PacketProperty::CompactMerged as u8 | 0x20, 0x80 | 7, 0, 1],
+            [0x40, 5],
+        ),
+    ] {
+        let start = bytes.len();
+        bytes.extend_from_slice(&payload);
+        bytes.extend_from_slice(&raw_header);
+        let raw_start = bytes.len();
+        bytes.extend_from_slice(&raw);
+        let mut entries = client.merged_entries(parse_packet(&bytes).unwrap());
+        let Some(CompactEntry::Unreliable(7, data)) = entries.next() else {
+            panic!("expected unreliable payload");
+        };
+        assert!(std::ptr::eq(data, &bytes[start..start + payload.len()]));
+        let Some(CompactEntry::Raw(data)) = entries.next() else {
+            panic!("expected raw packet");
+        };
+        assert!(std::ptr::eq(data, &bytes[raw_start..]));
+        assert!(entries.next().is_none());
+    }
+    assert_eq!(client.hooks.packet_diagnostics.snapshot(), [0; 6]);
+}
+
+#[tokio::test]
+async fn client_acks_only_the_prefix_before_nested_or_malformed_entries() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let channel = DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableOrdered);
+    let channeled = PacketProperty::Channeled as u8;
+    for (property, header, invalid) in [
+        (
+            PacketProperty::Merged,
+            [4, 0],
+            [1, 0, PacketProperty::CompactMerged as u8 | 0x60],
+        ),
+        // A compact raw tag cannot include channel bits.
+        (PacketProperty::CompactMerged, [0x40, 4], [0x41, 1, 0]),
+        // Long-form lengths are canonical only above 255.
+        (PacketProperty::CompactMerged, [0x40, 4], [0x80, 0, 0]),
+    ] {
+        let client = test_client(1, server.local_addr().unwrap()).await;
+        let mut frame = vec![property as u8];
+        frame.extend(header);
+        frame.extend([channeled, 0, 0, channel]);
+        frame.extend(invalid);
+        frame.extend(header);
+        frame.extend([channeled, 1, 0, channel]);
+        client.handle_packet(&frame).await.unwrap();
+        let (_, bits) = client
+            .reliable_receive_state()
+            .unwrap()
+            .ack_window(channel)
+            .unwrap();
+        assert_eq!(bits[0], 1);
+        assert_eq!(
+            client.hooks.packet_diagnostics.snapshot(),
+            [0, 0, 0, 0, 1, 0]
+        );
+    }
 }
 
 fn mtu_probe_fixture(mtu: usize, connection_number: u8) -> Vec<u8> {
@@ -198,6 +298,44 @@ async fn receive_handler_echoes_valid_mtu_probe_to_connected_server() {
 }
 
 #[tokio::test]
+async fn ping_and_merged_pong_keep_the_connection_number_and_sequence() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut client = test_client(1, server.local_addr().unwrap()).await;
+    Arc::get_mut(&mut client)
+        .unwrap()
+        .transport
+        .connection_number = 2;
+    client
+        .transport
+        .ping_sequence
+        .store(0x1234, Ordering::Relaxed);
+    client.send_ping().await.unwrap();
+    let mut bytes = [0; 32];
+    let len = time::timeout(Duration::from_secs(1), server.recv(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        &bytes[..len],
+        &[PacketProperty::Ping as u8 | 0x40, 0x34, 0x12]
+    );
+
+    let mut merged = vec![PacketProperty::Merged as u8 | 0x40, 3, 0];
+    merged.extend_from_slice(&bytes[..len]);
+    client.handle_packet(&merged).await.unwrap();
+    let len = time::timeout(Duration::from_secs(1), server.recv(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(len, 11);
+    assert_eq!(
+        &bytes[..3],
+        &[PacketProperty::Pong as u8 | 0x40, 0x34, 0x12]
+    );
+    assert!(i64::from_le_bytes(bytes[3..len].try_into().unwrap()) > 0);
+}
+
+#[tokio::test]
 async fn post_login_control_replies_share_the_encrypted_counter_stream() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut client = test_client(1, server.local_addr().unwrap()).await;
@@ -239,12 +377,10 @@ async fn post_login_control_replies_share_the_encrypted_counter_stream() {
         );
         assert_eq!(open_client_datagram(&key, &received[..len]), expected);
 
-        crate::receiver::shared_receiver_send_pong(
-            &client,
-            fd,
-            PacketProperty::Ping as u8 | (2 << 5),
-            3,
-        );
+        let ping = [PacketProperty::Ping as u8 | (2 << 5), 3, 0];
+        assert!(!crate::receiver::shared_receiver_process_raw(
+            &client, &ping
+        ));
         let len = time::timeout(Duration::from_secs(1), server.recv(&mut received))
             .await
             .unwrap()
