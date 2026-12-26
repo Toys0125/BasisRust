@@ -7,7 +7,7 @@ Branch: `fix/receiver-distance-cache-refresh`.
 
 The global 500 ms refresh flag only reached the receiver slice selected when it became due. At 32 slices and approximately one-second receiver cycles, some receivers retained stale distance-based quality tiers and intervals for long periods.
 
-[Receiver tracking](../../BasisRustServer/crates/basis-server-core/src/avatar_sync.rs) now stores one refresh timestamp per receiver alongside its sender map. Each receiver checks the existing 500 ms interval using the tick's monotonic time when its build runs. An overdue receiver refreshes all eligible sender pairs on that visit. New pairs still initialize from their current positions; disconnecting a receiver removes its timestamp with its tracking state. There is no added timestamp per sender pair and no extra clock read in the loop.
+[Receiver tracking](../../BasisRustServer/crates/basis-server-core/src/avatar_sync/tracking.rs) now stores one refresh timestamp per receiver alongside its sender map. Each receiver checks the existing 500 ms interval using the tick's monotonic time when its build runs. An overdue receiver refreshes all eligible sender pairs on that visit. New pairs still initialize from their current positions; disconnecting a receiver removes its timestamp with its tracking state. There is no added timestamp per sender pair and no extra clock read in the loop.
 
 This corrects quality selection. It preserves receiver slicing, distance thresholds, interval encoding, bundle/delta compression and the configured refresh period. Receivers still wait for their scheduled slice; it does not guarantee delivery every 500 ms.
 

@@ -25,9 +25,10 @@ it is not a claim of complete BasisVR subsystem parity.
 | Library | XML load/add/remove, fragment password extraction, raw/LZ4 client payloads, live broadcast and join replay; oversized additions rejected before persistence; oversized imported collections remain loaded and editable without blocking startup |
 | Permission edits | Affected clients receive refreshed permission metadata; group changes refresh everyone; failed sends are retried |
 
-Implementation: [dispatcher and authorization table](../BasisRustServer/crates/basis-server-core/src/lib.rs),
-[moderation runtime](../BasisRustServer/crates/basis-server-core/src/admin_runtime.rs),
-[permission store](../BasisRustServer/crates/basis-server-permissions/src/lib.rs).
+The [admin dispatcher](../BasisRustServer/crates/basis-server-core/src/admin/mod.rs)
+uses the [authorization table](../BasisRustServer/crates/basis-server-core/src/admin/policy.rs),
+[moderation handlers](../BasisRustServer/crates/basis-server-core/src/admin/moderation.rs)
+and [permission store](../BasisRustServer/crates/basis-server-permissions/src/lib.rs).
 
 ## Existing files and paths
 
