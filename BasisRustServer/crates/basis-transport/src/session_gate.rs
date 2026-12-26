@@ -1,9 +1,8 @@
 //! Per-incarnation reader leases, admission closure and cleanup ownership.
-use crate::{PeerId, PeerSession, PeerState};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use crate::peer::PeerState;
+use crate::{PeerId, PeerSession};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tokio::sync::Notify;
 
 #[derive(Debug, Default)]

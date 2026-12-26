@@ -1,17 +1,163 @@
-//! Reliable admission, send-window accounting and session completion fences.
-#[cfg(test)]
-use super::reliable_window_capacity;
-use super::{
-    DeliveryMethod, OutgoingReliable, PeerSession, PeerState, PendingReliable, ReliableFragment,
-    TransportHandle, TransportStats, LITENETLIB_CHANNELED_HEADER_SIZE,
-    LITENETLIB_FRAGMENTED_HEADER_SIZE, MAX_INCOMING_FRAGMENT_PARTS, MAX_PENDING_RELIABLE_PER_PEER,
-    MAX_QUEUED_RELIABLE_BYTES_PER_PEER, MAX_QUEUED_RELIABLE_PACKETS_PER_PEER,
-    MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES,
+//! Reliable send queues, packet construction, send windows and session fences.
+use crate::fragment::{MAX_INCOMING_FRAGMENT_PARTS, MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES};
+use crate::peer::PeerState;
+use crate::reliable::staging::try_peer_send_turn;
+use crate::reliable::{
+    MAX_PENDING_RELIABLE_PER_PEER, MAX_QUEUED_RELIABLE_BYTES_PER_PEER,
+    MAX_QUEUED_RELIABLE_PACKETS_PER_PEER,
 };
+use crate::stats::TransportStats;
 #[cfg(test)]
-use std::collections::VecDeque;
-use std::{sync::atomic::Ordering, time::Instant};
+use crate::wire::reliable_window_capacity;
+use crate::wire::{
+    DeliveryMethod, PacketProperty, LITENETLIB_CHANNELED_HEADER_SIZE,
+    LITENETLIB_FRAGMENTED_HEADER_SIZE, MAX_SEQUENCE,
+};
+use crate::{PeerSession, TransportHandle};
+use basis_protocol::io::NetWriter;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 use tracing::warn;
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingReliable {
+    pub(crate) sequence: u16,
+    pub(crate) completion_generation: u64,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) last_sent: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct OutgoingReliable {
+    pub(crate) completion_generation: u64,
+    pub(crate) payload: Vec<u8>,
+    pub(crate) fragment: Option<ReliableFragment>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReliableFragment {
+    pub(crate) id: u16,
+    pub(crate) part: u16,
+    pub(crate) total: u16,
+}
+
+pub(crate) fn build_queued_reliable_packet(
+    state: &PeerState,
+    channel_id: u8,
+    outgoing: OutgoingReliable,
+) -> BuiltPacket {
+    let sequence = if channel_id % 4 == DeliveryMethod::ReliableSequenced as u8 {
+        next_sequenced_channel_sequence(&state.send.next_reliable_sequence, channel_id)
+    } else {
+        next_channel_sequence(&state.send.next_reliable_sequence, channel_id)
+    };
+    let header_size = if outgoing.fragment.is_some() {
+        LITENETLIB_FRAGMENTED_HEADER_SIZE
+    } else {
+        LITENETLIB_CHANNELED_HEADER_SIZE
+    };
+    let mut writer = NetWriter::with_capacity(outgoing.payload.len() + header_size);
+    let mut header = PacketProperty::Channeled as u8 | (state.connection_number << 5);
+    if outgoing.fragment.is_some() {
+        header |= 0x80;
+    }
+    writer.put_u8(header);
+    writer.put_u16(sequence);
+    writer.put_u8(channel_id);
+    if let Some(fragment) = outgoing.fragment {
+        writer.put_u16(fragment.id);
+        writer.put_u16(fragment.part);
+        writer.put_u16(fragment.total);
+    }
+    writer.put_bytes(&outgoing.payload);
+    BuiltPacket {
+        bytes: writer.into_vec(),
+        completion_generation: outgoing.completion_generation,
+        sequence,
+        reliable_key: Some((channel_id, sequence)),
+    }
+}
+
+pub(crate) struct BuiltPacket {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) completion_generation: u64,
+    /// Assigned for reliable deliveries so the caller can record the in-flight entry without
+    /// re-deriving it from `reliable_key`.
+    pub(crate) sequence: u16,
+    pub(crate) reliable_key: Option<(u8, u16)>,
+}
+
+pub(crate) fn build_outbound_packet(
+    state: &PeerState,
+    channel: u8,
+    delivery: DeliveryMethod,
+    payload: &[u8],
+) -> BuiltPacket {
+    match delivery {
+        DeliveryMethod::Unreliable => {
+            let mut writer = NetWriter::with_capacity(payload.len() + 2);
+            writer.put_u8(PacketProperty::Unreliable as u8 | (state.connection_number << 5));
+            writer.put_u8(channel);
+            writer.put_bytes(payload);
+            BuiltPacket {
+                bytes: writer.into_vec(),
+                completion_generation: 0,
+                sequence: 0,
+                reliable_key: None,
+            }
+        }
+        DeliveryMethod::Sequenced => {
+            let channel_id = DeliveryMethod::channel_id(channel, delivery);
+            let sequence =
+                next_sequenced_channel_sequence(&state.send.next_sequenced_sequence, channel_id);
+            let mut writer = NetWriter::with_capacity(payload.len() + 4);
+            writer.put_u8(PacketProperty::Channeled as u8 | (state.connection_number << 5));
+            writer.put_u16(sequence);
+            writer.put_u8(channel_id);
+            writer.put_bytes(payload);
+            BuiltPacket {
+                bytes: writer.into_vec(),
+                completion_generation: 0,
+                sequence: 0,
+                reliable_key: None,
+            }
+        }
+        _ => {
+            let channel_id = DeliveryMethod::channel_id(channel, delivery);
+            let sequence = next_channel_sequence(&state.send.next_reliable_sequence, channel_id);
+            let mut writer = NetWriter::with_capacity(payload.len() + 4);
+            writer.put_u8(PacketProperty::Channeled as u8 | (state.connection_number << 5));
+            writer.put_u16(sequence);
+            writer.put_u8(channel_id);
+            writer.put_bytes(payload);
+            BuiltPacket {
+                bytes: writer.into_vec(),
+                completion_generation: 0,
+                sequence,
+                reliable_key: Some((channel_id, sequence)),
+            }
+        }
+    }
+}
+
+fn next_channel_sequence(sequences: &parking_lot::Mutex<HashMap<u8, u16>>, channel_id: u8) -> u16 {
+    let mut sequences = sequences.lock();
+    let sequence = sequences.entry(channel_id).or_insert(0);
+    let current = *sequence;
+    *sequence = sequence.wrapping_add(1) % MAX_SEQUENCE;
+    current
+}
+
+fn next_sequenced_channel_sequence(
+    sequences: &parking_lot::Mutex<HashMap<u8, u16>>,
+    channel_id: u8,
+) -> u16 {
+    let mut sequences = sequences.lock();
+    let sequence = sequences.entry(channel_id).or_insert(0);
+    *sequence = sequence.wrapping_add(1) % MAX_SEQUENCE;
+    *sequence
+}
 
 impl TransportHandle {
     /// Capture the last reliable admission committed for this exact session.
@@ -124,7 +270,7 @@ impl TransportHandle {
 }
 
 #[cfg(test)]
-pub(super) fn record_pending_reliable(
+pub(crate) fn record_pending_reliable(
     state: &PeerState,
     channel_id: u8,
     sequence: u16,
@@ -136,7 +282,7 @@ pub(super) fn record_pending_reliable(
 
 /// Check the window budget before framing the borrowed bytes, then retain the
 /// original packet for retransmission. Frames are flushed only after admission returns.
-pub(super) fn record_pending_reliable_at_generation(
+pub(crate) fn record_pending_reliable_at_generation(
     state: &PeerState,
     channel_id: u8,
     sequence: u16,
@@ -170,7 +316,7 @@ pub(super) fn record_pending_reliable_at_generation(
     true
 }
 
-pub(super) fn is_reliable_delivery(delivery: DeliveryMethod) -> bool {
+pub(crate) fn is_reliable_delivery(delivery: DeliveryMethod) -> bool {
     matches!(
         delivery,
         DeliveryMethod::ReliableUnordered
@@ -180,7 +326,7 @@ pub(super) fn is_reliable_delivery(delivery: DeliveryMethod) -> bool {
 }
 
 #[cfg(test)]
-pub(super) fn dequeue_reliable_window(
+pub(crate) fn dequeue_reliable_window(
     next_sequence: u16,
     pending: &VecDeque<PendingReliable>,
     outgoing: &mut VecDeque<OutgoingReliable>,
@@ -202,7 +348,7 @@ fn cold_drop_oversized_reliable(total_fragments: usize) {
     );
 }
 
-pub(super) fn enqueue_reliable_payload(
+pub(crate) fn enqueue_reliable_payload(
     state: &PeerState,
     channel: u8,
     delivery: DeliveryMethod,
@@ -214,7 +360,7 @@ pub(super) fn enqueue_reliable_payload(
 /// Reserve both queue budgets for an entire same-peer reliable batch before publishing any
 /// payload or fragment. `outgoing_reliable` serializes the check-and-reserve with other
 /// producers, so a rejected batch leaves queue contents, counters, and fragment IDs untouched.
-pub(super) fn enqueue_reliable_batch(
+pub(crate) fn enqueue_reliable_batch(
     state: &PeerState,
     packets: &[(u8, DeliveryMethod, &[u8])],
 ) -> bool {
@@ -328,4 +474,25 @@ fn enqueue_reliable_batch_fenced(
         .store(completion_generation, Ordering::Release);
     state.mark_reliable_active();
     Some(completion_generation)
+}
+
+impl TransportHandle {
+    /// Whether all reliable delivery has completed for this captured recipient.
+    /// Lifecycle retirement must also cover ownership, resource and other reliable messages
+    /// referencing a departed ID, because their channels are independent of the leave channel.
+    /// Closed/replaced recipients resolve the barrier; a busy send turn conservatively does not.
+    pub fn reliable_idle(&self, session: &PeerSession) -> bool {
+        if session.state.read_gate.is_closed() || !self.is_current_session(session) {
+            return true;
+        }
+        let Some(_send_turn) = try_peer_send_turn(&session.state) else {
+            return false;
+        };
+        let datagrams = session.state.send.pending_datagrams.lock();
+        let pending = session.state.send.pending_reliable.lock();
+        let outgoing = session.state.send.outgoing_reliable.lock();
+        datagrams.is_empty()
+            && pending.values().all(VecDeque::is_empty)
+            && outgoing.values().all(VecDeque::is_empty)
+    }
 }

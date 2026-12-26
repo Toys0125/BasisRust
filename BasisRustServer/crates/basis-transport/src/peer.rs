@@ -1,20 +1,23 @@
 //! Identity and independent state for one connection incarnation.
 //! Grouping fields never puts a lock around a group. The two send loops still
 //! take a per-peer send turn, and receive cursors keep their own mutexes.
-use crate::{
-    sealed_inbound, AckState, IncomingFragmentState, MtuProbeState, OrderedPeerAdmissionCounts,
-    OrderedReceiveState, OutgoingReliable, PeerId, PeerReorderUsage, PeerSessionReadLease,
-    PendingReliable, ReliableDispatchWake, SessionReadGate, StagedDatagram, UnorderedReceiveState,
-};
-use std::{
-    collections::{HashMap, VecDeque},
-    net::SocketAddr,
-    sync::{
-        atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering},
-        Arc,
-    },
-    time::Instant,
-};
+use crate::admission::OrderedPeerAdmissionCounts;
+use crate::fragment::IncomingFragmentState;
+use crate::mtu::MtuProbeState;
+use crate::reliable::ack::AckState;
+use crate::reliable::ordered::OrderedReceiveState;
+use crate::reliable::receive::UnorderedReceiveState;
+use crate::reliable::send::{OutgoingReliable, PendingReliable};
+use crate::reliable::staging::StagedDatagram;
+use crate::reliable::ReliableDispatchWake;
+use crate::reorder_budget::PeerReorderUsage;
+use crate::session_gate::SessionReadGate;
+use crate::{sealed_inbound, PeerId, PeerSessionReadLease};
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Debug)]
 pub(crate) struct PeerState {

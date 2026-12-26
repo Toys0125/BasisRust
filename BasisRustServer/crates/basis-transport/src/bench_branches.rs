@@ -19,10 +19,25 @@
 //! perf stat -e branches,branch-misses \
 //!     cargo test --release -p basis-transport -- --ignored bench_branches --nocapture
 //! ```
-
+use crate::framing::build_merged_datagrams;
+use crate::peer::PeerState;
+use crate::receive::parse_message_packet;
+use crate::reliable::ack::process_ack;
+use crate::reliable::send::{build_outbound_packet, PendingReliable};
+use crate::reliable::ReliableDispatchWake;
+use crate::sealed_inbound;
+use crate::stats::TransportStats;
+use crate::tests::MAX_MERGED_PACKET_SIZE;
+use crate::wire::{
+    DeliveryMethod, PacketProperty, DEFAULT_WINDOW_SIZE, LITENETLIB_CHANNELED_HEADER_SIZE,
+    MAX_SEQUENCE,
+};
+use std::collections::VecDeque;
 use std::hint::black_box;
-
-use super::*;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Instant;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "bench_pmc.rs"]
