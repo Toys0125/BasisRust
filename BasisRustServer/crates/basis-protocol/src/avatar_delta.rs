@@ -378,6 +378,11 @@ pub fn apply_delta_into(
     let mask = &delta_and_trailing[..DIRTY_MASK_BYTES];
     let output = &mut output[..layout.payload_bytes];
     output.copy_from_slice(&baseline[..layout.payload_bytes]);
+    // An unchanged pose consists of the mask alone. Additional avatar data
+    // may still follow it, so return the mask length even for a longer slice.
+    if mask == [0; DIRTY_MASK_BYTES] {
+        return Ok(DIRTY_MASK_BYTES);
+    }
     let body_start_bit = DIRTY_MASK_BYTES * 8;
     let mut reader = ResidualBitReader::new(
         delta_and_trailing,

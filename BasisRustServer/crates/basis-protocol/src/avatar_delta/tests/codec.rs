@@ -192,7 +192,26 @@ fn build_delta_clean_apply_reconstructs_prefix_and_consumes_mask_only() {
         with_trailing.extend_from_slice(&[0xa5, 0x5a, 0xc3]);
         let (rebuilt, consumed) = apply_delta(&baseline, &with_trailing, quality).unwrap();
         assert_eq!(consumed, DIRTY_MASK_BYTES);
-        assert_eq!(rebuilt, baseline[..prefix_len].to_vec());
+        assert_eq!(rebuilt, baseline);
+
+        let mut output = vec![0x5a; prefix_len + 3];
+        let consumed = apply_delta_into(&baseline, &with_trailing, quality, &mut output).unwrap();
+        assert_eq!(consumed, DIRTY_MASK_BYTES);
+        assert_eq!(&output[..prefix_len], &baseline);
+        assert_eq!(&output[prefix_len..], &[0x5a; 3]);
+        assert!(
+            apply_delta_into(&baseline, &delta, quality, &mut output[..prefix_len - 1]).is_err()
+        );
+        assert!(
+            apply_delta_into(&baseline[..prefix_len - 1], &delta, quality, &mut output).is_err()
+        );
+        assert!(apply_delta_into(
+            &baseline,
+            &delta[..DIRTY_MASK_BYTES - 1],
+            quality,
+            &mut output
+        )
+        .is_err());
     }
 }
 
