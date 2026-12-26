@@ -358,6 +358,9 @@ pub(super) async fn handle_request(
                         })
                         .await?;
                     }
+                    // The target lease keeps even a racing remote disconnect
+                    // from handing off media after a successful kick or ban.
+                    state.image_cache.lock().mark_removed(target);
                     request_disconnect(state, &target_session, &reason).await?;
                     drop(target_lease);
                     send_admin_text(

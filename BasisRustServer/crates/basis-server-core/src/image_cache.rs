@@ -19,7 +19,7 @@ pub(crate) struct CachePeers<'a> {
     pub animation_allowed: &'a dyn Fn(u16) -> bool,
 }
 
-const OP_SPAWN: u8 = 1;
+pub(super) const OP_SPAWN: u8 = 1;
 const OP_CHUNK: u8 = 2;
 const OP_TRANSFORM: u8 = 3;
 const OP_DESPAWN: u8 = 4;
@@ -28,6 +28,8 @@ const OP_ANIMATION_CHUNK: u8 = 7;
 const OP_SERVER_CACHE_STATE: u8 = 8;
 const OP_SERVER_CACHE_OFFER: u8 = 9;
 const OP_SERVER_CACHE_REQUEST: u8 = 10;
+pub(super) const OP_SERVER_HANDOVER: u8 = 11;
+pub(super) const OP_PERSISTENCE: u8 = 12;
 const HEADER_BYTES: usize = 17;
 const POSE_BYTES: usize = 28;
 const TRANSFORM_BYTES: usize = HEADER_BYTES + POSE_BYTES + 4;
@@ -91,6 +93,16 @@ struct CachedImage {
 }
 
 impl CachedImage {
+    fn cancel_replays(&mut self) {
+        for payload in self
+            .replay_payloads
+            .drain(..)
+            .filter_map(|weak| weak.upgrade())
+        {
+            payload.write().take();
+        }
+    }
+
     fn still_complete(&self) -> bool {
         self.chunks_held == self.chunks.len()
     }
@@ -101,7 +113,17 @@ impl CachedImage {
 }
 
 #[derive(Debug, Default)]
+struct MediaOwner {
+    shared: bool,
+    persistent: bool,
+    removed: bool,
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct ImageCache {
+    // Kept independently of cache occupancy. Clients may still hold an evicted
+    // image or a live share from a server with storage disabled.
+    owners: HashMap<u16, MediaOwner>,
     images: HashMap<[u8; 16], CachedImage>,
     total_bytes: u64,
     sequence: u64,
@@ -129,11 +151,10 @@ impl ImageCache {
     }
 
     pub(crate) fn reset(&mut self) {
-        for image in self.images.values() {
-            for payload in image.replay_payloads.iter().filter_map(Weak::upgrade) {
-                payload.write().take();
-            }
+        for image in self.images.values_mut() {
+            image.cancel_replays();
         }
+        self.owners.clear();
         self.images.clear();
         self.total_bytes = 0;
         self.sequence = 0;
@@ -152,6 +173,9 @@ impl ImageCache {
         config: &ServerConfig,
     ) -> CacheEffects {
         let mut effects = CacheEffects::default();
+        if payload.first() == Some(&OP_SPAWN) && is_valid_image_upload(payload) {
+            self.owners.entry(owner).or_default().shared = true;
+        }
         if !config.image_cache_enabled || payload.len() < HEADER_BYTES {
             return effects;
         }
@@ -498,13 +522,11 @@ impl ImageCache {
     }
 
     fn drop_image(&mut self, id: [u8; 16], effects: &mut CacheEffects) -> bool {
-        let Some(image) = self.images.remove(&id) else {
+        let Some(mut image) = self.images.remove(&id) else {
             return false;
         };
         let still_complete = image.still_complete();
-        for payload in image.replay_payloads.iter().filter_map(Weak::upgrade) {
-            payload.write().take();
-        }
+        image.cancel_replays();
         self.total_bytes = self.total_bytes.saturating_sub(image.bytes);
         if still_complete {
             effects.sends.push(cache_state_send(image.owner, id, false));
@@ -530,23 +552,88 @@ impl ImageCache {
         }
     }
 
-    pub(crate) fn remove_player(&mut self, peer: u16) -> CacheEffects {
-        let mut effects = CacheEffects::default();
-        let owned: Vec<_> = self
-            .images
-            .iter()
-            .filter(|(_, image)| image.owner == peer)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in owned {
-            self.drop_image(id, &mut effects);
+    pub(super) fn set_persistence(&mut self, peer: u16, recipients: &[u16], payload: &[u8]) {
+        // The wire format reserves sixteen bytes after the opcode for an unused GUID.
+        if recipients == [peer] && payload.len() == HEADER_BYTES + 1 && payload[0] == OP_PERSISTENCE
+        {
+            self.owners.entry(peer).or_default().persistent = payload[HEADER_BYTES] != 0;
         }
-        for image in self.images.values_mut() {
-            image.offered.remove(&peer);
-            image.delivered.remove(&peer);
-            image.animation_delivered.remove(&peer);
+    }
+
+    pub(super) fn mark_removed(&mut self, peer: u16) {
+        self.owners.entry(peer).or_default().removed = true;
+    }
+
+    pub(super) fn has_shared(&self, peer: u16) -> bool {
+        self.owners.get(&peer).is_some_and(|owner| owner.shared)
+    }
+
+    /// Commit the handover before announcing the departure. The outer scene
+    /// sender is authoritative, so preserve the original spawn body and pose.
+    pub(super) fn remove_player(
+        &mut self,
+        peer: u16,
+        oldest_remaining: Option<u16>,
+        keep_shared: bool,
+    ) -> (Option<u16>, Vec<[u8; 16]>) {
+        let owner = self.owners.remove(&peer).unwrap_or_default();
+        let successor = oldest_remaining.filter(|&id| {
+            id != peer
+                && id != u16::MAX
+                && owner.shared
+                && !owner.removed
+                && (keep_shared || owner.persistent)
+        });
+        let mut handed = Vec::new();
+        self.images.retain(|id, image| {
+            if image.owner != peer {
+                image.offered.remove(&peer);
+                image.delivered.remove(&peer);
+                image.animation_delivered.remove(&peer);
+                return true;
+            }
+            image.cancel_replays();
+            if let Some(next) = successor.filter(|_| image.still_complete()) {
+                image.owner = next;
+                image.offered.clear();
+                image.delivered.clear();
+                image.animation_delivered.clear();
+                handed.push(*id);
+                return true;
+            }
+            self.total_bytes = self.total_bytes.saturating_sub(image.bytes);
+            false
+        });
+        if let Some(next) = successor {
+            self.owners.entry(next).or_default().shared = true;
+            handed.sort_unstable_by_key(|id| self.images[id].sequence);
         }
-        effects
+        (successor, handed)
+    }
+
+    pub(super) fn handover_sends(
+        &mut self,
+        recipient: u16,
+        successor: u16,
+        ids: &[[u8; 16]],
+    ) -> Vec<CacheSend> {
+        let mut sends = Vec::new();
+        for &id in ids {
+            // A concurrent despawn or eviction can retire the entry between peers.
+            if self
+                .images
+                .get(&id)
+                .is_none_or(|image| image.owner != successor)
+            {
+                continue;
+            }
+            if recipient == successor {
+                sends.push(cache_state_send(successor, id, true));
+            } else if let Some(offer) = self.mark_offered(id, recipient) {
+                sends.push(offer);
+            }
+        }
+        sends
     }
 
     pub(crate) fn offer_peer(&mut self, peer: u16, config: &ServerConfig) -> Vec<CacheSend> {
@@ -1061,6 +1148,96 @@ mod tests {
         observe(cache, 7, &chunk(id, 0, 128, OP_CHUNK), &[7, 9], config);
     }
 
+    fn persistence(enabled: bool) -> Vec<u8> {
+        let mut body = vec![OP_PERSISTENCE];
+        body.extend([0; 16]);
+        body.push(u8::from(enabled));
+        body
+    }
+
+    #[test]
+    fn handover_cancels_old_sender_replays_and_only_transfers_complete_cards() {
+        let config = config();
+        let mut cache = ImageCache::default();
+        completed_image(&mut cache, 1, &config);
+        let bytes = cache.total_bytes();
+        observe(&mut cache, 7, &spawn(2, 7, 2, 0.0), &[7], &config);
+        let request = [OP_SERVER_CACHE_REQUEST]
+            .into_iter()
+            .chain([1; 16])
+            .collect::<Vec<_>>();
+        let stale = cache.request(9, &request, true, &config);
+        assert_eq!(stale.len(), 2);
+        cache.set_persistence(7, &[7], &persistence(true));
+        let (successor, handed) = cache.remove_player(7, Some(8), false);
+        assert_eq!(successor, Some(8));
+        assert_eq!(handed, vec![[1; 16]]);
+        assert_eq!(cache.count(), 1);
+        assert_eq!(cache.total_bytes(), bytes);
+        assert_eq!(cache.bytes_held_for(7), 0);
+        assert_eq!(cache.bytes_held_for(8), bytes);
+        assert!(stale.iter().all(|send| send.payload.read().is_none()));
+        assert_eq!(
+            cache.handover_sends(8, 8, &handed)[0].payload.snapshot()[0],
+            OP_SERVER_CACHE_STATE
+        );
+        assert_eq!(
+            cache.handover_sends(9, 8, &handed)[0].payload.snapshot()[0],
+            OP_SERVER_CACHE_OFFER
+        );
+        let replay = cache.request(9, &request, true, &config);
+        assert_eq!(replay.len(), 2);
+        assert!(replay.iter().all(|send| send.owner == 8));
+        // Neither the successor nor a new connection reusing the old ID
+        // inherits the original sharer's persistence choice.
+        assert_eq!(cache.remove_player(8, Some(9), false).0, None);
+        assert_eq!(cache.total_bytes(), 0);
+        completed_image(&mut cache, 3, &config);
+        assert_eq!(cache.remove_player(7, Some(9), false).0, None);
+        assert!(!cache.has_shared(7));
+    }
+
+    #[test]
+    fn handover_honors_media_settings_and_moderation_even_without_a_cache() {
+        let mut cache = ImageCache::default();
+        let mut config = config();
+        config.image_cache_enabled = false;
+        for (target, len) in [
+            (&[][..], 18),
+            (&[9], 18),
+            (&[7, 7], 18),
+            (&[7], 17),
+            (&[7], 19),
+        ] {
+            let mut data = persistence(true);
+            data.resize(len, 1);
+            cache.set_persistence(7, target, &data);
+            observe(&mut cache, 7, &spawn(1, 7, 1, 0.0), &[7], &config);
+            assert_eq!(cache.remove_player(7, Some(9), false).0, None);
+        }
+        for (opt_in, global, removed, remaining, expected) in [
+            (true, false, false, Some(9), Some(9)),
+            (false, true, false, Some(9), Some(9)),
+            (false, false, false, Some(9), None),
+            (true, true, true, Some(9), None),
+            (true, true, false, None, None),
+        ] {
+            cache.set_persistence(7, &[7], &persistence(true));
+            if removed {
+                cache.mark_removed(7);
+            }
+            cache.set_persistence(7, &[7], &persistence(opt_in));
+            observe(&mut cache, 7, &spawn(1, 7, 1, 0.0), &[7], &config);
+            assert!(cache.has_shared(7));
+            assert_eq!(
+                cache.remove_player(7, remaining, global),
+                (expected, Vec::new())
+            );
+            assert_eq!(cache.total_bytes(), 0);
+            cache.reset();
+        }
+    }
+
     #[test]
     fn queued_replays_are_canceled_on_despawn_eviction_reset_and_owner_departure() {
         let config = config();
@@ -1084,7 +1261,7 @@ mod tests {
                 }
                 2 => cache.reset(),
                 _ => {
-                    cache.remove_player(7);
+                    cache.remove_player(7, None, false);
                 }
             }
             assert_eq!(retained.len(), 0);
@@ -1162,7 +1339,7 @@ mod tests {
             .iter()
             .flat_map(|(_, payloads)| payloads)
             .all(|pending| pending.payload.read().is_none()));
-        cache.remove_player(7);
+        cache.remove_player(7, None, false);
         assert_eq!(governor.queued_replay_bytes(), 0);
         assert!(governor.pump(&config, now).is_empty());
         // Reusing the owner and image IDs does not revive the old lifetime handles.
@@ -1297,13 +1474,11 @@ mod tests {
         observe(&mut cache, 7, &spawn(6, 7, 1, 0.0), &[], &config);
         observe(&mut cache, 7, &chunk(6, 0, 8, OP_CHUNK), &[], &config);
         assert!(cache.total_bytes() > 0);
-        let effects = cache.remove_player(7);
+        let (successor, handed) = cache.remove_player(7, Some(9), false);
         assert_eq!(cache.total_bytes(), 0);
         assert_eq!(cache.count(), 0);
-        assert!(effects
-            .sends
-            .iter()
-            .any(|send| send.payload.snapshot()[0] == OP_SERVER_CACHE_STATE));
+        assert_eq!(successor, None);
+        assert!(handed.is_empty());
     }
 
     #[test]

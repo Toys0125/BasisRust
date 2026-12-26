@@ -340,3 +340,129 @@ async fn late_joiner_recovers_image_over_direct_scene_without_publisher_resend()
     state.shutdown().await.unwrap();
     let _ = shutdown.send(());
 }
+
+#[tokio::test]
+async fn handover_reoffers_complete_images_and_restamps_replay_to_oldest_survivor() {
+    let (state, shutdown, _) = test_server(false).await;
+    let mut owner = Client::connect(&state, "publisher").await;
+    let owner_id = peer_by_uuid(&state, "publisher").unwrap();
+    let index = state
+        .net_ids
+        .find(image_cache::IMAGE_MANAGER_IDENTIFIER)
+        .unwrap();
+    let mut first = Client::connect(&state, "first").await;
+    let first_id = peer_by_uuid(&state, "first").unwrap();
+    let mut second = Client::connect(&state, "second").await;
+    let second_id = peer_by_uuid(&state, "second").unwrap();
+    let mut choice = vec![12];
+    choice.extend([0; 16]);
+    choice.push(1);
+    owner
+        .send(
+            channels::DIRECT_SCENE_SERVER,
+            &scene(index, &[owner_id], &choice),
+            true,
+        )
+        .await;
+    let (spawn, chunk) = image_parts(owner_id, 3);
+    for payload in [&spawn, &chunk] {
+        owner
+            .send(
+                channels::DIRECT_SCENE_SERVER,
+                &scene(index, &[], payload),
+                true,
+            )
+            .await;
+    }
+    receive_image(&mut owner, index, owner_id, 8).await;
+    for client in [&mut first, &mut second] {
+        assert_eq!(receive_image(client, index, owner_id, 1).await, spawn);
+        assert_eq!(receive_image(client, index, owner_id, 2).await, chunk);
+    }
+    owner.disconnect().await;
+    let mut handover = vec![11];
+    handover.extend(owner_id.to_le_bytes());
+    handover.extend(first_id.to_le_bytes());
+    assert_eq!(
+        receive_image(&mut first, index, first_id, 11).await,
+        handover
+    );
+    assert_eq!(
+        receive_image(&mut second, index, second_id, 11).await,
+        handover
+    );
+    let mut held = vec![8];
+    held.extend([3; 16]);
+    held.push(1);
+    assert_eq!(receive_image(&mut first, index, first_id, 8).await, held);
+    let mut offer = spawn.clone();
+    offer[0] = 9;
+    assert_eq!(receive_image(&mut second, index, second_id, 9).await, offer);
+    // The late joiner gets the same opaque source bytes under the successor's ID.
+    let mut late = Client::connect(&state, "late").await;
+    let late_id = peer_by_uuid(&state, "late").unwrap();
+    assert_eq!(receive_image(&mut late, index, late_id, 9).await, offer);
+    let mut request = vec![10];
+    request.extend([3; 16]);
+    late.send(
+        channels::DIRECT_SCENE_SERVER,
+        &scene(index, &[late_id], &request),
+        true,
+    )
+    .await;
+    assert_eq!(receive_image(&mut late, index, first_id, 1).await, spawn);
+    assert_eq!(receive_image(&mut late, index, first_id, 2).await, chunk);
+    first.disconnect().await;
+    let mut remove = vec![11];
+    remove.extend(first_id.to_le_bytes());
+    remove.extend(u16::MAX.to_le_bytes());
+    assert_eq!(receive_image(&mut late, index, late_id, 11).await, remove);
+    assert_eq!(state.image_cache_stats(), (0, 0, 0));
+    state.shutdown().await.unwrap();
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn moderation_removes_images_even_when_server_persistence_is_enabled() {
+    for mode in [
+        AdminRequestMode::Kick,
+        AdminRequestMode::Ban,
+        AdminRequestMode::IpAndBan,
+    ] {
+        let (state, shutdown, _) = test_server(false).await;
+        state.config.write().keep_shared_media_on_leave = true;
+        state.permissions.add_user_to_group("staff", "moderator");
+        let mut staff = Client::connect(&state, "staff").await;
+        let mut owner = Client::connect(&state, "leaver").await;
+        let staff_id = peer_by_uuid(&state, "staff").unwrap();
+        let leaver = peer_by_uuid(&state, "leaver").unwrap();
+        let index = state
+            .net_ids
+            .find(image_cache::IMAGE_MANAGER_IDENTIFIER)
+            .unwrap();
+        let (spawn, chunk) = image_parts(leaver, 4);
+        for payload in [&spawn, &chunk] {
+            owner
+                .send(
+                    channels::DIRECT_SCENE_SERVER,
+                    &scene(index, &[], payload),
+                    true,
+                )
+                .await;
+        }
+        receive_image(&mut owner, index, leaver, 8).await;
+        staff
+            .admin(mode, |writer| {
+                writer.put_string("leaver").unwrap();
+                writer.put_string("test removal").unwrap();
+            })
+            .await;
+        let mut remove = vec![11];
+        remove.extend(leaver.to_le_bytes());
+        remove.extend(u16::MAX.to_le_bytes());
+        assert_eq!(receive_image(&mut staff, index, staff_id, 11).await, remove);
+        assert_eq!(state.image_cache_stats(), (0, 0, 0));
+        state.shutdown().await.unwrap();
+        let _ = shutdown.send(());
+    }
+}

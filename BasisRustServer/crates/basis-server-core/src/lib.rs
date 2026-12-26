@@ -15,6 +15,7 @@ mod gpu_distance_types;
 mod gpu_policy;
 mod image_cache;
 mod image_governor;
+mod image_handover;
 #[cfg(test)]
 mod image_tests;
 pub mod memory_reclaim;
@@ -3137,7 +3138,7 @@ async fn handle_disconnect(state: &ServerState, session: &PeerSession, reason: D
     state.uplink_delta_states.remove(&peer);
     state.scene_egress.remove(&peer);
     state.image_governor.remove_peer(peer, session);
-    state.image_cache.lock().remove_player(peer);
+    image_handover::on_departure(state, peer).await;
     state.jiggle_buckets.lock().remove(&peer);
     if !departed_uuid.is_empty() {
         state.error_report_hashes.remove(&departed_uuid);
@@ -4386,9 +4387,18 @@ async fn relay_scene_generic(
 ) -> Result<()> {
     let mut reader = NetReader::new(payload);
     let mut scene = SceneDataMessage::deserialize(&mut reader)?;
-    unique_targets(&mut scene.recipients);
     let is_image_traffic =
         state.net_ids.find(image_cache::IMAGE_MANAGER_IDENTIFIER) == Some(scene.message_index);
+    if is_image_traffic && scene.payload.first() == Some(&image_cache::OP_PERSISTENCE) {
+        // The sender can change only its own preference. Check the original
+        // recipient count before deduplication, even with caching disabled.
+        state
+            .image_cache
+            .lock()
+            .set_persistence(peer, &scene.recipients, &scene.payload);
+        return Ok(());
+    }
+    unique_targets(&mut scene.recipients);
     let allow_animation = !is_image_traffic
         || !matches!(scene.payload.first(), Some(6 | 7 | 10))
         || image_animation_allowed(state, peer);
@@ -4415,7 +4425,9 @@ async fn relay_scene_generic(
     // Only admitted data may populate the cache. A rejected spawn must not mark
     // recipients as delivered, and a refused chunk must not bypass upload limits
     // through a later cached replay. Requests and despawns still update the cache.
-    if cache_enabled && (allowed || matches!(scene.payload.first(), Some(4 | 10))) {
+    if (cache_enabled && (allowed || matches!(scene.payload.first(), Some(4 | 10))))
+        || (is_image_traffic && allowed && scene.payload.first() == Some(&image_cache::OP_SPAWN))
+    {
         let effects = state.image_cache.lock().observe(
             peer,
             &scene.payload,
