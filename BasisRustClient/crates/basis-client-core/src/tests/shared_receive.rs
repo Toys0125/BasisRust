@@ -687,12 +687,18 @@ async fn connect_accept_filters_non_observers_only() {
     let server_addr = server.local_addr().unwrap();
     let observer = test_client(0, server_addr).await;
     let load_sink = test_client(1, server_addr).await;
+    let mut unfiltered = test_client(2, server_addr).await;
+    Arc::get_mut(&mut unfiltered)
+        .unwrap()
+        .hooks
+        .disable_sink_filter = true;
     let mut accept = vec![0u8; 15];
     accept[0] = PacketProperty::ConnectAccept as u8;
     accept[1..9].copy_from_slice(&0i64.to_le_bytes());
     accept[11..15].copy_from_slice(&1i32.to_le_bytes());
-    observer.handle_packet(&accept).await.unwrap();
-    load_sink.handle_packet(&accept).await.unwrap();
+    for client in [&observer, &load_sink, &unfiltered] {
+        client.handle_packet(&accept).await.unwrap();
+    }
 
     let unreliable = vec![
         PacketProperty::Unreliable as u8,
@@ -701,26 +707,23 @@ async fn connect_accept_filters_non_observers_only() {
         2,
         3,
     ];
-    server
-        .send_to(&unreliable, observer.transport.socket.local_addr().unwrap())
-        .await
-        .unwrap();
-    server
-        .send_to(
-            &unreliable,
-            load_sink.transport.socket.local_addr().unwrap(),
+    for client in [&observer, &load_sink, &unfiltered] {
+        server
+            .send_to(&unreliable, client.transport.socket.local_addr().unwrap())
+            .await
+            .unwrap();
+    }
+    let mut buffer = [0u8; 64];
+    for client in [&observer, &unfiltered] {
+        let len = time::timeout(
+            Duration::from_secs(1),
+            client.transport.socket.recv(&mut buffer),
         )
         .await
+        .unwrap()
         .unwrap();
-    let mut buffer = [0u8; 64];
-    let observer_len = time::timeout(
-        Duration::from_secs(1),
-        observer.transport.socket.recv(&mut buffer),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(&buffer[..observer_len], unreliable);
+        assert_eq!(&buffer[..len], unreliable);
+    }
     assert!(time::timeout(
         Duration::from_millis(50),
         load_sink.transport.socket.recv(&mut buffer)

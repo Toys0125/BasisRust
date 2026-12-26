@@ -444,7 +444,52 @@ fn did_response_contains_signature_and_na_fragment() {
 
 #[test]
 fn duplicate_start_is_rejected_statefully() {
-    let flag = AtomicBool::new(false);
-    assert!(!flag.swap(true, Ordering::SeqCst));
-    assert!(flag.swap(true, Ordering::SeqCst));
+    let session = crate::auth::AuthSession::new(x25519_dalek::StaticSecret::from([13; 32]));
+    let config = Config::default();
+    let ready = ready_message(&config, [0.0; 3]).unwrap();
+    let in_use = AtomicBool::new(false);
+    session.begin_login(&config, &ready, &in_use).unwrap();
+    assert!(in_use.load(Ordering::Acquire));
+    assert!(session.begin_login(&config, &ready, &in_use).is_err());
+}
+
+#[tokio::test]
+async fn disabled_fallback_rejects_a_matching_v55_version_mismatch_without_retrying() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let config = Config {
+        ip: "127.0.0.1".into(),
+        port: server.local_addr().unwrap().port(),
+        client_settings: crate::EnvSettings::read(
+            |name| (name == "BASIS_CLIENT_DISABLE_V55_FALLBACK").then(|| "true".into()),
+            1,
+        )
+        .clients,
+        ..Config::default()
+    };
+    let ready = ready_message(&config, [0.0; 3]).unwrap();
+    let client = crate::client::BasisClient::start(0, &config, ready, [0.0; 3], true)
+        .await
+        .unwrap();
+    assert!(client.auth.legacy_retry_payload.lock().unwrap().is_none());
+    let mut datagram = [0; 4096];
+    time::timeout(Duration::from_secs(1), server.recv(&mut datagram))
+        .await
+        .unwrap()
+        .unwrap();
+    let rejection = version_rejection(
+        LEGACY_SERVER_VERSION,
+        SERVER_VERSION,
+        channels::REJECT_KIND_VERSION_MISMATCH,
+        client.transport.connect_time,
+    );
+    client.handle_packet(&rejection).await.unwrap();
+    assert_eq!(
+        client.auth.protocol_version.load(Ordering::Acquire),
+        SERVER_VERSION
+    );
+    assert!(!client.transport.in_use.load(Ordering::Acquire));
+    assert_eq!(
+        server.try_recv(&mut datagram).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
