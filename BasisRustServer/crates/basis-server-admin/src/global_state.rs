@@ -1,62 +1,16 @@
-use basis_protocol::config::ServerConfig;
-
-#[derive(Debug, Clone)]
+/// Session-only audio controls. Persistent lock flags and moderation policy
+/// live directly in ServerConfig so console and remote edits have one source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GlobalState {
-    pub avatars_locked: bool,
-    pub props_locked: bool,
-    pub worlds_locked: bool,
-    pub servers_locked: bool,
-    pub third_person_disabled: bool,
-    pub additional_avatar_data_lock: bool,
-    pub camera_metadata_disallow_mask: u8,
-    pub restriction_mode: u8,
-    pub playspace_mover_locked: bool,
-    pub direct_connect_locked: bool,
-    pub cilbox_locked: bool,
-    pub images_locked: bool,
-    pub gifs_locked: bool,
-    pub end_effector_ik_disabled: bool,
-    pub text_chat_locked: bool,
-    pub voice_chat_locked: bool,
-    pub media_player_locked: bool,
-    pub camera_capture_locked: bool,
-    pub prop_grabbing_locked: bool,
-    pub safe_display_names_forced: bool,
-    pub content_removal_locked: bool,
-    pub external_links_locked: bool,
-    pub disallow_headless: bool,
     pub headless_audio_off: bool,
     pub opus_packet_loss_percent: u8,
     pub opus_frame_duration_ms: u8,
     pub global_opus_bitrate: i32,
 }
 
-impl From<&ServerConfig> for GlobalState {
-    fn from(config: &ServerConfig) -> Self {
+impl Default for GlobalState {
+    fn default() -> Self {
         Self {
-            avatars_locked: config.avatars_locked,
-            props_locked: config.props_locked,
-            worlds_locked: config.worlds_locked,
-            servers_locked: config.servers_locked,
-            third_person_disabled: config.third_person_disabled,
-            additional_avatar_data_lock: config.additional_avatar_data_lock,
-            camera_metadata_disallow_mask: config.camera_metadata_disallow_mask,
-            restriction_mode: config.basis_user_restriction_mode as u8,
-            playspace_mover_locked: config.playspace_mover_locked,
-            direct_connect_locked: config.direct_connect_locked,
-            cilbox_locked: config.cilbox_locked,
-            images_locked: config.images_locked,
-            gifs_locked: config.gifs_locked,
-            end_effector_ik_disabled: config.end_effector_ik_disabled,
-            text_chat_locked: config.text_chat_locked,
-            voice_chat_locked: config.voice_chat_locked,
-            media_player_locked: config.media_player_locked,
-            camera_capture_locked: config.camera_capture_locked,
-            prop_grabbing_locked: config.prop_grabbing_locked,
-            safe_display_names_forced: config.safe_display_names_forced,
-            content_removal_locked: config.content_removal_locked,
-            external_links_locked: config.external_links_locked,
-            disallow_headless: config.disallow_headless,
             headless_audio_off: false,
             opus_packet_loss_percent: 10,
             opus_frame_duration_ms: 20,

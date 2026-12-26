@@ -45,9 +45,9 @@ pub(super) fn admit_relay(
     scene: &SceneDataMessage,
     egress_bytes: u64,
 ) -> bool {
+    let config = state.config.read();
     let opcode = Opcode::read(&scene.payload);
-    let locked = opcode.is_some_and(Opcode::needs_animation_permission)
-        && state.global_state.read().gifs_locked;
+    let locked = opcode.is_some_and(Opcode::needs_animation_permission) && config.gifs_locked;
     let animation_allowed = |candidate| {
         !locked
             || peer_has_permission(
@@ -61,7 +61,6 @@ pub(super) fn admit_relay(
         return false;
     }
 
-    let config = state.config.read();
     let allowed =
         state
             .image_governor

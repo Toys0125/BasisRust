@@ -3,6 +3,13 @@
 use crate::{has_protection_permission, ConnectedPeer, PeerId, PeerSession, ServerState};
 use basis_server_admin::same_identity;
 
+pub(super) fn peer_uuid(state: &ServerState, peer: PeerId) -> Option<String> {
+    state
+        .authenticated_peers
+        .get(&peer)
+        .map(|p| p.metadata.player_uuid.clone())
+}
+
 fn lookup_peer<T>(
     state: &ServerState,
     identity: &str,
@@ -29,7 +36,7 @@ pub(crate) fn peer_by_uuid(state: &ServerState, identity: &str) -> Option<PeerId
     lookup_peer(state, identity, |id, _| Some(id))
 }
 
-pub(crate) fn peer_session_by_uuid(
+pub(super) fn peer_session_by_uuid(
     state: &ServerState,
     identity: &str,
 ) -> Option<(PeerId, PeerSession)> {
@@ -38,7 +45,7 @@ pub(crate) fn peer_session_by_uuid(
     })
 }
 
-pub(crate) fn moderation_target_protected(state: &ServerState, identity: &str) -> bool {
+pub(super) fn moderation_target_protected(state: &ServerState, identity: &str) -> bool {
     let protection = basis_server_permissions::nodes::PROTECTION;
     // Online checks use the resolved session's stored permission identity.
     if peer_by_uuid(state, identity).is_some_and(|peer| has_protection_permission(state, peer))
@@ -61,7 +68,7 @@ pub(crate) fn moderation_target_protected(state: &ServerState, identity: &str) -
 
 /// Permission keys also follow BasisVR's ordinal case-insensitive comparison.
 /// That rule does not apply to targeting a live connection or a moderation list.
-pub(crate) fn same_permission_identity(left: &str, right: &str) -> bool {
+pub(super) fn same_permission_identity(left: &str, right: &str) -> bool {
     !left.is_empty()
         && !right.is_empty()
         && (same_identity(left, right)

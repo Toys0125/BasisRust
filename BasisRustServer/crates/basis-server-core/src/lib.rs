@@ -34,6 +34,7 @@ pub use scene_relay::SceneRelaySnapshot;
 #[cfg(any(feature = "benchmark-validation", test))]
 pub use upload_budget::UploadBudgetSnapshot;
 
+use admin::send_admin_text;
 use anyhow::{Context, Result};
 use basis_protocol::storage::{self, StorageReply, StorageStatus};
 use basis_protocol::{
@@ -46,23 +47,23 @@ use basis_protocol::{
     io::{NetReader, NetWriter},
     login::{connection_payload_hash, did_login_transcript},
     messages::{
-        core_message_supply, decompress_permission_extras, AdminRequest, AdminRequestMode,
-        AvatarDataMessage, BasisDeserialize, BasisMessageSubscribe, BasisSerialize, BytesMessage,
-        CameraCountdownMessage, CameraShutterSoundMessage, ChatMessage, ClientBodyFitMessage,
-        ClientCameraCountdownMessage, ClientCameraPipPositionMessage, ClientCameraPipStateMessage,
-        ClientMetaDataMessage, ContentShareCleanupMessage, ContentShareMessage, ContentShareType,
-        LocalLoadResource, ModifyResource, NetIdMessage, OwnershipTransferMessage,
-        PreloadReadyMessage, ReadyMessage, RemoteAvatarDataMessage, RemoteSceneDataMessage,
-        SceneDataMessage, ServerAudioSegmentMessage, ServerAvatarChangeMessage,
-        ServerAvatarDataMessage, ServerBodyFitMessage, ServerChatMessage, ServerMetaDataMessage,
-        ServerNetIdMessage, ServerReadyBatchMessage, ServerReadyMessage, ServerSceneDataMessage,
+        core_message_supply, decompress_permission_extras, AvatarDataMessage, BasisDeserialize,
+        BasisMessageSubscribe, BasisSerialize, BytesMessage, CameraCountdownMessage,
+        CameraShutterSoundMessage, ChatMessage, ClientBodyFitMessage, ClientCameraCountdownMessage,
+        ClientCameraPipPositionMessage, ClientCameraPipStateMessage, ClientMetaDataMessage,
+        ContentShareCleanupMessage, ContentShareMessage, ContentShareType, LocalLoadResource,
+        ModifyResource, NetIdMessage, OwnershipTransferMessage, PreloadReadyMessage, ReadyMessage,
+        RemoteAvatarDataMessage, RemoteSceneDataMessage, SceneDataMessage,
+        ServerAudioSegmentMessage, ServerAvatarChangeMessage, ServerAvatarDataMessage,
+        ServerBodyFitMessage, ServerChatMessage, ServerMetaDataMessage, ServerNetIdMessage,
+        ServerReadyBatchMessage, ServerReadyMessage, ServerSceneDataMessage,
         ServerStatisticMessage, ServerUniqueIdMessages, SpawnPreloadedMessage, UnloadResource,
         UshortUniqueIdMessage, VoiceReceiversMessage,
     },
     server_info::ServerInfoResponse,
     version::SERVER_VERSION,
 };
-use basis_server_admin::{GlobalState, ModerationLists};
+use basis_server_admin::ModerationLists;
 use basis_server_permissions::PermissionManager;
 use basis_server_resources::{
     ContentShareState, NetIdState, OwnershipState, PipState, ResourceState,
@@ -508,8 +509,10 @@ pub struct ServerState {
     pub avatar_sync: AvatarSyncSystem,
     pub p2p_broker: p2p::P2pBroker,
     pub moderation: ModerationLists,
-    pub global_state: Arc<RwLock<GlobalState>>,
-    admin_runtime: Arc<admin_runtime::AdminRuntime>,
+    /// Compatibility view for existing global lock readers. Shares the same
+    /// backing lock as config, so live edits never require a second publication.
+    pub global_state: Arc<RwLock<ServerConfig>>,
+    admin_runtime: Arc<admin::AdminRuntime>,
     pub statistics: Statistics,
     pending_leaves: Arc<Mutex<Vec<PeerId>>>,
     retiring_peer_ids: Arc<DashMap<PeerId, ()>>,
@@ -634,7 +637,7 @@ impl ServerState {
         } else {
             ModerationLists::default()
         };
-        let admin_runtime = admin_runtime::AdminRuntime::load(base_dir, &config)?;
+        let admin_runtime = admin::AdminRuntime::load(base_dir, &config)?;
         let database = if config.has_file_support {
             let database = PersistentDatabase::file_backed(
                 base_dir
@@ -703,8 +706,9 @@ impl ServerState {
         let mut avatar_sync = AvatarSyncSystem::new(avatar_sync_config(&config));
         avatar_sync.set_offloaded_pairs(p2p_broker.offloaded_pairs());
 
+        let live_config = Arc::new(RwLock::new(config.clone()));
         let mut state = Self {
-            config: Arc::new(RwLock::new(config.clone())),
+            config: live_config.clone(),
             config_path: Arc::new(config_path.to_path_buf()),
             transport,
             authenticated_peers: Arc::new(DashMap::new()),
@@ -739,7 +743,7 @@ impl ServerState {
             avatar_sync,
             p2p_broker,
             moderation,
-            global_state: Arc::new(RwLock::new(GlobalState::from(&config))),
+            global_state: live_config,
             admin_runtime: Arc::new(admin_runtime),
             statistics: Statistics::new(config.health_include_extended_metrics),
             pending_leaves: Arc::new(Mutex::new(Vec::new())),
@@ -862,24 +866,12 @@ impl ServerState {
             Ordering::Relaxed,
         );
 
-        let previous_globals = self.global_state.read().clone();
-        admin_runtime::refresh_rejoin_population(
-            self,
-            previous_globals.restriction_mode,
-            config.basis_user_restriction_mode,
-        );
-        let mut globals = GlobalState::from(&config);
-        globals.headless_audio_off = previous_globals.headless_audio_off;
-        globals.opus_packet_loss_percent = previous_globals.opus_packet_loss_percent;
-        globals.opus_frame_duration_ms = previous_globals.opus_frame_duration_ms;
-        globals.global_opus_bitrate = previous_globals.global_opus_bitrate;
-        *self.global_state.write() = globals;
+        admin::refresh_rejoin_population(self);
     }
 
     pub async fn refresh_runtime_config_live(&self) {
         self.refresh_runtime_config();
-        broadcast_lock_state(self).await;
-        admin_runtime::broadcast_locomotion_policy(self).await;
+        admin::broadcast_live_policy(self).await;
     }
 
     /// Console-only storage administration. No client protocol exposes these operations.
@@ -2344,7 +2336,7 @@ async fn handle_connection_request(
         }
     };
 
-    if state.global_state.read().disallow_headless
+    if state.config.read().disallow_headless
         && is_headless_platform(&ready.player_meta_data_message.player_platform)
     {
         state
@@ -2903,8 +2895,7 @@ async fn replay_late_join_state(state: &ServerState, peer_id: PeerId) {
             .await
             .unwrap_or_else(|err| warn!("failed to replay PIP state to peer {peer_id}: {err:#}"));
     }
-    send_initial_admin_state_to_peer(state, peer_id).await;
-    if let Err(err) = admin_runtime::send_join_state(state, peer_id).await {
+    if let Err(err) = admin::send_join_state(state, peer_id).await {
         warn!("failed to replay moderation state to peer {peer_id}: {err:#}");
     }
     image_share::offer_peer(state, peer_id);
@@ -3160,7 +3151,7 @@ async fn handle_uplink_avatar_delta(
 
         // Honor lock changes made while looking up the baseline or decoding the pose.
         let channel = if header & channels::DELTA_HEADER_ADDITIONAL_DATA != 0
-            && !state.global_state.read().additional_avatar_data_lock
+            && !state.config.read().additional_avatar_data_lock
         {
             let additional_start = 3 + delta_body_len;
             anyhow::ensure!(
@@ -3329,7 +3320,7 @@ async fn handle_message(
         | channels::PLAYER_AVATAR_MEDIUM_ADDITIONAL_LARGE
         | channels::PLAYER_AVATAR_HIGH_LARGE
         | channels::PLAYER_AVATAR_HIGH_ADDITIONAL_LARGE => {
-            let strip_additional = state.global_state.read().additional_avatar_data_lock
+            let strip_additional = state.config.read().additional_avatar_data_lock
                 && channels::channel_has_additional_data(channel);
             let ingest_channel = if strip_additional {
                 channel - 1
@@ -3423,7 +3414,7 @@ async fn handle_message(
             if admin_runtime::is_text_muted(state, peer) {
                 return Ok(());
             }
-            if state.global_state.read().text_chat_locked
+            if state.config.read().text_chat_locked
                 && !peer_has_permission(
                     state,
                     peer,
@@ -3457,7 +3448,7 @@ async fn handle_message(
                     let avatar = basis_protocol::messages::ClientAvatarChangeMessage::deserialize(
                         &mut reader,
                     )?;
-                    if state.global_state.read().avatars_locked
+                    if state.config.read().avatars_locked
                         && !peer_has_permission(
                             state,
                             peer,
@@ -3637,7 +3628,7 @@ async fn handle_message(
                 .get(&peer)
                 .map(|p| p.metadata.player_uuid.clone())
                 .unwrap_or_default();
-            let removal_locked = state.global_state.read().content_removal_locked;
+            let removal_locked = state.config.read().content_removal_locked;
             if state
                 .resources
                 .unload_resource_if(&request.loaded_net_id, |resource| {
@@ -3910,7 +3901,7 @@ async fn handle_message(
                         return Ok(());
                     }
                     let moderator = has_protection_permission(state, peer);
-                    let locked = state.global_state.read().content_removal_locked;
+                    let locked = state.config.read().content_removal_locked;
                     if let Some(server_message) = state
                         .content_share
                         .remove_authorized(peer, request, moderator, locked)
@@ -3963,13 +3954,17 @@ async fn handle_message(
             }
         }
         channels::ADMIN => {
-            handle_admin_message(state, peer, &payload).await?;
+            Box::pin(admin::handle_admin_message(state, peer, payload)).await?;
         }
         channels::P2P => {
             let peers = state.authenticated_peers.clone();
             let transport = state.transport.clone();
-            let direct_connect_allowed = state.config.read().nat_punch_enabled
-                && (!state.global_state.read().direct_connect_locked
+            let (nat_enabled, direct_connect_locked) = {
+                let config = state.config.read();
+                (config.nat_punch_enabled, config.direct_connect_locked)
+            };
+            let direct_connect_allowed = nat_enabled
+                && (!direct_connect_locked
                     || peer_has_permission(
                         state,
                         peer,
@@ -4017,7 +4012,7 @@ async fn handle_message(
             if admin_runtime::is_voice_muted(state, peer) {
                 return Ok(());
             }
-            if !state.global_state.read().voice_chat_locked
+            if !state.config.read().voice_chat_locked
                 || peer_has_permission(
                     state,
                     peer,
@@ -4033,7 +4028,7 @@ async fn handle_message(
             {
                 return Ok(());
             }
-            if !state.global_state.read().voice_chat_locked
+            if !state.config.read().voice_chat_locked
                 || peer_has_permission(
                     state,
                     peer,
@@ -4302,7 +4297,7 @@ async fn relay_event(state: &ServerState, peer: PeerId, payload: &[u8]) -> Resul
             let Some(&typing) = rest.first() else {
                 return Ok(());
             };
-            if state.global_state.read().text_chat_locked
+            if state.config.read().text_chat_locked
                 && !peer_has_permission(
                     state,
                     peer,
@@ -4759,69 +4754,45 @@ async fn relay_shout_voice_message(state: &ServerState, peer: PeerId, payload: &
 }
 
 fn content_locked(state: &ServerState, content_type: ContentShareType, peer: PeerId) -> bool {
-    let locks = state.global_state.read().clone();
+    use basis_server_permissions::nodes;
+    let (locked, bypass) = {
+        let config = state.config.read();
+        match content_type {
+            ContentShareType::Avatar => (
+                config.avatars_locked,
+                Some(nodes::RESOURCE_LOCK_BYPASS_AVATAR),
+            ),
+            ContentShareType::Prop => (config.props_locked, Some(nodes::RESOURCE_LOCK_BYPASS_PROP)),
+            ContentShareType::World => (
+                config.worlds_locked,
+                Some(nodes::RESOURCE_LOCK_BYPASS_WORLD),
+            ),
+            ContentShareType::Server => (
+                config.servers_locked,
+                Some(nodes::RESOURCE_LOCK_BYPASS_SERVER),
+            ),
+            ContentShareType::Link => (config.external_links_locked, None),
+            ContentShareType::DollyTrack
+            | ContentShareType::Text
+            | ContentShareType::Folder
+            | ContentShareType::Setting => (false, None),
+        }
+    };
     let Some(peer_state) = state.authenticated_peers.get(&peer) else {
         return true;
     };
-    let uuid = &peer_state.metadata.player_uuid;
-    match content_type {
-        ContentShareType::Avatar => {
-            locks.avatars_locked
-                && !state.permissions.has(
-                    uuid,
-                    basis_server_permissions::nodes::RESOURCE_LOCK_BYPASS_AVATAR,
-                )
-        }
-        ContentShareType::Prop => {
-            locks.props_locked
-                && !state.permissions.has(
-                    uuid,
-                    basis_server_permissions::nodes::RESOURCE_LOCK_BYPASS_PROP,
-                )
-        }
-        ContentShareType::World => {
-            locks.worlds_locked
-                && !state.permissions.has(
-                    uuid,
-                    basis_server_permissions::nodes::RESOURCE_LOCK_BYPASS_WORLD,
-                )
-        }
-        ContentShareType::Server => {
-            locks.servers_locked
-                && !state.permissions.has(
-                    uuid,
-                    basis_server_permissions::nodes::RESOURCE_LOCK_BYPASS_SERVER,
-                )
-        }
-        ContentShareType::Link => locks.external_links_locked,
-        ContentShareType::DollyTrack
-        | ContentShareType::Text
-        | ContentShareType::Folder
-        | ContentShareType::Setting => false,
-    }
+    locked
+        && !bypass.is_some_and(|node| {
+            state
+                .permissions
+                .has(&peer_state.metadata.player_uuid, node)
+        })
 }
 
 fn resource_locked(state: &ServerState, resource: &LocalLoadResource, peer: PeerId) -> bool {
-    let locks = state.global_state.read().clone();
-    let Some(peer_state) = state.authenticated_peers.get(&peer) else {
-        return true;
-    };
-    let uuid = &peer_state.metadata.player_uuid;
     match resource.mode {
-        0 => {
-            locks.props_locked
-                && !state.permissions.has(
-                    uuid,
-                    basis_server_permissions::nodes::RESOURCE_LOCK_BYPASS_PROP,
-                )
-        }
-        1 => {
-            locks.worlds_locked
-                && !state.permissions.has(
-                    uuid,
-                    basis_server_permissions::nodes::RESOURCE_LOCK_BYPASS_WORLD,
-                )
-        }
+        0 => content_locked(state, ContentShareType::Prop, peer),
+        1 => content_locked(state, ContentShareType::World, peer),
         _ => true,
     }
 }
@@ -4882,1138 +4853,6 @@ async fn broadcast_spawn_preloaded_locked(state: &ServerState, spawn: SpawnPrelo
         .await;
 }
 
-async fn handle_admin_message(state: &ServerState, peer: PeerId, payload: &[u8]) -> Result<()> {
-    if !state.authenticated_peers.contains_key(&peer) {
-        return Ok(());
-    }
-    let mut reader = NetReader::new(payload);
-    let request = AdminRequest::deserialize(&mut reader)?;
-    if let Some(required_node) = admin_mode_required_permission(request.mode) {
-        let releasing_self = matches!(
-            request.mode,
-            AdminRequestMode::DisableAnnounceMode | AdminRequestMode::DisableShoutMode
-        ) && payload
-            .get(1..3)
-            .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
-            == Some(peer);
-        if !releasing_self && !peer_has_permission(state, peer, required_node) {
-            send_admin_text(state, peer, &format!("No permission: {required_node}")).await?;
-            return Ok(());
-        }
-    }
-    if admin_runtime::handle_request(state, peer, request.mode, &mut reader).await? {
-        return Ok(());
-    }
-    match request.mode {
-        AdminRequestMode::GlobalToggleAvatars => {
-            toggle_simple_lock(state, |s| &mut s.avatars_locked, |c| &mut c.avatars_locked).await;
-        }
-        AdminRequestMode::GlobalToggleProps => {
-            toggle_simple_lock(state, |s| &mut s.props_locked, |c| &mut c.props_locked).await;
-        }
-        AdminRequestMode::GlobalToggleWorlds => {
-            toggle_simple_lock(state, |s| &mut s.worlds_locked, |c| &mut c.worlds_locked).await;
-        }
-        AdminRequestMode::GlobalToggleServers => {
-            toggle_simple_lock(state, |s| &mut s.servers_locked, |c| &mut c.servers_locked).await;
-        }
-        AdminRequestMode::GlobalToggleThirdPerson => {
-            toggle_simple_lock(
-                state,
-                |s| &mut s.third_person_disabled,
-                |c| &mut c.third_person_disabled,
-            )
-            .await;
-        }
-        AdminRequestMode::GlobalToggleAdditionalAvatarDataLock => {
-            let value = {
-                let mut locks = state.global_state.write();
-                locks.additional_avatar_data_lock ^= true;
-                locks.additional_avatar_data_lock
-            };
-            state.config.write().additional_avatar_data_lock = value;
-            broadcast_lock_state(state).await;
-        }
-        AdminRequestMode::SetGlobalCameraPolicy => {
-            let value = reader.get_u8().unwrap_or(0);
-            state.global_state.write().camera_metadata_disallow_mask = value;
-            state.config.write().camera_metadata_disallow_mask = value;
-            broadcast_lock_state(state).await;
-        }
-        AdminRequestMode::GlobalGetCrashReportState => {
-            let value = state.config.read().crash_reporting_enabled;
-            send_admin_payload_to_peer(
-                state,
-                peer,
-                encode_bool_admin_state_payload(AdminRequestMode::GlobalGetCrashReportState, value),
-            )
-            .await?;
-        }
-        AdminRequestMode::SetGlobalCrashReporting => {
-            let value = reader.get_bool().unwrap_or(true);
-            state.config.write().crash_reporting_enabled = value;
-            broadcast_admin_payload(
-                state,
-                encode_bool_admin_state_payload(AdminRequestMode::GlobalGetCrashReportState, value),
-            )
-            .await;
-        }
-        AdminRequestMode::GlobalGetAudioRangeLimits => {
-            let config = state.config.read().clone();
-            send_admin_payload_to_peer(
-                state,
-                peer,
-                encode_f32_pair_admin_state_payload(
-                    AdminRequestMode::GlobalGetAudioRangeLimits,
-                    config.max_microphone_range_meters,
-                    config.max_hearing_range_meters,
-                ),
-            )
-            .await?;
-        }
-        AdminRequestMode::SetGlobalAudioRangeLimits => {
-            let microphone = sanitize_positive_range(reader.get_f32().unwrap_or(25.0), 25.0);
-            let hearing = sanitize_positive_range(reader.get_f32().unwrap_or(25.0), 25.0);
-            {
-                let mut config = state.config.write();
-                config.max_microphone_range_meters = microphone;
-                config.max_hearing_range_meters = hearing;
-            }
-            broadcast_admin_payload(
-                state,
-                encode_f32_pair_admin_state_payload(
-                    AdminRequestMode::GlobalGetAudioRangeLimits,
-                    microphone,
-                    hearing,
-                ),
-            )
-            .await;
-        }
-        AdminRequestMode::GlobalGetAvatarScaleLimits => {
-            let config = state.config.read().clone();
-            send_admin_payload_to_peer(
-                state,
-                peer,
-                encode_f32_pair_admin_state_payload(
-                    AdminRequestMode::GlobalGetAvatarScaleLimits,
-                    config.min_avatar_eye_height_meters,
-                    config.max_avatar_eye_height_meters,
-                ),
-            )
-            .await?;
-        }
-        AdminRequestMode::SetGlobalAvatarScaleLimits => {
-            let (min_meters, max_meters) = sanitize_avatar_scale_limits(
-                reader.get_f32().unwrap_or(0.1),
-                reader.get_f32().unwrap_or(100.0),
-            );
-            {
-                let mut config = state.config.write();
-                config.min_avatar_eye_height_meters = min_meters;
-                config.max_avatar_eye_height_meters = max_meters;
-            }
-            broadcast_admin_payload(
-                state,
-                encode_f32_pair_admin_state_payload(
-                    AdminRequestMode::GlobalGetAvatarScaleLimits,
-                    min_meters,
-                    max_meters,
-                ),
-            )
-            .await;
-        }
-        AdminRequestMode::GlobalGetResourceLimits => {
-            let payload = {
-                let config = state.config.read();
-                encode_resource_limits_payload(&config)
-            };
-            send_admin_payload_to_peer(state, peer, payload).await?;
-        }
-        AdminRequestMode::SetGlobalResourceLimits => {
-            let (max_spheres, leave_timeout, deletion_timer) = {
-                let config = state.config.read();
-                (
-                    reader
-                        .get_i32()
-                        .unwrap_or(config.max_content_spheres_per_player)
-                        .clamp(1, 4096),
-                    reader
-                        .get_i32()
-                        .unwrap_or(config.content_sphere_leave_timeout_seconds)
-                        .clamp(0, 86400),
-                    reader
-                        .get_i32()
-                        .unwrap_or(config.content_sphere_deletion_timer_seconds)
-                        .clamp(0, 86400),
-                )
-            };
-            let payload = {
-                let mut config = state.config.write();
-                config.max_content_spheres_per_player = max_spheres;
-                config.content_sphere_leave_timeout_seconds = leave_timeout;
-                config.content_sphere_deletion_timer_seconds = deletion_timer;
-                encode_resource_limits_payload(&config)
-            };
-            broadcast_admin_payload(state, payload).await;
-        }
-        AdminRequestMode::GlobalGetReductionSettings => {
-            let payload = encode_reduction_settings_payload(&state.config.read());
-            send_admin_payload_to_peer(state, peer, payload).await?;
-        }
-        AdminRequestMode::SetGlobalReductionSettings => {
-            {
-                let mut config = state.config.write();
-                config.bsrsmillisecond_default_interval = reader.get_i32().unwrap_or(50).max(1);
-                config.bsrbase_multiplier = reader.get_i32().unwrap_or(1).max(1);
-                config.bsrsincrease_rate = reader.get_f32().unwrap_or(0.005).max(0.0);
-                config.bsrslowest_send_rate = reader.get_f32().unwrap_or(2.55).max(0.0);
-                config.high_quality_distance = reader.get_f32().unwrap_or(10.0).clamp(0.0, 1000.0);
-                config.medium_quality_distance =
-                    reader.get_f32().unwrap_or(20.0).clamp(0.0, 1000.0);
-                config.low_quality_distance = reader.get_f32().unwrap_or(40.0).clamp(0.0, 1000.0);
-                config.enable_avatar_bundle_compression = reader.get_bool().unwrap_or(true);
-                config.avatar_bundle_min_messages = reader.get_i32().unwrap_or(2).max(1);
-                config.avatar_bundle_min_bytes = reader.get_i32().unwrap_or(0).max(0);
-                config.enable_bsrprofiling = reader.get_bool().unwrap_or(false);
-                config.enable_avatar_bundle_zstd = reader.get_bool().unwrap_or(false);
-                config.avatar_bundle_zstd_delta_bundles = reader.get_bool().unwrap_or(false);
-                config.avatar_bundle_zstd_level =
-                    reader.get_i32().unwrap_or(-2).clamp(-131_072, 22);
-                config.avatar_bundle_zstd_max_shed_tier = reader.get_i32().unwrap_or(0).clamp(0, 2);
-            }
-            state.refresh_runtime_config();
-            let payload = encode_reduction_settings_payload(&state.config.read());
-            broadcast_admin_payload(state, payload).await;
-        }
-        AdminRequestMode::GlobalGetImageBandwidth => {
-            let payload = encode_image_bandwidth_payload(&state.config.read());
-            send_admin_payload_to_peer(state, peer, payload).await?;
-        }
-        AdminRequestMode::SetGlobalImageBandwidth => {
-            {
-                let mut config = state.config.write();
-                config.image_share_egress_megabits_per_second =
-                    reader.get_i32().unwrap_or(200).max(0);
-                config.image_share_download_megabits_per_second =
-                    reader.get_i32().unwrap_or(200).max(0);
-                config.image_share_egress_enforcement_percent =
-                    reader.get_i32().unwrap_or(150).clamp(100, 1000);
-            }
-            let payload = encode_image_bandwidth_payload(&state.config.read());
-            broadcast_admin_payload(state, payload).await;
-        }
-        AdminRequestMode::GlobalGetPeerLimit => {
-            let value = state.config.read().peer_limit;
-            send_admin_payload_to_peer(
-                state,
-                peer,
-                encode_i32_admin_state_payload(AdminRequestMode::GlobalGetPeerLimit, value),
-            )
-            .await?;
-        }
-        AdminRequestMode::SetGlobalPeerLimit => {
-            let value = reader.get_i32().unwrap_or(1).clamp(1, u16::MAX as i32);
-            state.config.write().peer_limit = value;
-            broadcast_admin_payload(
-                state,
-                encode_i32_admin_state_payload(AdminRequestMode::GlobalGetPeerLimit, value),
-            )
-            .await;
-        }
-        AdminRequestMode::GlobalTogglePlayspaceMover => {
-            toggle_simple_lock(
-                state,
-                |s| &mut s.playspace_mover_locked,
-                |c| &mut c.playspace_mover_locked,
-            )
-            .await;
-        }
-        AdminRequestMode::GlobalToggleDirectConnect => {
-            toggle_simple_lock(
-                state,
-                |s| &mut s.direct_connect_locked,
-                |c| &mut c.direct_connect_locked,
-            )
-            .await;
-        }
-        AdminRequestMode::GlobalToggleCilbox => {
-            toggle_simple_lock(state, |s| &mut s.cilbox_locked, |c| &mut c.cilbox_locked).await;
-        }
-        AdminRequestMode::GlobalToggleImages => {
-            toggle_simple_lock(state, |s| &mut s.images_locked, |c| &mut c.images_locked).await;
-        }
-        AdminRequestMode::GlobalToggleEndEffectorIK => {
-            toggle_simple_lock(
-                state,
-                |s| &mut s.end_effector_ik_disabled,
-                |c| &mut c.end_effector_ik_disabled,
-            )
-            .await;
-        }
-        AdminRequestMode::GlobalToggleTextChat => {
-            toggle_simple_lock(
-                state,
-                |s| &mut s.text_chat_locked,
-                |c| &mut c.text_chat_locked,
-            )
-            .await;
-        }
-        AdminRequestMode::GlobalToggleVoiceChat => {
-            toggle_simple_lock(
-                state,
-                |s| &mut s.voice_chat_locked,
-                |c| &mut c.voice_chat_locked,
-            )
-            .await;
-        }
-        AdminRequestMode::GlobalToggleMediaPlayer => {
-            toggle_simple_lock(
-                state,
-                |s| &mut s.media_player_locked,
-                |c| &mut c.media_player_locked,
-            )
-            .await;
-        }
-        AdminRequestMode::GlobalToggleCameraCapture => {
-            toggle_simple_lock(
-                state,
-                |s| &mut s.camera_capture_locked,
-                |c| &mut c.camera_capture_locked,
-            )
-            .await;
-        }
-        AdminRequestMode::GlobalTogglePropGrabbing => {
-            toggle_simple_lock(
-                state,
-                |s| &mut s.prop_grabbing_locked,
-                |c| &mut c.prop_grabbing_locked,
-            )
-            .await;
-        }
-        AdminRequestMode::GlobalToggleSafeDisplayNames => {
-            toggle_simple_lock(
-                state,
-                |s| &mut s.safe_display_names_forced,
-                |c| &mut c.safe_display_names_forced,
-            )
-            .await;
-        }
-        AdminRequestMode::GlobalToggleContentRemoval => {
-            toggle_simple_lock(
-                state,
-                |s| &mut s.content_removal_locked,
-                |c| &mut c.content_removal_locked,
-            )
-            .await;
-        }
-        AdminRequestMode::GlobalToggleExternalLinks => {
-            toggle_simple_lock(
-                state,
-                |s| &mut s.external_links_locked,
-                |c| &mut c.external_links_locked,
-            )
-            .await;
-        }
-        AdminRequestMode::GlobalGetLockState => {
-            send_lock_state_to_peer(state, peer).await?;
-        }
-        AdminRequestMode::GlobalGetHeadlessAudioState => {
-            let headless_audio_off = state.global_state.read().headless_audio_off;
-            send_bool_admin_state(
-                state,
-                peer,
-                AdminRequestMode::GlobalGetHeadlessAudioState,
-                headless_audio_off,
-            )
-            .await?;
-        }
-        AdminRequestMode::SetGlobalHeadlessAudio => {
-            let value = reader.get_bool().unwrap_or(false);
-            state.global_state.write().headless_audio_off = value;
-            broadcast_bool_admin_state(state, AdminRequestMode::GlobalGetHeadlessAudioState, value)
-                .await;
-        }
-        AdminRequestMode::GlobalGetHeadlessDisallowState => {
-            let disallow_headless = state.global_state.read().disallow_headless;
-            send_bool_admin_state(
-                state,
-                peer,
-                AdminRequestMode::GlobalGetHeadlessDisallowState,
-                disallow_headless,
-            )
-            .await?;
-        }
-        AdminRequestMode::SetGlobalHeadlessDisallow => {
-            let value = reader.get_bool().unwrap_or(false);
-            state.global_state.write().disallow_headless = value;
-            state.config.write().disallow_headless = value;
-            broadcast_bool_admin_state(
-                state,
-                AdminRequestMode::GlobalGetHeadlessDisallowState,
-                value,
-            )
-            .await;
-            if value {
-                disconnect_headless_peers(state).await;
-            }
-        }
-        AdminRequestMode::GlobalGetOpusPacketLossState => {
-            let packet_loss = state.global_state.read().opus_packet_loss_percent;
-            send_u8_admin_state(
-                state,
-                peer,
-                AdminRequestMode::GlobalGetOpusPacketLossState,
-                packet_loss,
-            )
-            .await?;
-        }
-        AdminRequestMode::SetGlobalOpusPacketLoss => {
-            let value = reader.get_u8().unwrap_or(10).min(100);
-            state.global_state.write().opus_packet_loss_percent = value;
-            broadcast_u8_admin_state(state, AdminRequestMode::GlobalGetOpusPacketLossState, value)
-                .await;
-        }
-        AdminRequestMode::GlobalGetOpusFrameDurationState => {
-            let frame_duration = state.global_state.read().opus_frame_duration_ms;
-            send_u8_admin_state(
-                state,
-                peer,
-                AdminRequestMode::GlobalGetOpusFrameDurationState,
-                frame_duration,
-            )
-            .await?;
-        }
-        AdminRequestMode::SetGlobalOpusFrameDuration => {
-            let requested = reader.get_u8().unwrap_or(20);
-            let value = if requested == 40 { 40 } else { 20 };
-            state.global_state.write().opus_frame_duration_ms = value;
-            broadcast_u8_admin_state(
-                state,
-                AdminRequestMode::GlobalGetOpusFrameDurationState,
-                value,
-            )
-            .await;
-        }
-        AdminRequestMode::GlobalGetOpusBitrateState => {
-            let value = state.global_state.read().global_opus_bitrate;
-            send_admin_payload_to_peer(
-                state,
-                peer,
-                encode_i32_admin_state_payload(AdminRequestMode::GlobalGetOpusBitrateState, value),
-            )
-            .await?;
-        }
-        AdminRequestMode::SetGlobalOpusBitrate => {
-            let requested = reader.get_i32().unwrap_or(0);
-            let value = if requested <= 0 {
-                0
-            } else {
-                requested.clamp(6_000, 510_000)
-            };
-            state.global_state.write().global_opus_bitrate = value;
-            broadcast_admin_payload(
-                state,
-                encode_i32_admin_state_payload(AdminRequestMode::GlobalGetOpusBitrateState, value),
-            )
-            .await;
-        }
-        AdminRequestMode::SetUserOpusBitrate => {
-            let target = reader.get_u16().unwrap_or(peer);
-            let requested = reader.get_i32().unwrap_or(0).clamp(0, 510_000);
-            let applied = if requested == 0 {
-                0
-            } else {
-                requested.max(6_000)
-            };
-            let mut writer = NetWriter::new();
-            AdminRequest {
-                mode: AdminRequestMode::UserOpusBitrateOverride,
-            }
-            .serialize(&mut writer)?;
-            writer.put_i32(applied);
-            let _ = state
-                .transport
-                .send(
-                    target,
-                    channels::ADMIN,
-                    DeliveryMethod::ReliableOrdered,
-                    writer.as_slice(),
-                )
-                .await;
-        }
-        AdminRequestMode::GetPermissions => {
-            send_permissions_snapshot(state, peer).await?;
-        }
-        AdminRequestMode::SetUserGroup => {
-            if let (Ok(uuid), Ok(group), Ok(add)) =
-                (reader.get_string(), reader.get_string(), reader.get_bool())
-            {
-                if add {
-                    state.permissions.add_user_to_group(&uuid, &group);
-                } else {
-                    state.permissions.remove_user_from_group(&uuid, &group);
-                }
-                send_admin_text(state, peer, "Permission updated").await?;
-            }
-        }
-        AdminRequestMode::SetUserNode => {
-            if let (Ok(uuid), Ok(node), Ok(add)) =
-                (reader.get_string(), reader.get_string(), reader.get_bool())
-            {
-                if add {
-                    state.permissions.add_user_node(&uuid, &node);
-                } else {
-                    state.permissions.remove_user_node(&uuid, &node);
-                }
-                send_admin_text(state, peer, "Permission updated").await?;
-            }
-        }
-        AdminRequestMode::SetGroupNode => {
-            if let (Ok(group), Ok(node), Ok(add)) =
-                (reader.get_string(), reader.get_string(), reader.get_bool())
-            {
-                if add {
-                    state.permissions.add_group_node(&group, &node);
-                } else {
-                    state.permissions.remove_group_node(&group, &node);
-                }
-                send_admin_text(state, peer, "Permission updated").await?;
-            }
-        }
-        AdminRequestMode::CreateGroup => {
-            if let Ok(group) = reader.get_string() {
-                state.permissions.get_or_create_group(&group);
-                send_admin_text(state, peer, "Permission updated").await?;
-            }
-        }
-        AdminRequestMode::DeleteGroup => {
-            if let Ok(group) = reader.get_string() {
-                state.permissions.delete_group(&group);
-                send_admin_text(state, peer, "Permission updated").await?;
-            }
-        }
-        AdminRequestMode::SetGroupParent => {
-            if let (Ok(group), Ok(parent), Ok(add)) =
-                (reader.get_string(), reader.get_string(), reader.get_bool())
-            {
-                if add {
-                    state.permissions.add_group_parent(&group, &parent);
-                } else {
-                    state.permissions.remove_group_parent(&group, &parent);
-                }
-                send_admin_text(state, peer, "Permission updated").await?;
-            }
-        }
-        AdminRequestMode::Message => {
-            let target = reader.get_u16().unwrap_or(peer);
-            let message = reader.get_string().unwrap_or_default();
-            send_admin_text(state, target, &message).await?;
-        }
-        AdminRequestMode::MessageAll => {
-            let message = reader.get_string().unwrap_or_default();
-            let mut writer = NetWriter::new();
-            AdminRequest {
-                mode: AdminRequestMode::MessageAll,
-            }
-            .serialize(&mut writer)?;
-            writer.put_string(&message)?;
-            state
-                .broadcast(
-                    channels::ADMIN,
-                    DeliveryMethod::ReliableOrdered,
-                    writer.as_slice(),
-                    None,
-                )
-                .await;
-        }
-        AdminRequestMode::TeleportAll => {
-            let target = reader.get_u16().unwrap_or(peer);
-            let mut writer = NetWriter::new();
-            request.serialize(&mut writer)?;
-            writer.put_u16(target);
-            state
-                .broadcast(
-                    channels::ADMIN,
-                    DeliveryMethod::ReliableOrdered,
-                    writer.as_slice(),
-                    Some(peer),
-                )
-                .await;
-        }
-        AdminRequestMode::TeleportPlayer => {
-            let target = reader.get_u16().unwrap_or(peer);
-            let mut writer = NetWriter::new();
-            request.serialize(&mut writer)?;
-            writer.put_u16(peer);
-            let _ = state
-                .transport
-                .send(
-                    target,
-                    channels::ADMIN,
-                    DeliveryMethod::ReliableOrdered,
-                    writer.as_slice(),
-                )
-                .await;
-        }
-        AdminRequestMode::SetFullQualityBroadcast => {
-            let target = reader.get_u16().unwrap_or(peer);
-            let enabled = reader.get_bool().unwrap_or(false);
-            state.avatar_sync.set_bypass_reduction(target, enabled);
-            send_admin_text(
-                state,
-                peer,
-                if enabled {
-                    "Full-quality broadcast enabled."
-                } else {
-                    "Full-quality broadcast disabled."
-                },
-            )
-            .await?;
-        }
-        AdminRequestMode::ForceAvatar => {
-            handle_force_avatar(state, peer, &mut reader, false).await?;
-        }
-        AdminRequestMode::ForceAvatarAll => {
-            handle_force_avatar(state, peer, &mut reader, true).await?;
-        }
-        AdminRequestMode::SetLocomotionOverride => {
-            handle_locomotion_override(state, peer, &mut reader, false).await?;
-        }
-        AdminRequestMode::SetLocomotionOverrideAll => {
-            handle_locomotion_override(state, peer, &mut reader, true).await?;
-        }
-        AdminRequestMode::RequestAllLogs => {
-            send_log_bundle(state, peer).await?;
-        }
-        AdminRequestMode::DeleteAllLogs => {
-            delete_all_logs(state, peer).await?;
-        }
-        AdminRequestMode::SetServerName => {
-            state.config.write().server_name = reader.get_string()?;
-        }
-        AdminRequestMode::SetServerMotd => {
-            state.config.write().server_motd = reader.get_string()?;
-        }
-        AdminRequestMode::AddAllowlist => {
-            if let Ok(uuid) = reader.get_string() {
-                let moderation = state.moderation.clone();
-                admin_runtime::run_moderation_persistence(move || moderation.add_whitelist(uuid))
-                    .await?;
-            }
-        }
-        AdminRequestMode::RemoveAllowlist => {
-            if let Ok(uuid) = reader.get_string() {
-                let moderation = state.moderation.clone();
-                admin_runtime::run_moderation_persistence(move || {
-                    moderation.remove_whitelist(&uuid)
-                })
-                .await?;
-            }
-        }
-        _ => {
-            warn!("admin mode {:?} is not accepted from clients", request.mode);
-        }
-    }
-    if admin_mode_persists_config(request.mode) && state.config.read().has_file_support {
-        state.config.read().save(&state.config_path)?;
-    }
-    Ok(())
-}
-
-async fn handle_force_avatar(
-    state: &ServerState,
-    moderator: PeerId,
-    reader: &mut NetReader<'_>,
-    all: bool,
-) -> Result<()> {
-    let target = if all { None } else { Some(reader.get_u16()?) };
-    let url = reader.get_string()?;
-    let password = reader.get_string()?;
-    let embedded_source = reader.get_u8()?;
-    if url.is_empty() {
-        send_admin_text(state, moderator, "Avatar url invalid").await?;
-        return Ok(());
-    }
-
-    let mut writer = NetWriter::new();
-    AdminRequest {
-        mode: AdminRequestMode::ForceAvatarApply,
-    }
-    .serialize(&mut writer)?;
-    writer.put_u16(moderator);
-    writer.put_string(&url)?;
-    writer.put_string(&password)?;
-    writer.put_u8(embedded_source);
-    let payload = writer.into_vec();
-
-    if let Some(target) = target {
-        if !state.authenticated_peers.contains_key(&target) {
-            send_admin_text(state, moderator, "Player not found").await?;
-            return Ok(());
-        }
-        if has_protection_permission(state, target) {
-            send_admin_text(state, moderator, "Target is protected").await?;
-            return Ok(());
-        }
-        send_admin_payload_to_peer(state, target, payload).await?;
-        send_admin_text(state, moderator, "Avatar forced on player.").await?;
-        return Ok(());
-    }
-
-    let targets = state
-        .authenticated_peers
-        .iter()
-        .map(|entry| *entry.key())
-        .filter(|target| *target != moderator && !has_protection_permission(state, *target))
-        .collect::<Vec<_>>();
-    for target in targets {
-        send_admin_payload_to_peer(state, target, payload.clone()).await?;
-    }
-    send_admin_text(state, moderator, "Avatar forced on eligible players.").await?;
-    Ok(())
-}
-
-async fn handle_locomotion_override(
-    state: &ServerState,
-    moderator: PeerId,
-    reader: &mut NetReader<'_>,
-    all: bool,
-) -> Result<()> {
-    let target = if all { None } else { Some(reader.get_u16()?) };
-    let fields = reader.get_u8()?;
-    let jump_height = reader.get_f32()?;
-    let walk_speed = reader.get_f32()?;
-    let run_speed = reader.get_f32()?;
-    let gravity = reader.get_f32()?;
-    let movement_mode = reader.get_u8()?;
-
-    let mut writer = NetWriter::new();
-    AdminRequest {
-        mode: AdminRequestMode::LocomotionOverrideApply,
-    }
-    .serialize(&mut writer)?;
-    writer.put_u16(moderator);
-    writer.put_u8(fields);
-    writer.put_f32(jump_height);
-    writer.put_f32(walk_speed);
-    writer.put_f32(run_speed);
-    writer.put_f32(gravity);
-    writer.put_u8(movement_mode);
-    let payload = writer.into_vec();
-
-    if let Some(target) = target {
-        if !state.authenticated_peers.contains_key(&target) {
-            send_admin_text(state, moderator, "Player not found").await?;
-            return Ok(());
-        }
-        if target != moderator && has_protection_permission(state, target) {
-            send_admin_text(state, moderator, "Target is protected").await?;
-            return Ok(());
-        }
-        send_admin_payload_to_peer(state, target, payload).await?;
-        send_admin_text(state, moderator, "Locomotion override updated.").await?;
-        return Ok(());
-    }
-
-    let targets = state
-        .authenticated_peers
-        .iter()
-        .map(|entry| *entry.key())
-        .filter(|target| *target != moderator && !has_protection_permission(state, *target))
-        .collect::<Vec<_>>();
-    for target in targets {
-        send_admin_payload_to_peer(state, target, payload.clone()).await?;
-    }
-    send_admin_text(
-        state,
-        moderator,
-        "Locomotion override updated for eligible players.",
-    )
-    .await?;
-    Ok(())
-}
-
-const LOG_BUNDLE_CHUNK_SIZE: usize = 32 * 1024;
-const LOG_BUNDLE_MAX_RAW_BYTES: usize = 256 * 1024 * 1024;
-
-struct PreparedLogBundle {
-    payload: Vec<u8>,
-    raw_len: usize,
-    file_count: usize,
-    compressed: bool,
-}
-
-async fn send_log_bundle(state: &ServerState, peer: PeerId) -> Result<()> {
-    if !state.config.read().has_file_support {
-        send_admin_text(
-            state,
-            peer,
-            "File support is disabled on this server; there are no logs to pull.",
-        )
-        .await?;
-        return Ok(());
-    }
-
-    let base_dir = state
-        .config_path
-        .parent()
-        .and_then(Path::parent)
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    let prepared = tokio::task::spawn_blocking(move || build_log_bundle(&base_dir))
-        .await
-        .context("joining log bundle worker")??;
-    let Some(prepared) = prepared else {
-        send_admin_text(state, peer, "No log files were found to send.").await?;
-        return Ok(());
-    };
-
-    let server_name = sanitize_log_bundle_name(&state.config.read().server_name);
-    let total_chunks = prepared.payload.len().div_ceil(LOG_BUNDLE_CHUNK_SIZE);
-    let mut begin = NetWriter::new();
-    AdminRequest {
-        mode: AdminRequestMode::LogBundleBegin,
-    }
-    .serialize(&mut begin)?;
-    begin.put_string(&server_name)?;
-    begin.put_string("logs")?;
-    begin.put_bool(prepared.compressed);
-    begin.put_i32(prepared.payload.len() as i32);
-    begin.put_i32(prepared.raw_len as i32);
-    begin.put_i32(total_chunks as i32);
-    send_admin_payload_to_peer(state, peer, begin.into_vec()).await?;
-
-    for (index, chunk) in prepared.payload.chunks(LOG_BUNDLE_CHUNK_SIZE).enumerate() {
-        let mut writer = NetWriter::new();
-        AdminRequest {
-            mode: AdminRequestMode::LogBundleChunk,
-        }
-        .serialize(&mut writer)?;
-        writer.put_i32(index as i32);
-        writer.put_bytes_with_length(chunk)?;
-        send_admin_payload_to_peer(state, peer, writer.into_vec()).await?;
-    }
-
-    let mut end = NetWriter::new();
-    AdminRequest {
-        mode: AdminRequestMode::LogBundleEnd,
-    }
-    .serialize(&mut end)?;
-    end.put_bool(true);
-    end.put_string(&format!(
-        "Sent {} log file(s), {} KB compressed.",
-        prepared.file_count,
-        prepared.payload.len() / 1024
-    ))?;
-    send_admin_payload_to_peer(state, peer, end.into_vec()).await?;
-    Ok(())
-}
-
-fn build_log_bundle(base_dir: &Path) -> Result<Option<PreparedLogBundle>> {
-    let mut raw = vec![0u8; 4];
-    let mut file_count = 0usize;
-    append_log_directory(
-        &mut raw,
-        &mut file_count,
-        &base_dir.join(ServerConfig::LOGS_FOLDER_NAME),
-        "logs",
-    )?;
-    append_log_directory(
-        &mut raw,
-        &mut file_count,
-        &base_dir.join("CrashReports"),
-        "CrashReports",
-    )?;
-    if file_count == 0 {
-        return Ok(None);
-    }
-    anyhow::ensure!(
-        raw.len() <= LOG_BUNDLE_MAX_RAW_BYTES,
-        "log bundle exceeds {} bytes",
-        LOG_BUNDLE_MAX_RAW_BYTES
-    );
-    raw[..4].copy_from_slice(&(file_count as i32).to_le_bytes());
-    let raw_len = raw.len();
-    let compressed = lz4_flex::block::compress(&raw);
-    let (payload, is_compressed) = if compressed.len() < raw.len() {
-        (compressed, true)
-    } else {
-        (raw, false)
-    };
-    Ok(Some(PreparedLogBundle {
-        payload,
-        raw_len,
-        file_count,
-        compressed: is_compressed,
-    }))
-}
-
-fn append_log_directory(
-    raw: &mut Vec<u8>,
-    file_count: &mut usize,
-    root: &Path,
-    prefix: &str,
-) -> Result<()> {
-    if !root.is_dir() {
-        return Ok(());
-    }
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
-            let entry = entry?;
-            let path = entry.path();
-            let file_type = entry.file_type()?;
-            if file_type.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if !file_type.is_file() {
-                continue;
-            }
-            let relative = path.strip_prefix(root).unwrap_or(&path);
-            let relative = relative
-                .components()
-                .map(|part| part.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            let entry_name = format!("{prefix}/{relative}");
-            let bytes = match fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    warn!("skipping log file {}: {err}", path.display());
-                    continue;
-                }
-            };
-            let projected = raw
-                .len()
-                .saturating_add(entry_name.len())
-                .saturating_add(bytes.len())
-                .saturating_add(16);
-            anyhow::ensure!(
-                projected <= LOG_BUNDLE_MAX_RAW_BYTES,
-                "log bundle exceeds {} bytes",
-                LOG_BUNDLE_MAX_RAW_BYTES
-            );
-            write_binary_writer_string(raw, &entry_name);
-            raw.extend_from_slice(&(bytes.len() as i32).to_le_bytes());
-            raw.extend_from_slice(&bytes);
-            *file_count += 1;
-        }
-    }
-    Ok(())
-}
-
-fn write_binary_writer_string(out: &mut Vec<u8>, value: &str) {
-    let bytes = value.as_bytes();
-    let mut length = bytes.len() as u32;
-    while length >= 0x80 {
-        out.push((length as u8) | 0x80);
-        length >>= 7;
-    }
-    out.push(length as u8);
-    out.extend_from_slice(bytes);
-}
-
-fn sanitize_log_bundle_name(value: &str) -> String {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return "server".to_string();
-    }
-    let mut safe = String::with_capacity(trimmed.len());
-    for ch in trimmed.chars() {
-        if matches!(
-            ch,
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | ' '
-        ) || ch.is_control()
-        {
-            safe.push('_');
-        } else {
-            safe.push(ch);
-        }
-    }
-    if safe.is_empty() {
-        "server".to_string()
-    } else {
-        safe
-    }
-}
-
-async fn delete_all_logs(state: &ServerState, peer: PeerId) -> Result<()> {
-    if !state.config.read().has_file_support {
-        send_admin_text(
-            state,
-            peer,
-            "File support is disabled on this server; there are no logs to delete.",
-        )
-        .await?;
-        return Ok(());
-    }
-    let base_dir = state
-        .config_path
-        .parent()
-        .and_then(Path::parent)
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    let deleted = tokio::task::spawn_blocking(move || -> Result<usize> {
-        let mut deleted = 0usize;
-        deleted += delete_directory_files(&base_dir.join(ServerConfig::LOGS_FOLDER_NAME))?;
-        deleted += delete_directory_files(&base_dir.join("CrashReports"))?;
-        Ok(deleted)
-    })
-    .await
-    .context("joining log deletion worker")??;
-    state.error_report_hashes.clear();
-    send_admin_text(
-        state,
-        peer,
-        &format!("Deleted {deleted} log/crash file(s) from logs/ and CrashReports/."),
-    )
-    .await?;
-    Ok(())
-}
-
-fn delete_directory_files(root: &Path) -> Result<usize> {
-    if !root.is_dir() {
-        return Ok(0);
-    }
-    let mut deleted = 0usize;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
-            let entry = entry?;
-            let path = entry.path();
-            let file_type = entry.file_type()?;
-            if file_type.is_dir() {
-                stack.push(path);
-            } else if file_type.is_file() {
-                match fs::remove_file(&path) {
-                    Ok(()) => deleted += 1,
-                    Err(err) => warn!("could not delete log file {}: {err}", path.display()),
-                }
-            }
-        }
-    }
-    Ok(deleted)
-}
-
-async fn send_lock_state_to_peer(state: &ServerState, peer_id: PeerId) -> Result<()> {
-    let locks = state.global_state.read().clone();
-    let mut writer = NetWriter::new();
-    AdminRequest {
-        mode: AdminRequestMode::GlobalGetLockState,
-    }
-    .serialize(&mut writer)?;
-    write_lock_state_fields(&mut writer, &locks);
-    state
-        .transport
-        .send(
-            peer_id,
-            channels::ADMIN,
-            DeliveryMethod::ReliableOrdered,
-            writer.as_slice(),
-        )
-        .await?;
-    Ok(())
-}
-
-async fn send_initial_admin_state_to_peer(state: &ServerState, peer_id: PeerId) {
-    let globals = state.global_state.read().clone();
-    let config = state.config.read().clone();
-    let payloads = [
-        encode_lock_state_payload(&globals),
-        encode_bool_admin_state_payload(
-            AdminRequestMode::GlobalGetHeadlessAudioState,
-            globals.headless_audio_off,
-        ),
-        encode_bool_admin_state_payload(
-            AdminRequestMode::GlobalGetHeadlessDisallowState,
-            globals.disallow_headless,
-        ),
-        encode_u8_admin_state_payload(
-            AdminRequestMode::GlobalGetOpusPacketLossState,
-            globals.opus_packet_loss_percent,
-        ),
-        encode_u8_admin_state_payload(
-            AdminRequestMode::GlobalGetOpusFrameDurationState,
-            globals.opus_frame_duration_ms,
-        ),
-        encode_user_opus_bitrate_override_payload(0),
-        encode_i32_admin_state_payload(
-            AdminRequestMode::GlobalGetOpusBitrateState,
-            globals.global_opus_bitrate,
-        ),
-        encode_bool_admin_state_payload(
-            AdminRequestMode::GlobalGetCrashReportState,
-            config.crash_reporting_enabled,
-        ),
-        encode_f32_pair_admin_state_payload(
-            AdminRequestMode::GlobalGetAudioRangeLimits,
-            config.max_microphone_range_meters,
-            config.max_hearing_range_meters,
-        ),
-        encode_f32_pair_admin_state_payload(
-            AdminRequestMode::GlobalGetAvatarScaleLimits,
-            config.min_avatar_eye_height_meters,
-            config.max_avatar_eye_height_meters,
-        ),
-        encode_resource_limits_payload(&config),
-        encode_reduction_settings_payload(&config),
-        encode_image_bandwidth_payload(&config),
-        encode_i32_admin_state_payload(AdminRequestMode::GlobalGetPeerLimit, config.peer_limit),
-    ];
-    let messages =
-        payloads.map(|payload| (channels::ADMIN, DeliveryMethod::ReliableOrdered, payload));
-    if let Err(err) = state.transport.send_many(peer_id, &messages).await {
-        warn!("failed to send initial admin state to peer {peer_id}: {err:#}");
-    }
-}
-
-fn encode_lock_state_payload(locks: &GlobalState) -> Vec<u8> {
-    let mut writer = NetWriter::new();
-    writer.put_u8(AdminRequestMode::GlobalGetLockState as u8);
-    write_lock_state_fields(&mut writer, locks);
-    writer.into_vec()
-}
-
-fn write_lock_state_fields(writer: &mut NetWriter, locks: &GlobalState) {
-    writer.put_bool(locks.avatars_locked);
-    writer.put_bool(locks.props_locked);
-    writer.put_bool(locks.worlds_locked);
-    writer.put_bool(locks.servers_locked);
-    writer.put_bool(locks.third_person_disabled);
-    writer.put_bool(locks.additional_avatar_data_lock);
-    writer.put_u8(locks.camera_metadata_disallow_mask);
-    writer.put_u8(locks.restriction_mode);
-    writer.put_bool(locks.playspace_mover_locked);
-    writer.put_bool(locks.direct_connect_locked);
-    writer.put_bool(locks.cilbox_locked);
-    writer.put_bool(locks.images_locked);
-    writer.put_bool(locks.end_effector_ik_disabled);
-    writer.put_bool(locks.text_chat_locked);
-    writer.put_bool(locks.voice_chat_locked);
-    writer.put_bool(locks.media_player_locked);
-    writer.put_bool(locks.camera_capture_locked);
-    writer.put_bool(locks.prop_grabbing_locked);
-    writer.put_bool(locks.safe_display_names_forced);
-    writer.put_bool(locks.gifs_locked);
-    writer.put_bool(locks.content_removal_locked);
-    writer.put_bool(locks.external_links_locked);
-}
-
-fn encode_bool_admin_state_payload(mode: AdminRequestMode, value: bool) -> Vec<u8> {
-    let mut writer = NetWriter::new();
-    writer.put_u8(mode as u8);
-    writer.put_bool(value);
-    writer.into_vec()
-}
-
-fn encode_u8_admin_state_payload(mode: AdminRequestMode, value: u8) -> Vec<u8> {
-    let mut writer = NetWriter::new();
-    writer.put_u8(mode as u8);
-    writer.put_u8(value);
-    writer.into_vec()
-}
-
 /// Dispatch a storage request after the caller validates the backend and owner permissions.
 async fn execute_player_storage(
     state: &ServerState,
@@ -6071,426 +4910,11 @@ fn spawn_content_expiry_loop(state: ServerState) -> tokio::task::JoinHandle<()> 
     })
 }
 
-fn encode_resource_limits_payload(config: &ServerConfig) -> Vec<u8> {
-    let mut writer = NetWriter::new();
-    writer.put_u8(AdminRequestMode::GlobalGetResourceLimits as u8);
-    writer.put_i32(config.max_content_spheres_per_player);
-    writer.put_i32(config.content_sphere_leave_timeout_seconds);
-    writer.put_i32(config.content_sphere_deletion_timer_seconds);
-    writer.into_vec()
-}
-
-fn encode_i32_admin_state_payload(mode: AdminRequestMode, value: i32) -> Vec<u8> {
-    let mut writer = NetWriter::new();
-    writer.put_u8(mode as u8);
-    writer.put_i32(value);
-    writer.into_vec()
-}
-
-fn encode_f32_pair_admin_state_payload(mode: AdminRequestMode, first: f32, second: f32) -> Vec<u8> {
-    let mut writer = NetWriter::new();
-    writer.put_u8(mode as u8);
-    writer.put_f32(first);
-    writer.put_f32(second);
-    writer.into_vec()
-}
-
-fn encode_reduction_settings_payload(config: &ServerConfig) -> Vec<u8> {
-    let mut writer = NetWriter::new();
-    writer.put_u8(AdminRequestMode::GlobalGetReductionSettings as u8);
-    writer.put_i32(config.bsrsmillisecond_default_interval);
-    writer.put_i32(config.bsrbase_multiplier);
-    writer.put_f32(config.bsrsincrease_rate);
-    writer.put_f32(config.bsrslowest_send_rate);
-    writer.put_f32(config.high_quality_distance);
-    writer.put_f32(config.medium_quality_distance);
-    writer.put_f32(config.low_quality_distance);
-    writer.put_bool(config.enable_avatar_bundle_compression);
-    writer.put_i32(config.avatar_bundle_min_messages);
-    writer.put_i32(config.avatar_bundle_min_bytes);
-    writer.put_bool(config.enable_bsrprofiling);
-    writer.put_bool(config.enable_avatar_bundle_zstd);
-    writer.put_bool(config.avatar_bundle_zstd_delta_bundles);
-    writer.put_i32(config.avatar_bundle_zstd_level);
-    writer.put_i32(config.avatar_bundle_zstd_max_shed_tier);
-    writer.into_vec()
-}
-
-fn encode_image_bandwidth_payload(config: &ServerConfig) -> Vec<u8> {
-    let mut writer = NetWriter::new();
-    writer.put_u8(AdminRequestMode::GlobalGetImageBandwidth as u8);
-    writer.put_i32(config.image_share_egress_megabits_per_second);
-    writer.put_i32(config.image_share_download_megabits_per_second);
-    writer.put_i32(config.image_share_egress_enforcement_percent);
-    writer.into_vec()
-}
-
-fn encode_user_opus_bitrate_override_payload(value: i32) -> Vec<u8> {
-    let mut writer = NetWriter::new();
-    writer.put_u8(AdminRequestMode::UserOpusBitrateOverride as u8);
-    writer.put_i32(value);
-    writer.into_vec()
-}
-
-async fn send_admin_payload_to_peer(
-    state: &ServerState,
-    peer_id: PeerId,
-    payload: Vec<u8>,
-) -> Result<()> {
-    state
-        .transport
-        .send(
-            peer_id,
-            channels::ADMIN,
-            DeliveryMethod::ReliableOrdered,
-            &payload,
-        )
-        .await?;
-    Ok(())
-}
-
-async fn broadcast_admin_payload(state: &ServerState, payload: Vec<u8>) {
-    state
-        .broadcast(
-            channels::ADMIN,
-            DeliveryMethod::ReliableOrdered,
-            &payload,
-            None,
-        )
-        .await;
-}
-
-fn sanitize_positive_range(value: f32, fallback: f32) -> f32 {
-    if value.is_finite() && value > 0.0 {
-        value
-    } else {
-        fallback
-    }
-}
-
-fn sanitize_avatar_scale_limits(min_meters: f32, max_meters: f32) -> (f32, f32) {
-    let mut min_meters = sanitize_positive_range(min_meters, 0.1).max(0.01);
-    let mut max_meters = sanitize_positive_range(max_meters, 100.0).min(1000.0);
-    min_meters = min_meters.min(1000.0);
-    if max_meters < min_meters {
-        max_meters = min_meters;
-    }
-    (min_meters, max_meters)
-}
-
-async fn send_admin_text(state: &ServerState, peer_id: PeerId, message: &str) -> Result<()> {
-    if message.is_empty() {
-        return Ok(());
-    }
-    let mut writer = NetWriter::new();
-    AdminRequest {
-        mode: AdminRequestMode::Message,
-    }
-    .serialize(&mut writer)?;
-    writer.put_string(message)?;
-    state
-        .transport
-        .send(
-            peer_id,
-            channels::ADMIN,
-            DeliveryMethod::ReliableOrdered,
-            writer.as_slice(),
-        )
-        .await?;
-    Ok(())
-}
-
-async fn send_permissions_snapshot(state: &ServerState, peer_id: PeerId) -> Result<()> {
-    let snapshot = state.permissions.snapshot();
-    let mut writer = NetWriter::new();
-    AdminRequest {
-        mode: AdminRequestMode::GetPermissions,
-    }
-    .serialize(&mut writer)?;
-    writer.put_i32(snapshot.groups.len() as i32);
-    for group in snapshot.groups.values() {
-        writer.put_string(&group.name)?;
-        writer.put_i32(group.nodes.len() as i32);
-        for node in &group.nodes {
-            writer.put_string(node)?;
-        }
-        writer.put_i32(group.parents.len() as i32);
-        for parent in &group.parents {
-            writer.put_string(parent)?;
-        }
-    }
-    writer.put_i32(snapshot.users.len() as i32);
-    for user in snapshot.users.values() {
-        writer.put_string(&user.uuid)?;
-        writer.put_i32(user.groups.len() as i32);
-        for group in &user.groups {
-            writer.put_string(group)?;
-        }
-        writer.put_i32(user.nodes.len() as i32);
-        for node in &user.nodes {
-            writer.put_string(node)?;
-        }
-    }
-    state
-        .transport
-        .send(
-            peer_id,
-            channels::ADMIN,
-            DeliveryMethod::ReliableOrdered,
-            writer.as_slice(),
-        )
-        .await?;
-    Ok(())
-}
-
-async fn send_bool_admin_state(
-    state: &ServerState,
-    peer_id: PeerId,
-    mode: AdminRequestMode,
-    value: bool,
-) -> Result<()> {
-    let mut writer = NetWriter::new();
-    AdminRequest { mode }.serialize(&mut writer)?;
-    writer.put_bool(value);
-    state
-        .transport
-        .send(
-            peer_id,
-            channels::ADMIN,
-            DeliveryMethod::ReliableOrdered,
-            writer.as_slice(),
-        )
-        .await?;
-    Ok(())
-}
-
-async fn broadcast_bool_admin_state(state: &ServerState, mode: AdminRequestMode, value: bool) {
-    let mut writer = NetWriter::new();
-    writer.put_u8(mode as u8);
-    writer.put_bool(value);
-    state
-        .broadcast(
-            channels::ADMIN,
-            DeliveryMethod::ReliableOrdered,
-            writer.as_slice(),
-            None,
-        )
-        .await;
-}
-
-async fn send_u8_admin_state(
-    state: &ServerState,
-    peer_id: PeerId,
-    mode: AdminRequestMode,
-    value: u8,
-) -> Result<()> {
-    let mut writer = NetWriter::new();
-    AdminRequest { mode }.serialize(&mut writer)?;
-    writer.put_u8(value);
-    state
-        .transport
-        .send(
-            peer_id,
-            channels::ADMIN,
-            DeliveryMethod::ReliableOrdered,
-            writer.as_slice(),
-        )
-        .await?;
-    Ok(())
-}
-
-async fn broadcast_u8_admin_state(state: &ServerState, mode: AdminRequestMode, value: u8) {
-    let mut writer = NetWriter::new();
-    writer.put_u8(mode as u8);
-    writer.put_u8(value);
-    state
-        .broadcast(
-            channels::ADMIN,
-            DeliveryMethod::ReliableOrdered,
-            writer.as_slice(),
-            None,
-        )
-        .await;
-}
-
-async fn disconnect_headless_peers(state: &ServerState) {
-    let peers = state
-        .authenticated_peers
-        .iter()
-        .filter_map(|peer| {
-            let platform = &peer.metadata.player_platform;
-            (is_headless_platform(platform))
-                .then(|| peer.session.clone())
-                .flatten()
-        })
-        .collect::<Vec<_>>();
-    for session in peers {
-        if let Err(error) =
-            request_disconnect(state, &session, "Headless client disallowed by server.").await
-        {
-            warn!(
-                peer = session.peer_id(),
-                "failed to disconnect headless peer: {error:#}"
-            );
-        }
-    }
-}
-
 fn is_headless_platform(platform: &str) -> bool {
     matches!(
         platform.to_ascii_lowercase().as_str(),
         "headless" | "windowsserver" | "linuxserver" | "osxserver"
     )
-}
-
-fn admin_mode_persists_config(mode: AdminRequestMode) -> bool {
-    matches!(
-        mode,
-        AdminRequestMode::GlobalToggleAvatars
-            | AdminRequestMode::GlobalToggleProps
-            | AdminRequestMode::GlobalToggleWorlds
-            | AdminRequestMode::GlobalToggleServers
-            | AdminRequestMode::GlobalToggleThirdPerson
-            | AdminRequestMode::GlobalToggleAdditionalAvatarDataLock
-            | AdminRequestMode::SetGlobalCameraPolicy
-            | AdminRequestMode::SetGlobalCrashReporting
-            | AdminRequestMode::SetGlobalAudioRangeLimits
-            | AdminRequestMode::GlobalTogglePlayspaceMover
-            | AdminRequestMode::GlobalToggleDirectConnect
-            | AdminRequestMode::SetGlobalHeadlessDisallow
-            | AdminRequestMode::GlobalToggleCilbox
-            | AdminRequestMode::GlobalToggleImages
-            | AdminRequestMode::SetGlobalAvatarScaleLimits
-            | AdminRequestMode::SetGlobalResourceLimits
-            | AdminRequestMode::SetGlobalReductionSettings
-            | AdminRequestMode::SetGlobalImageBandwidth
-            | AdminRequestMode::GlobalToggleEndEffectorIK
-            | AdminRequestMode::GlobalToggleTextChat
-            | AdminRequestMode::GlobalToggleVoiceChat
-            | AdminRequestMode::GlobalToggleMediaPlayer
-            | AdminRequestMode::GlobalToggleCameraCapture
-            | AdminRequestMode::GlobalTogglePropGrabbing
-            | AdminRequestMode::GlobalToggleSafeDisplayNames
-            | AdminRequestMode::GlobalToggleContentRemoval
-            | AdminRequestMode::GlobalToggleExternalLinks
-            | AdminRequestMode::SetServerName
-            | AdminRequestMode::SetServerMotd
-            | AdminRequestMode::SetAllowlistMode
-            | AdminRequestMode::SetGlobalPeerLimit
-    )
-}
-
-fn admin_mode_required_permission(mode: AdminRequestMode) -> Option<&'static str> {
-    use basis_server_permissions::nodes;
-    Some(match mode {
-        AdminRequestMode::Ban => nodes::MODERATION_BAN,
-        AdminRequestMode::GetPermissions => nodes::PERMISSIONS_VIEW,
-        AdminRequestMode::SetVoiceMute
-        | AdminRequestMode::SetTextMute
-        | AdminRequestMode::GetMuteState => nodes::MODERATION_MUTE,
-        AdminRequestMode::RenamePlayer => nodes::MODERATION_RENAME,
-        AdminRequestMode::Kick => nodes::MODERATION_KICK,
-        AdminRequestMode::IpAndBan => nodes::MODERATION_IP_BAN,
-        AdminRequestMode::UnBan => nodes::MODERATION_UNBAN,
-        AdminRequestMode::UnBanIP => nodes::MODERATION_UNBAN_IP,
-        AdminRequestMode::Message => nodes::MODERATION_MESSAGE,
-        AdminRequestMode::MessageAll => nodes::MODERATION_MESSAGE_ALL,
-        AdminRequestMode::TeleportAll | AdminRequestMode::TeleportPlayer => {
-            nodes::MODERATION_TELEPORT
-        }
-        AdminRequestMode::EnableAnnounceMode
-        | AdminRequestMode::DisableAnnounceMode
-        | AdminRequestMode::EnableShoutMode
-        | AdminRequestMode::DisableShoutMode => nodes::MODERATION_ANNOUNCE,
-        AdminRequestMode::SetFullQualityBroadcast => nodes::MODERATION_FULL_QUALITY_BROADCAST,
-        AdminRequestMode::ForceAvatar | AdminRequestMode::ForceAvatarAll => {
-            nodes::MODERATION_FORCE_AVATAR
-        }
-        AdminRequestMode::SetLocomotionOverride | AdminRequestMode::SetLocomotionOverrideAll => {
-            nodes::MODERATION_LOCOMOTION
-        }
-        AdminRequestMode::GlobalToggleAvatars
-        | AdminRequestMode::GlobalToggleGifs
-        | AdminRequestMode::SetGlobalLocomotionPolicy
-        | AdminRequestMode::GlobalToggleProps
-        | AdminRequestMode::GlobalToggleWorlds
-        | AdminRequestMode::GlobalToggleServers
-        | AdminRequestMode::GlobalToggleThirdPerson
-        | AdminRequestMode::GlobalToggleAdditionalAvatarDataLock
-        | AdminRequestMode::SetGlobalCameraPolicy
-        | AdminRequestMode::SetGlobalCrashReporting
-        | AdminRequestMode::SetGlobalAudioRangeLimits
-        | AdminRequestMode::GlobalTogglePlayspaceMover
-        | AdminRequestMode::GlobalToggleDirectConnect
-        | AdminRequestMode::SetGlobalHeadlessDisallow
-        | AdminRequestMode::SetGlobalOpusPacketLoss
-        | AdminRequestMode::GlobalToggleCilbox
-        | AdminRequestMode::GlobalToggleImages
-        | AdminRequestMode::SetGlobalAvatarScaleLimits
-        | AdminRequestMode::SetGlobalResourceLimits
-        | AdminRequestMode::SetGlobalReductionSettings
-        | AdminRequestMode::SetGlobalImageBandwidth
-        | AdminRequestMode::GlobalToggleEndEffectorIK
-        | AdminRequestMode::GlobalToggleTextChat
-        | AdminRequestMode::GlobalToggleVoiceChat
-        | AdminRequestMode::GlobalToggleMediaPlayer
-        | AdminRequestMode::GlobalToggleCameraCapture
-        | AdminRequestMode::GlobalTogglePropGrabbing
-        | AdminRequestMode::GlobalToggleSafeDisplayNames
-        | AdminRequestMode::GlobalToggleContentRemoval
-        | AdminRequestMode::GlobalToggleExternalLinks => nodes::MODERATION_GLOBAL_LOCK,
-        AdminRequestMode::SetGlobalHeadlessAudio => nodes::MODERATION_HEADLESS_AUDIO,
-        AdminRequestMode::SetUserOpusBitrate
-        | AdminRequestMode::SetGlobalOpusFrameDuration
-        | AdminRequestMode::SetGlobalOpusBitrate => nodes::MODERATION_OPUS_BITRATE,
-        AdminRequestMode::SetUserGroup
-        | AdminRequestMode::SetUserNode
-        | AdminRequestMode::SetGroupNode
-        | AdminRequestMode::CreateGroup
-        | AdminRequestMode::DeleteGroup
-        | AdminRequestMode::SetGroupParent => nodes::PERMISSIONS_EDIT,
-        AdminRequestMode::SetServerName
-        | AdminRequestMode::SetServerMotd
-        | AdminRequestMode::SetAllowlistMode
-        | AdminRequestMode::SetGlobalPeerLimit
-        | AdminRequestMode::AddDefaultLibraryItem
-        | AdminRequestMode::RemoveDefaultLibraryItem => nodes::CONFIGURATION_EDITOR,
-        AdminRequestMode::AddAllowlist | AdminRequestMode::RemoveAllowlist => {
-            nodes::MODERATION_WHITELIST
-        }
-        AdminRequestMode::RequestAllLogs | AdminRequestMode::DeleteAllLogs => nodes::ADMIN_LOGS,
-        _ => return None,
-    })
-}
-
-async fn toggle_simple_lock(
-    state: &ServerState,
-    state_field: for<'a> fn(&'a mut GlobalState) -> &'a mut bool,
-    config_field: for<'a> fn(&'a mut ServerConfig) -> &'a mut bool,
-) {
-    let value = {
-        let mut locks = state.global_state.write();
-        let field = state_field(&mut locks);
-        *field = !*field;
-        *field
-    };
-    *config_field(&mut state.config.write()) = value;
-    broadcast_lock_state(state).await;
-}
-
-async fn broadcast_lock_state(state: &ServerState) {
-    let locks = state.global_state.read().clone();
-    let mut writer = NetWriter::new();
-    writer.put_u8(AdminRequestMode::GlobalGetLockState as u8);
-    write_lock_state_fields(&mut writer, &locks);
-    state
-        .broadcast(
-            channels::ADMIN,
-            DeliveryMethod::ReliableOrdered,
-            writer.as_slice(),
-            None,
-        )
-        .await;
 }
 
 pub fn migrate_legacy_resource_dirs(base_dir: &Path) -> Result<()> {
