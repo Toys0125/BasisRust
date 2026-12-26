@@ -377,6 +377,13 @@ impl Client {
         request.put_u16(SERVER_VERSION);
         NetworkApplication::write(&mut request, company_name, product_name)?;
         basis_protocol::messages::BytesMessage { data: Vec::new() }.serialize(&mut request)?;
+        // Protocol 56 always carries a connection key before ReadyMessage,
+        // including when the benchmark disables identity verification.
+        let secret = x25519_dalek::EphemeralSecret::random();
+        basis_protocol::messages::BytesMessage {
+            data: x25519_dalek::PublicKey::from(&secret).as_bytes().to_vec(),
+        }
+        .serialize(&mut request)?;
         let ready = ready_message(peer);
         ready.serialize(&mut request)?;
         socket.send(request.as_slice()).await?;
@@ -495,8 +502,16 @@ impl Client {
             let mut packet = [0u8; 65535];
             let length = self.socket.recv(&mut packet).await?;
             let datagram = &packet[..length];
-            if PacketProperty::from_byte(datagram[0]) == Some(PacketProperty::ConnectAccept) {
-                continue;
+            match datagram
+                .first()
+                .copied()
+                .and_then(PacketProperty::from_byte)
+            {
+                Some(PacketProperty::ConnectAccept) | None => continue,
+                Some(PacketProperty::Disconnect) => {
+                    anyhow::bail!("registry benchmark connection rejected before server metadata")
+                }
+                _ => {}
             }
             let mut frames = Vec::new();
             let mut acknowledgments = Vec::new();
