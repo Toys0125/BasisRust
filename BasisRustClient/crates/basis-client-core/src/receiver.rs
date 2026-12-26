@@ -1,6 +1,10 @@
+#[cfg(target_os = "linux")]
 use crate::client::BasisClient;
+use crate::environment::ReceiveOptions;
 #[cfg(target_os = "linux")]
 use crate::packet_diagnostics::DropReason;
+use crate::population::ManagedClients;
+use crate::shutdown::Shutdown;
 #[cfg(target_os = "linux")]
 use crate::transport::parse_packet;
 #[cfg(target_os = "linux")]
@@ -20,7 +24,9 @@ use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 #[cfg(target_os = "linux")]
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 #[cfg(target_os = "linux")]
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
@@ -30,7 +36,7 @@ use std::sync::Weak;
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use tokio::sync::mpsc;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 use tokio::time;
 #[cfg(target_os = "linux")]
 use tracing::{debug, info, warn};
@@ -42,8 +48,6 @@ const SHARED_RECEIVE_BATCH_MAX_PACKETS: usize = 1024;
 #[cfg(target_os = "linux")]
 const SHARED_RECEIVE_BATCH_MAX_BYTES: usize = 1024 * 1024;
 
-#[cfg(target_os = "linux")]
-pub(crate) static SHARED_RECEIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub(crate) struct SharedReceivePacket {
@@ -85,6 +89,7 @@ fn enqueue_shared_receive_batch(
             for packet in &batch.packets {
                 if let Some(client) = packet.client.upgrade() {
                     client
+                        .hooks
                         .packet_diagnostics
                         .record(client.index, DropReason::SharedHandoffFull);
                 }
@@ -152,7 +157,7 @@ pub(crate) fn shared_receiver_send_pong(
     packet[0] = PacketProperty::Pong as u8 | (first_byte & 0x60);
     packet[1..3].copy_from_slice(&sequence.to_le_bytes());
     packet[3..11].copy_from_slice(&dotnet_utc_ticks().to_le_bytes());
-    let packet = match client.seal_connected(&packet) {
+    let packet = match client.auth.seal_connected(&packet) {
         Ok(Some(sealed)) => sealed,
         Ok(None) => packet.to_vec(),
         Err(error) => {
@@ -167,7 +172,7 @@ pub(crate) fn shared_receiver_send_pong(
 
 #[cfg(target_os = "linux")]
 pub(crate) fn shared_receiver_send_mtu_ok(client: &BasisClient, fd: RawFd, packet: &mut [u8]) {
-    let connection_number = client.connection_number;
+    let connection_number = client.transport.connection_number;
     if !(LITENETLIB_INITIAL_MTU..=LITENETLIB_MAX_MTU).contains(&packet.len())
         || packet[0] != (PacketProperty::MtuCheck as u8 | (connection_number << 5))
     {
@@ -181,7 +186,7 @@ pub(crate) fn shared_receiver_send_mtu_ok(client: &BasisClient, fd: RawFd, packe
         return;
     }
     packet[0] = (packet[0] & 0xe0) | PacketProperty::MtuOk as u8;
-    let packet = match client.seal_connected(packet) {
+    let packet = match client.auth.seal_connected(packet) {
         Ok(Some(sealed)) => sealed,
         Ok(None) => packet.to_vec(),
         Err(error) => {
@@ -206,6 +211,7 @@ fn shared_receiver_process_raw(client: &BasisClient, bytes: &[u8]) -> bool {
         PacketProperty::Ack => {
             if packet.payload.len() != (DEFAULT_WINDOW_SIZE - 1) / 8 + 2 {
                 client
+                    .hooks
                     .packet_diagnostics
                     .record(client.index, DropReason::InvalidAckSize);
                 false
@@ -227,13 +233,14 @@ fn shared_receiver_process_raw(client: &BasisClient, bytes: &[u8]) -> bool {
                         | basis_protocol::channels::NET_ID_ASSIGNS
                         | basis_protocol::channels::DELTA_AVATAR
                 )
-                || (channel == basis_protocol::channels::SCENE && client.scene_session.is_some())
+                || (channel == basis_protocol::channels::SCENE
+                    && client.hooks.scene_session.is_some())
                 || (channel == basis_protocol::channels::STORAGE
-                    && client.persistence_session.is_some())
+                    && client.hooks.persistence_session.is_some())
                 || (matches!(
                     channel,
                     basis_protocol::channels::SCENE | basis_protocol::channels::DIRECT_SCENE_SERVER
-                ) && client.image_benchmark.is_some())
+                ) && client.hooks.image_benchmark.is_some())
             {
                 // Do not mark this here: handle_channeled must see a new packet to apply it.
                 // Assignment replies update per-client state, and reliable scene/cache payloads
@@ -263,6 +270,7 @@ pub(crate) fn shared_receiver_process_merged<'a>(
         pos += 2;
         if size == 0 || pos + size > bytes.len() {
             client
+                .hooks
                 .packet_diagnostics
                 .record(client.index, DropReason::InvalidMerged);
             return forward;
@@ -275,6 +283,7 @@ pub(crate) fn shared_receiver_process_merged<'a>(
             Some(PacketProperty::Merged | PacketProperty::CompactMerged)
         ) {
             client
+                .hooks
                 .packet_diagnostics
                 .record(client.index, DropReason::InvalidMerged);
             return forward;
@@ -282,7 +291,7 @@ pub(crate) fn shared_receiver_process_merged<'a>(
         if property == PacketProperty::Unreliable as u8 {
             if packet.len() < 2 {
                 client.record_unparsed_packet(packet);
-            } else if let Some(diagnostics) = &client.voice_diagnostics {
+            } else if let Some(diagnostics) = &client.hooks.voice_diagnostics {
                 diagnostics.receive_with_time(packet[1], &packet[2..], &mut observation_time);
             }
             continue;
@@ -297,6 +306,7 @@ pub(crate) fn shared_receiver_process_merged<'a>(
     }
     if pos != bytes.len() {
         client
+            .hooks
             .packet_diagnostics
             .record(client.index, DropReason::InvalidMerged);
     }
@@ -318,6 +328,7 @@ pub(crate) fn shared_receiver_process_compact<'a>(
     while pos < bytes.len() {
         if bytes.len() - pos < 2 {
             client
+                .hooks
                 .packet_diagnostics
                 .record(client.index, DropReason::InvalidMerged);
             return forward;
@@ -327,6 +338,7 @@ pub(crate) fn shared_receiver_process_compact<'a>(
         let raw = tag & RAW_PACKET != 0;
         if raw && tag & 0x3f != 0 {
             client
+                .hooks
                 .packet_diagnostics
                 .record(client.index, DropReason::InvalidMerged);
             return forward;
@@ -334,6 +346,7 @@ pub(crate) fn shared_receiver_process_compact<'a>(
         let len = if tag & LONG_LENGTH != 0 {
             if bytes.len() - pos < 2 {
                 client
+                    .hooks
                     .packet_diagnostics
                     .record(client.index, DropReason::InvalidMerged);
                 return forward;
@@ -342,6 +355,7 @@ pub(crate) fn shared_receiver_process_compact<'a>(
             pos += 2;
             if len <= u8::MAX as usize {
                 client
+                    .hooks
                     .packet_diagnostics
                     .record(client.index, DropReason::InvalidMerged);
                 return forward;
@@ -354,6 +368,7 @@ pub(crate) fn shared_receiver_process_compact<'a>(
         };
         if len > bytes.len() - pos {
             client
+                .hooks
                 .packet_diagnostics
                 .record(client.index, DropReason::InvalidMerged);
             return forward;
@@ -361,7 +376,7 @@ pub(crate) fn shared_receiver_process_compact<'a>(
         let packet = &bytes[pos..pos + len];
         pos += len;
         if !raw {
-            if let Some(diagnostics) = &client.voice_diagnostics {
+            if let Some(diagnostics) = &client.hooks.voice_diagnostics {
                 diagnostics.receive_with_time(tag & 0x3f, packet, &mut observation_time);
             }
             continue;
@@ -373,6 +388,7 @@ pub(crate) fn shared_receiver_process_compact<'a>(
             )
         {
             client
+                .hooks
                 .packet_diagnostics
                 .record(client.index, DropReason::InvalidMerged);
             return forward;
@@ -385,23 +401,12 @@ pub(crate) fn shared_receiver_process_compact<'a>(
 }
 
 #[cfg(target_os = "linux")]
-fn shared_receive_worker_count() -> usize {
-    std::env::var("BASIS_CLIENT_SHARED_RX_WORKERS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(1)
-        .clamp(1, 16)
-}
-
-#[cfg(target_os = "linux")]
 pub(crate) fn run_shared_epoll_receiver(
     registrations: std_mpsc::Receiver<SharedReceiveRegistration>,
     batches: mpsc::Sender<SharedReceiveBatch>,
     shutdown: Arc<AtomicBool>,
+    profile_packet_mix: bool,
 ) {
-    let profile_packet_mix = std::env::var("BASIS_CLIENT_PROFILE_RX_MIX")
-        .map(|value| !matches!(value.as_str(), "0" | "false" | "False" | "FALSE"))
-        .unwrap_or(false);
     let mut packet_mix = [0u64; 32];
     let epoll_fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
     if epoll_fd < 0 {
@@ -421,7 +426,9 @@ pub(crate) fn run_shared_epoll_receiver(
             let Some(live_client) = client.upgrade() else {
                 continue;
             };
-            if !live_client.in_use.load(Ordering::Acquire) || live_client.socket.as_raw_fd() != fd {
+            if !live_client.transport.in_use.load(Ordering::Acquire)
+                || live_client.transport.socket.as_raw_fd() != fd
+            {
                 continue;
             }
             if let Some((old_fd, old_client)) = registered.get(&index) {
@@ -461,7 +468,10 @@ pub(crate) fn run_shared_epoll_receiver(
             }
             registered.insert(index, (fd, client));
             // Until epoll owns this socket, the dedicated receiver must keep draining it.
-            live_client.shared_receive.store(true, Ordering::Release);
+            live_client
+                .transport
+                .shared_receive
+                .store(true, Ordering::Release);
             live_client.stop_receive_loop();
         }
 
@@ -490,7 +500,9 @@ pub(crate) fn run_shared_epoll_receiver(
             let Some(client) = registered_client.upgrade() else {
                 continue;
             };
-            if !client.in_use.load(Ordering::Relaxed) || client.socket.as_raw_fd() != fd {
+            if !client.transport.in_use.load(Ordering::Relaxed)
+                || client.transport.socket.as_raw_fd() != fd
+            {
                 continue;
             }
             loop {
@@ -513,7 +525,7 @@ pub(crate) fn run_shared_epoll_receiver(
                     // avatar entries never allocate/copy into the Tokio handoff.
                     let control = match property {
                         p if p == PacketProperty::Unreliable as u8 && len >= 2 => {
-                            if let Some(diagnostics) = &client.voice_diagnostics {
+                            if let Some(diagnostics) = &client.hooks.voice_diagnostics {
                                 if matches!(
                                     buffer[1],
                                     basis_protocol::channels::VOICE
@@ -679,20 +691,26 @@ pub(crate) fn run_shared_epoll_receiver(
 
 #[cfg(target_os = "linux")]
 pub(crate) async fn shared_receive_loop(
-    clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
-    shutdown: Arc<AtomicBool>,
+    clients: ManagedClients,
+    shutdown: Shutdown,
+    options: ReceiveOptions,
 ) {
-    let worker_count = shared_receive_worker_count();
+    let worker_count = options.workers;
     let (batch_tx, batch_rx) = mpsc::channel::<SharedReceiveBatch>(SHARED_RECEIVE_BATCH_CAPACITY);
     let mut registration_txs = Vec::with_capacity(worker_count);
     for worker in 0..worker_count {
         let (registration_tx, registration_rx) = std_mpsc::channel::<SharedReceiveRegistration>();
         let worker_batch_tx = batch_tx.clone();
-        let thread_shutdown = shutdown.clone();
+        let thread_shutdown = shutdown.flag().clone();
         if let Err(err) = std::thread::Builder::new()
             .name(format!("basis-shared-rx-{worker}"))
             .spawn(move || {
-                run_shared_epoll_receiver(registration_rx, worker_batch_tx, thread_shutdown)
+                run_shared_epoll_receiver(
+                    registration_rx,
+                    worker_batch_tx,
+                    thread_shutdown,
+                    options.profile_packet_mix,
+                )
             })
         {
             warn!(
@@ -708,18 +726,19 @@ pub(crate) async fn shared_receive_loop(
         return;
     }
 
-    SHARED_RECEIVE_ACTIVE.store(true, Ordering::Release);
     coordinate_shared_receive(clients, shutdown, registration_txs, batch_rx).await;
 }
 
 #[cfg(target_os = "linux")]
 async fn coordinate_shared_receive(
-    clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
-    shutdown: Arc<AtomicBool>,
+    clients: ManagedClients,
+    shutdown: Shutdown,
     registration_txs: Vec<std_mpsc::Sender<SharedReceiveRegistration>>,
     mut batch_rx: mpsc::Receiver<SharedReceiveBatch>,
 ) {
     let worker_count = registration_txs.len();
+    let cancelled = shutdown.cancelled();
+    tokio::pin!(cancelled);
     let mut refresh = time::interval(Duration::from_millis(250));
     refresh.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut snapshot = clients.lock().await.clone();
@@ -728,8 +747,9 @@ async fn coordinate_shared_receive(
 
     loop {
         tokio::select! {
+            _ = &mut cancelled => break,
             _ = refresh.tick() => {
-                if shutdown.load(Ordering::Relaxed) {
+                if shutdown.is_requested() {
                     break;
                 }
                 snapshot = clients.lock().await.clone();
@@ -737,15 +757,14 @@ async fn coordinate_shared_receive(
                     registered_fds.resize(snapshot.len(), -1);
                     registered_clients.resize(snapshot.len(), Weak::new());
                 }
-                for (index, client) in snapshot.iter().enumerate().skip(1) {
-                    if client.avatar_observer.is_some()
-                        || (client.voice_diagnostics.is_some() && client.image_benchmark.is_some())
-                        || !client.in_use.load(Ordering::Relaxed)
-                        || !client.shared_receive_eligible.load(Ordering::Acquire)
+                for (index, client) in snapshot.iter().enumerate() {
+                    if client.receive_policy() == crate::net::ReceivePolicy::Dedicated
+                        || !client.transport.in_use.load(Ordering::Relaxed)
+                        || !client.transport.shared_receive_eligible.load(Ordering::Acquire)
                     {
                         continue;
                     }
-                    let fd = client.socket.as_raw_fd();
+                    let fd = client.transport.socket.as_raw_fd();
                     let client_weak = Arc::downgrade(client);
                     if shared_receive_registration_matches(
                         registered_fds[index],
@@ -773,9 +792,9 @@ async fn coordinate_shared_receive(
                 let Some(batch) = maybe_batch else { break; };
                 for packet in batch.packets {
                     let Some(client) = snapshot.get(packet.index) else { continue; };
-                    if client.socket.as_raw_fd() != packet.fd
+                    if client.transport.socket.as_raw_fd() != packet.fd
                         || !Weak::ptr_eq(&packet.client, &Arc::downgrade(client))
-                        || !client.in_use.load(Ordering::Relaxed)
+                        || !client.transport.in_use.load(Ordering::Relaxed)
                     {
                         continue;
                     }
@@ -796,6 +815,7 @@ mod shared_handoff_tests {
     use basis_protocol::channels;
     use basis_transport::DeliveryMethod;
     use tokio::net::UdpSocket;
+    use tokio::sync::Mutex;
 
     #[tokio::test]
     async fn dedicated_receive_serves_until_shared_registration_finishes() {
@@ -804,11 +824,12 @@ mod shared_handoff_tests {
         let observer = crate::tests::test_client(0, addr).await;
         let client = crate::tests::test_client(1, addr).await;
         client
+            .transport
             .shared_receive_eligible
             .store(true, Ordering::Release);
         let dedicated = tokio::spawn(Arc::clone(&client).receive_loop());
         let clients = Arc::new(Mutex::new(vec![observer, Arc::clone(&client)]));
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = Shutdown::new();
         let (requests, registrations) = std_mpsc::channel();
         let (send_batch, batches) = mpsc::channel(1);
         let maintenance = tokio::spawn(shared_maintenance_loop(
@@ -830,7 +851,7 @@ mod shared_handoff_tests {
         })
         .await
         .unwrap();
-        let socket_addr = client.socket.local_addr().unwrap();
+        let socket_addr = client.transport.socket.local_addr().unwrap();
         let destination = ("127.0.0.1", socket_addr.port());
         async fn verify_ack(server: &UdpSocket, destination: (&str, u16), sequence: u8) {
             let channel = DeliveryMethod::channel_id(
@@ -856,22 +877,22 @@ mod shared_handoff_tests {
             .expect("no receiver acknowledged the reliable frame");
         }
         verify_ack(&server, destination, 0).await;
-        assert!(!client.shared_receive.load(Ordering::Acquire));
+        assert!(!client.transport.shared_receive.load(Ordering::Acquire));
         let (submit, queued) = std_mpsc::channel();
         submit.send(request).unwrap();
         drop(registrations);
-        let thread_shutdown = Arc::clone(&shutdown);
+        let thread_shutdown = shutdown.flag().clone();
         let worker = tokio::task::spawn_blocking(move || {
-            run_shared_epoll_receiver(queued, send_batch, thread_shutdown)
+            run_shared_epoll_receiver(queued, send_batch, thread_shutdown, false)
         });
         time::timeout(Duration::from_secs(2), dedicated)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(client.shared_receive.load(Ordering::Acquire));
+        assert!(client.transport.shared_receive.load(Ordering::Acquire));
         verify_ack(&server, destination, 1).await;
-        shutdown.store(true, Ordering::Release);
+        shutdown.request();
         worker.await.unwrap();
         coordinator.await.unwrap();
         maintenance.await.unwrap();
@@ -881,7 +902,10 @@ mod shared_handoff_tests {
     async fn merged_control_survives_batch_boundary() {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client = crate::tests::test_client(1, server.local_addr().unwrap()).await;
-        let dest = ("127.0.0.1", client.socket.local_addr().unwrap().port());
+        let dest = (
+            "127.0.0.1",
+            client.transport.socket.local_addr().unwrap().port(),
+        );
         let channel =
             DeliveryMethod::channel_id(channels::META_DATA, DeliveryMethod::ReliableOrdered);
         let count = SHARED_RECEIVE_BATCH_MAX_PACKETS + 21;
@@ -899,15 +923,16 @@ mod shared_handoff_tests {
         submit
             .send(SharedReceiveRegistration {
                 index: 1,
-                fd: client.socket.as_raw_fd(),
+                fd: client.transport.socket.as_raw_fd(),
                 client: Arc::downgrade(&client),
             })
             .unwrap();
         let (send, mut batches) = mpsc::channel(2);
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let end = shutdown.clone();
-        let worker =
-            tokio::task::spawn_blocking(move || run_shared_epoll_receiver(requests, send, end));
+        let shutdown = Shutdown::new();
+        let end = shutdown.flag().clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            run_shared_epoll_receiver(requests, send, end, false)
+        });
         let mut got = Vec::new();
         let result = time::timeout(Duration::from_secs(2), async {
             while got.len() < count {
@@ -920,7 +945,7 @@ mod shared_handoff_tests {
             }
         })
         .await;
-        shutdown.store(true, Ordering::Release);
+        shutdown.request();
         drop(batches);
         worker.await.unwrap();
         result.unwrap();
@@ -939,7 +964,7 @@ mod shared_handoff_tests {
             data: bytes.to_vec(),
             packets: vec![SharedReceivePacket {
                 index: client.index,
-                fd: client.socket.as_raw_fd(),
+                fd: client.transport.socket.as_raw_fd(),
                 client: Arc::downgrade(&client),
                 offset: 0,
                 len: bytes.len(),
@@ -954,7 +979,7 @@ mod shared_handoff_tests {
         });
         assert_eq!(receiver.recv().await.unwrap().data, packet);
         assert!(send.await.unwrap());
-        assert!(!client.ack_pending.load(Ordering::Relaxed));
+        assert!(!client.transport.ack_pending.load(Ordering::Relaxed));
         let disconnect = [PacketProperty::Disconnect as u8];
         let control_sender = sender.clone();
         let control_batch = make_batch(&disconnect);
@@ -964,7 +989,7 @@ mod shared_handoff_tests {
         assert_eq!(receiver.recv().await.unwrap().data, second);
         assert!(control_send.await.unwrap());
         assert_eq!(receiver.recv().await.unwrap().data, disconnect);
-        assert_eq!(client.packet_diagnostics.snapshot()[5], 0);
+        assert_eq!(client.hooks.packet_diagnostics.snapshot()[5], 0);
     }
 
     #[tokio::test]
@@ -996,8 +1021,9 @@ mod shared_handoff_tests {
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) async fn shared_receive_loop(
-    _clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
-    _shutdown: Arc<AtomicBool>,
+    _clients: ManagedClients,
+    _shutdown: Shutdown,
+    _options: ReceiveOptions,
 ) {
 }
 
@@ -1006,20 +1032,23 @@ pub(crate) fn ping_bucket_matches(slot: usize, tick: usize) -> bool {
 }
 
 pub(crate) async fn shared_maintenance_loop(
-    clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    clients: ManagedClients,
     maintenance_refresh: Arc<Notify>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Shutdown,
 ) {
     let mut ticker = time::interval(ACK_FLUSH_INTERVAL);
     ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut snapshot = clients.lock().await.clone();
     let mut tick_count = 0usize;
+    let cancelled = shutdown.cancelled();
+    tokio::pin!(cancelled);
 
     loop {
         let ticked = tokio::select! {
+            _ = &mut cancelled => break,
             _ = ticker.tick() => true,
             _ = maintenance_refresh.notified() => {
-                if shutdown.load(Ordering::Relaxed) {
+                if shutdown.is_requested() {
                     break;
                 }
                 snapshot = clients.lock().await.clone();
@@ -1029,7 +1058,7 @@ pub(crate) async fn shared_maintenance_loop(
         if !ticked {
             continue;
         }
-        if shutdown.load(Ordering::Relaxed) {
+        if shutdown.is_requested() {
             break;
         }
 
@@ -1045,13 +1074,18 @@ pub(crate) async fn shared_maintenance_loop(
         // as we acknowledge -- a slower cadence throttles throughput rather than batching it.
         let resend_due = tick_count.is_multiple_of(RESEND_INTERVAL_TICKS);
         for client in &snapshot {
-            if !client.in_use.load(Ordering::Relaxed) {
+            if !client.transport.in_use.load(Ordering::Relaxed) {
                 continue;
             }
-            if client.ack_pending.swap(false, Ordering::Relaxed) {
+            if client.transport.ack_pending.swap(false, Ordering::Relaxed) {
                 let _ = client.flush_acks().await;
             }
-            if resend_due && client.pending_reliable_active.load(Ordering::Relaxed) {
+            if resend_due
+                && client
+                    .transport
+                    .pending_reliable_active
+                    .load(Ordering::Relaxed)
+            {
                 let _ = client.resend_reliable().await;
             }
         }
@@ -1063,7 +1097,9 @@ pub(crate) async fn shared_maintenance_loop(
             if !ping_bucket_matches(slot, ping_bucket) {
                 continue;
             }
-            if client.in_use.load(Ordering::Relaxed) && client.connected.load(Ordering::Relaxed) {
+            if client.transport.in_use.load(Ordering::Relaxed)
+                && client.transport.connected.load(Ordering::Relaxed)
+            {
                 let _ = client.send_ping().await;
             }
         }

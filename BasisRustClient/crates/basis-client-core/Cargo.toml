@@ -4,7 +4,11 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
+[features]
+clap = ["dep:clap"]
+
 [dependencies]
+clap = { version = "4", features = ["derive"], optional = true }
 anyhow = "1"
 basis-protocol = { path = "../../../BasisRustServer/crates/basis-protocol" }
 basis-transport = { path = "../../../BasisRustServer/crates/basis-transport" }
@@ -20,6 +24,7 @@ rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 socket2 = "0.5"
+tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4", "fast-rng"] }
