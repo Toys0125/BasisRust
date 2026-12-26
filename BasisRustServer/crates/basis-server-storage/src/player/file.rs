@@ -315,7 +315,7 @@ mod tests {
     #[test]
     fn file_ledger_recovers_interrupted_updates_and_cleans_legacy_empty_records() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = Arc::new(FilePlayerStorage::new(dir.path().to_path_buf()).unwrap());
+        let storage = FilePlayerStorage::new(dir.path().to_path_buf()).unwrap();
         storage.execute("alice", request(StorageOp::Set, "one", 64), 1024, 0);
         storage
             .write_file_usage(storage.file_usage().unwrap(), true)
@@ -337,7 +337,7 @@ mod tests {
             serde_json::to_vec(&empty).unwrap(),
         )
         .unwrap();
-        let restarted = Arc::new(FilePlayerStorage::new(dir.path().to_path_buf()).unwrap());
+        let restarted = FilePlayerStorage::new(dir.path().to_path_buf()).unwrap();
         assert!(!restarted.file_for("legacy").exists());
         assert_eq!(restarted.file_usage().unwrap(), disk_bytes(&restarted));
         assert_eq!(

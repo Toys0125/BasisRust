@@ -153,6 +153,5 @@ where
 }
 
 fn is_empty(owner: &str, bytes: &[u8]) -> bool {
-    serde_json::from_slice::<PlayerRecord>(bytes)
-        .is_ok_and(|record| record.owner == owner && record.scopes.is_empty())
+    PlayerRecord::decode(owner, Some(bytes)).is_ok_and(|record| record.scopes.is_empty())
 }

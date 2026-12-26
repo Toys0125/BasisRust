@@ -1,5 +1,5 @@
 //! Per-DID admission, including a bounded shared allowance for owner churn.
-use super::domain::{is_write, reply};
+use super::domain::{is_write, reply, valid_owner};
 use basis_protocol::storage::{
     StorageOp, StorageReply, StorageRequest, StorageStatus, DEFAULT_BYTES_PER_PLAYER,
     MAX_BYTES_PER_PLAYER,
@@ -99,7 +99,7 @@ impl RateLimiter {
         per_player_limit: usize,
     ) -> Result<usize, StorageReply> {
         let limit = per_player_limit.clamp(1, MAX_BYTES_PER_PLAYER);
-        if owner.is_empty() || owner.len() > 4096 {
+        if !valid_owner(owner) {
             return Err(reply(request, limit, StorageStatus::Denied));
         }
         let bytes = if request.op == StorageOp::Set {

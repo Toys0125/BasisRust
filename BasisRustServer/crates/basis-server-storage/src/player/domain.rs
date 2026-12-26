@@ -55,6 +55,10 @@ pub(crate) fn quota_allows(current: usize, next: usize, limit: usize) -> bool {
     limit == 0 || next <= limit || next < current
 }
 
+pub(crate) fn valid_owner(owner: &str) -> bool {
+    !owner.is_empty() && owner.len() <= 4096
+}
+
 pub(crate) fn is_write(op: StorageOp) -> bool {
     matches!(op, StorageOp::Set | StorageOp::Delete | StorageOp::Clear)
 }

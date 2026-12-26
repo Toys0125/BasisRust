@@ -11,7 +11,7 @@ use anyhow::Result;
 use basis_protocol::storage::{StorageReply, StorageRequest, DEFAULT_BYTES_PER_PLAYER};
 #[cfg(feature = "sql-storage")]
 pub(crate) use domain::{apply_request, is_write, quota_allows};
-pub(crate) use domain::{reply, PlayerRecord};
+pub(crate) use domain::{reply, valid_owner, PlayerRecord};
 use file::FilePlayerStorage;
 use memory::MemoryPlayerStorage;
 use parking_lot::Mutex;

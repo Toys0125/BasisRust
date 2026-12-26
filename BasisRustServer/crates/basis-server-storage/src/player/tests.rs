@@ -332,3 +332,45 @@ fn concurrent_clones_do_not_lose_updates_or_double_count_bytes() {
         ));
     }
 }
+
+#[test]
+fn file_storage_reads_existing_hashed_json_and_preserves_serialized_accounting() {
+    let dir = tempfile::tempdir().unwrap();
+    // SHA-256 of the original owner bytes (alice), encoded as lowercase hex.
+    let path = dir
+        .path()
+        .join("2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e90.json");
+    let original = br#"{ "owner": "alice", "scopes": { "level": { "key": [7, 0, 255] } } }"#;
+    std::fs::write(&path, original).unwrap();
+    let storage = PlayerStorage::new(Some(dir.path().to_path_buf())).unwrap();
+    let result = storage.execute("alice", request(StorageOp::Get, "level", 0), 1024, 0);
+    assert_eq!(result.status, StorageStatus::Ok);
+    assert_eq!(result.value, [7, 0, 255]);
+    assert_eq!(result.used, 17);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(
+        storage.admin(Action::Statistics).unwrap(),
+        Reply::Statistics {
+            backend: "file",
+            records: 1,
+            bytes: original.len() as u64
+        }
+    );
+
+    // The first mutation must subtract the original on-disk size, including whitespace.
+    let result = storage.execute("alice", request(StorageOp::Set, "level", 2), 1024, 0);
+    assert_eq!(result.status, StorageStatus::Ok);
+    assert_eq!(
+        storage.admin(Action::Statistics).unwrap(),
+        Reply::Statistics {
+            backend: "file",
+            records: 1,
+            bytes: std::fs::metadata(&path).unwrap().len(),
+        }
+    );
+
+    std::fs::write(&path, br#"{"owner":"bob","scopes":{}}"#).unwrap();
+    let result = storage.execute("alice", request(StorageOp::Get, "level", 0), 1024, 0);
+    assert_eq!(result.status, StorageStatus::Unavailable);
+    assert!(storage.admin(Action::Inspect("alice".into())).is_err());
+}
