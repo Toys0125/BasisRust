@@ -1,5 +1,6 @@
 //! Loopback checks exercise the dispatcher and actual outbound client packets.
 use super::*;
+use basis_protocol::storage::{self, StorageReply, StorageStatus};
 use basis_transport::{OutboundSeal, PacketProperty};
 use ed25519_dalek::{Signer, SigningKey};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
