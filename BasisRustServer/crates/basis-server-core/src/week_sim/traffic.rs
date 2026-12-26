@@ -1,6 +1,6 @@
 //! Wire fixtures and bounded downlink reconstruction for the accelerated week test.
 //! Face weights are opaque additional-data bytes, not Unity blendshape execution.
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use basis_protocol::{
     avatar::{
         compress_scale, decode_avatar_bundle, repack_high_to_lower, write_neutral_rotation_region,
@@ -114,9 +114,8 @@ pub fn avatar_frame(
         1700,
         ((peer as u32 * 19 + tick * 3) % 10000) as i32 - 5000,
     ];
-    for (axis, mm) in axes.iter().enumerate() {
-        body[axis * 3..axis * 3 + 3].copy_from_slice(&mm.to_le_bytes()[..3]);
-    }
+    basis_protocol::avatar::write_position(&mut body, axes.map(|mm| mm as f32 / 1000.0))
+        .expect("high quality pose has a position field");
     // First 3-DOF bone has [largest:2,x:12,y:12,z:12]; stay near neutral.
     let component = 2048 + ((tick.wrapping_add(generation * 17)) % 128) as u64;
     let packed = 3 | (component << 2) | (2048 << 14) | (2048 << 26);
@@ -160,13 +159,7 @@ pub fn avatar_frame(
 }
 
 fn quality(index: u8) -> Result<BitQuality> {
-    Ok(match index {
-        0 => BitQuality::VeryLow,
-        1 => BitQuality::Low,
-        2 => BitQuality::Medium,
-        3 => BitQuality::High,
-        _ => bail!("invalid quality {index}"),
-    })
+    BitQuality::from_index(index).with_context(|| format!("invalid quality {index}"))
 }
 
 #[derive(Clone, Debug)]
@@ -434,19 +427,7 @@ pub fn voice_recipients(users: &[u16], mode: RecipientMode) -> Result<(u8, Vec<u
         }
         _ => {
             let large = matches!(mode, RecipientMode::Large | RecipientMode::InvertedLarge);
-            ensure!(
-                users.len() <= if large { 65535 } else { 255 },
-                "recipient count overflow"
-            );
-            if large {
-                writer.put_u16(users.len() as u16);
-            } else {
-                writer.put_u8(users.len() as u8);
-            }
-            for id in users {
-                writer.put_u16(*id);
-            }
-            // The production API only provides deserialization. Roundtrip actual layout.
+            VoiceReceiversMessage::serialize_borrowed(&mut writer, users, large)?;
             let mut reader = NetReader::new(writer.as_slice());
             ensure!(
                 VoiceReceiversMessage::deserialize(&mut reader, large)?.users == users,

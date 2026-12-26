@@ -274,7 +274,6 @@ dependencies = [
  "basis-transport",
  "bytes",
  "dashmap",
- "hkdf",
  "lz4_flex",
  "parking_lot",
  "rand 0.8.6",

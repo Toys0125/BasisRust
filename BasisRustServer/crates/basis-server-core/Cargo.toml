@@ -26,7 +26,6 @@ basis-transport = { path = "../basis-transport" }
 bytes.workspace = true
 bytemuck = { workspace = true, optional = true }
 dashmap.workspace = true
-hkdf.workspace = true
 sha2.workspace = true
 x25519-dalek.workspace = true
 parking_lot.workspace = true
@@ -53,6 +52,5 @@ rustix = { workspace = true, features = ["time"] }
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util", "io-util"] }
-bs58.workspace = true
 ed25519-dalek.workspace = true
 tower = { version = "0.5", features = ["util"] }

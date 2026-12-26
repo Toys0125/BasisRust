@@ -53,7 +53,7 @@ use basis_protocol::{
     channels,
     did::{did_key_verifying_key, DidResponse},
     io::{NetReader, NetWriter},
-    login::{connection_payload_hash, did_login_transcript},
+    login::{connection_payload_hash, derive_uplink_key, did_login_transcript},
     messages::{
         core_message_supply, decompress_permission_extras, AvatarDataMessage, BasisDeserialize,
         BasisMessageSubscribe, BasisSerialize, BytesMessage, CameraCountdownMessage,
@@ -88,10 +88,8 @@ use basis_transport::{
 };
 use bytes::Bytes;
 use dashmap::DashMap;
-use hkdf::Hkdf;
 use parking_lot::{Mutex, RwLock};
 use protocol_dispatch::handle_message;
-use sha2::Sha256;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::{self, OpenOptions},
@@ -1970,11 +1968,13 @@ async fn handle_event(state: &ServerState, event: ServerEvent) -> Result<()> {
 
 fn structured_reject_payload(kind: u8, aux0: u16, aux1: u16, message: &str) -> Result<Vec<u8>> {
     let mut writer = NetWriter::new();
-    writer.put_u32(channels::REJECT_MAGIC);
-    writer.put_u8(kind);
-    writer.put_u16(aux0);
-    writer.put_u16(aux1);
-    writer.put_string(message)?;
+    basis_protocol::messages::StructuredRejection {
+        kind,
+        aux0,
+        aux1,
+        message: message.to_owned(),
+    }
+    .serialize(&mut writer)?;
     Ok(writer.into_vec())
 }
 
@@ -2180,20 +2180,13 @@ async fn handle_connection_request(
         let shared = secret
             .diffie_hellman(&PublicKey::from(client_public_key))
             .to_bytes();
-        if shared == [0u8; 32] {
+        let Ok(key) = derive_uplink_key(&shared, &client_public_key, &server_public_key) else {
             state
                 .transport
                 .reject(&request, "Invalid connection key.")
                 .await?;
             return Ok(());
-        }
-        let mut salt = [0u8; 64];
-        salt[..32].copy_from_slice(&client_public_key);
-        salt[32..].copy_from_slice(&server_public_key);
-        let mut key = [0u8; 32];
-        Hkdf::<Sha256>::new(Some(&salt), &shared)
-            .expand(b"basis-server-link-v1-c2s", &mut key)
-            .map_err(|_| anyhow::anyhow!("cannot derive sealed client uplink key"))?;
+        };
         Some((server_public_key, key))
     } else {
         None
@@ -2881,12 +2874,8 @@ fn ingest_avatar_frame(
     if payload.is_empty() {
         return Ok(false);
     }
-    let quality = match channels::quality_from_channel(channel) {
-        0 => BitQuality::VeryLow,
-        1 => BitQuality::Low,
-        2 => BitQuality::Medium,
-        _ => BitQuality::High,
-    };
+    let quality = BitQuality::from_index(channels::quality_from_channel(channel))
+        .context("invalid avatar quality channel")?;
     let (channel, payload) = if channels::channel_has_additional_data(channel)
         && state.config.read().additional_avatar_data_lock
     {

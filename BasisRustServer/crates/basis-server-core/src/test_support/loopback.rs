@@ -15,8 +15,6 @@ use basis_transport::{
     DeliveryMethod, OutboundSeal, PacketProperty, PeerId, PeerSession, TransportHandle,
 };
 use ed25519_dalek::{Signer, SigningKey};
-use hkdf::Hkdf;
-use sha2::Sha256;
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -114,11 +112,7 @@ pub(crate) fn session_for_uuid(state: &ServerState, uuid: &str) -> (PeerId, Peer
 }
 
 pub(crate) fn client_did(key: &SigningKey) -> String {
-    let mut multicodec = [0u8; 34];
-    multicodec[0] = 0xed;
-    multicodec[1] = 0x01;
-    multicodec[2..].copy_from_slice(&key.verifying_key().to_bytes());
-    format!("did:key:z{}", bs58::encode(multicodec).into_string())
+    basis_protocol::did::did_key_from_verifying_key(&key.verifying_key())
 }
 
 pub(crate) struct Client {
@@ -222,13 +216,12 @@ impl Client {
             String::from_utf8(BytesMessage::deserialize(&mut reader).unwrap().data).unwrap();
         let server_public: [u8; 32] = server_key.try_into().unwrap();
         let shared = self.secret.diffie_hellman(&PublicKey::from(server_public));
-        let mut salt = [0u8; 64];
-        salt[..32].copy_from_slice(&self.public);
-        salt[32..].copy_from_slice(&server_public);
-        let mut key = [0u8; 32];
-        Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes())
-            .expand(b"basis-server-link-v1-c2s", &mut key)
-            .unwrap();
+        let key = basis_protocol::login::derive_uplink_key(
+            shared.as_bytes(),
+            &self.public,
+            &server_public,
+        )
+        .unwrap();
         self.outbound = Some(OutboundSeal::new(&key));
         basis_protocol::login::did_login_transcript(
             &self.uuid,
