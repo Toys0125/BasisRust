@@ -33,12 +33,14 @@ def client_receive_overrides(voice_enabled, all_clients, no_shared, platform_nam
     return overrides
 
 
-def voice_options(percent, folder, output, client_env, *, reencode=False, platform_name="posix"):
+def voice_options(percent, folder, output, client_env, *, reencode=False, platform_name=None):
     """None keeps avatar-only defaults. Zero is the matched silent control."""
     client_env.pop("BASIS_VOICE_DIAGNOSTIC_CSV", None)
     if percent is None:
         return []
-    client_env.update(client_receive_overrides(True, False, False, platform_name))
+    # The portable workload pins both switches on every OS. The native
+    # voice suite preserves the Windows receive path in both conditions.
+    client_env.update(client_receive_overrides(True, False, platform_name is None, platform_name))
     if not percent:
         return []
     client_env["BASIS_VOICE_DIAGNOSTIC_CSV"] = str(output / "voice.csv")

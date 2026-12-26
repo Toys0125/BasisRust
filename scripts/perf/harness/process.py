@@ -104,10 +104,17 @@ def _linux_stat(pid):
     return pathlib.Path(f"/proc/{pid}/stat").read_bytes().rpartition(b")")[2].split()
 
 
-def linux_metrics(pid):
+def linux_process_times(pid):
     stat = _linux_stat(pid)
-    return {'cpu_seconds': (int(stat[11]) + int(stat[12])) / CLOCK_TICKS,
-            'rss_bytes': int(stat[21]) * os.sysconf('SC_PAGE_SIZE')}
+    return {"user_cpu_seconds": int(stat[11]) / CLOCK_TICKS,
+            "kernel_cpu_seconds": int(stat[12]) / CLOCK_TICKS,
+            "rss_bytes": int(stat[21]) * os.sysconf("SC_PAGE_SIZE")}
+
+
+def linux_metrics(pid):
+    counters = linux_process_times(pid)
+    return {"cpu_seconds": counters["user_cpu_seconds"] + counters["kernel_cpu_seconds"],
+            "rss_bytes": counters["rss_bytes"]}
 
 
 def macos_metrics(pid):
