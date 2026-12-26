@@ -74,6 +74,17 @@ class SharedHarnessTests(unittest.TestCase):
         for env in script_server.avatar_diagnostics(server, client, output, 17, enabled=False):
             self.assertEqual(env, {"BASIS_AVATAR_DIAGNOSTICS": "true"})
 
+    def test_revision_fallback_keeps_file_election_and_only_sets_the_legacy_server_id(self):
+        stale = {script_server.OBSERVER_ID: "99", script_server.OBSERVER_FILE: "previous"}
+        output = pathlib.Path("run")
+        server, client = script_server.avatar_diagnostics(stale, stale, output, 10, legacy_fallback=True)
+        self.assertEqual(server[script_server.OBSERVER_ID], "0")
+        self.assertNotIn(script_server.OBSERVER_ID, client)
+        self.assertEqual(server[script_server.OBSERVER_FILE], str(output / "observer.id"))
+        self.assertEqual(client[script_server.OBSERVER_FILE], server[script_server.OBSERVER_FILE])
+        self.assertEqual(script_server.avatar_diagnostics(
+            server, client, output, 10, enabled=False, legacy_fallback=True), ({}, {}))
+
     def test_readiness_detects_server_exit_even_if_health_replies(self):
         server, client = Mock(returncode=23), Mock()
         server.poll.side_effect = [None, 23]

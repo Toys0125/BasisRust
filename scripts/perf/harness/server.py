@@ -18,6 +18,7 @@ from .process import require_running
 
 HEALTH_ERRORS = (OSError, http.client.HTTPException, ValueError)
 OBSERVER_FILE = "BASIS_AVATAR_DIAGNOSTIC_OBSERVER_FILE"
+OBSERVER_ID = "BASIS_AVATAR_DIAGNOSTIC_OBSERVER_ID"
 
 TRANSPORT_FIELDS = (
     "UseNativeSockets", "NatPunchEnabled", "PingInterval", "DisconnectTimeout",
@@ -221,7 +222,7 @@ def wait_for_avatars(server, client, kind, port, clients, output, timeout):
         time.sleep(.5)
 
 
-def avatar_diagnostics(server_env, client_env, output, window, *, enabled=True):
+def avatar_diagnostics(server_env, client_env, output, window, *, enabled=True, legacy_fallback=False):
     """Tie the server to the client's election, including elections after the marker.
 
     Work on copies so successive runs cannot inherit a prior capture's paths.
@@ -234,6 +235,10 @@ def avatar_diagnostics(server_env, client_env, output, window, *, enabled=True):
     server_env, client_env = clean(server_env), clean(client_env)
     if enabled:
         client_env[OBSERVER_FILE] = server_env[OBSERVER_FILE] = str(output / "observer.id")
+        if legacy_fallback:
+            # Revision comparisons can include a server that requires a numeric
+            # ID to emit global counters. File-aware servers prefer the election.
+            server_env[OBSERVER_ID] = "0"
         server_env.update(BASIS_AVATAR_DIAGNOSTIC_START_FILE=str(output / "observe-start.marker"),
                           BASIS_AVATAR_DIAGNOSTIC_CSV=str(output / "server-pairs.csv"),
                           BASIS_AVATAR_DIAGNOSTIC_WINDOW_SECS=str(window))

@@ -51,6 +51,8 @@ the remote client and retrieves the evidence with SCP.
   selects the matched silent control, with the same receive settings as voice.
 - With Rust diagnostics enabled, both processes share the run's `observer.id`.
   Preserve warmup handovers and late publication after the measurement marker.
+  Revision comparisons also supply observer ID 0 so older servers emit global
+  counters. File-aware servers use the elected ID even with this fallback.
   The portable driver closes `samples.csv` before its optional final health
   request and records a failure under `final_health_error` in `summary.json`.
 - Use `harness.observer` for the sectioned observer CSV and sender cadence.

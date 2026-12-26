@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET
 from .client import avatar_motion_options
 from .workload import MIXED_DEFAULTS
 from .io import csv_rows, read_jsonl, sha256
-from .server import OBSERVER_FILE
+from .server import OBSERVER_FILE, OBSERVER_ID
 from .observer import observer_metrics, sender_interval, sender_sends
 
 
@@ -365,8 +365,9 @@ def _command_provenance(path, experiment, entry):
     checks = {}
     # Validate fixed controls separately from the optional settings dimension.
     commands = json.loads((path / 'commands.json').read_text())
-    dynamic = {OBSERVER_FILE, 'BASIS_STATUS_INTERVAL_SECS', 'BASIS_AVATAR_DIAGNOSTIC_OBSERVER_ID', 'BASIS_AVATAR_DIAGNOSTIC_START_FILE',
+    dynamic = {OBSERVER_FILE, OBSERVER_ID, 'BASIS_STATUS_INTERVAL_SECS', 'BASIS_AVATAR_DIAGNOSTIC_START_FILE',
                'BASIS_AVATAR_DIAGNOSTIC_CSV', 'BASIS_AVATAR_DIAGNOSTIC_WINDOW_SECS'}
+    revisions = experiment.get('comparison_kind') == 'revisions'
     server_env = commands['server_environment']
     client_env = dict(commands['client_environment'])
     # Old captures identify the observer by ID. New captures must link both
@@ -374,11 +375,11 @@ def _command_provenance(path, experiment, entry):
     if OBSERVER_FILE in server_env or OBSERVER_FILE in client_env:
         checks['observer_file_provenance'] = (
             client_env.pop(OBSERVER_FILE, None) == server_env.get(OBSERVER_FILE) == str(path / 'observer.id')
-            and 'BASIS_AVATAR_DIAGNOSTIC_OBSERVER_ID' not in server_env)
+            and (OBSERVER_ID not in server_env or (revisions and server_env[OBSERVER_ID] == '0')))
     controls_match = (
         {k: v for k, v in server_env.items() if k not in dynamic} == entry['server_settings']
         and client_env == entry['client_settings'])
-    if experiment.get('comparison_kind', 'settings') == 'revisions':
+    if revisions:
         checks['control_provenance'] = controls_match
         identity = {'variant': entry['variant']}
     else:

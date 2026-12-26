@@ -58,7 +58,7 @@ def mixed_client_options(args, output, marker):
 
 
 @interruptible()
-def run_workload(args, output, server_env, client_env):
+def run_workload(args, output, server_env, client_env, *, legacy_fallback=False):
     """Use the existing portable workload policy, with fresh owned processes."""
     output.mkdir()
     base = output / 'server-base'
@@ -72,7 +72,7 @@ def run_workload(args, output, server_env, client_env):
                                        avatar_motion_options(getattr(args, 'avatar_motion', 'fixed')))
     client_cmd.extend(mixed_client_options(args, output, marker))
     server_env, client_env = avatar_diagnostics(server_env, client_env, output, args.window_seconds,
-                                                enabled=kind == 'rust')
+                                                enabled=kind == 'rust', legacy_fallback=legacy_fallback)
     if kind == 'rust':
         server_env['BASIS_STATUS_INTERVAL_SECS'] = '1'
     commands = {'server': server_cmd, 'client': client_cmd, 'cwd': str(ROOT),

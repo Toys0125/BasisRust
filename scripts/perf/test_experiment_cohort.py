@@ -36,9 +36,10 @@ class ExperimentTests(unittest.TestCase):
     def recorded(self, name):
         return json.loads((self.output / name).read_text(encoding="utf-8"))
 
-    def launch(self, args, directory, server_env, client_env):
+    def launch(self, args, directory, server_env, client_env, *, legacy_fallback):
         manifest = self.recorded("experiment.json")
         entry = manifest["runs"][-1]
+        self.assertEqual(legacy_fallback, manifest["comparison_kind"] == "revisions")
         self.assertEqual(entry["name"], directory.name)
         self.assertEqual(entry["server_settings"], cohort.relevant_env(server_env))
         self.assertEqual(entry["client_settings"], cohort.relevant_env(client_env))
@@ -132,8 +133,8 @@ class ExperimentTests(unittest.TestCase):
         self.analysis.assert_not_called()
 
     def test_changed_input_prevents_second_launch(self):
-        def replace_frozen(*args):
-            self.launch(*args)
+        def replace_frozen(*args, **kwargs):
+            self.launch(*args, **kwargs)
             (self.output / "frozen" / "client").write_text("changed")
         self.workload.side_effect = replace_frozen
         self.assertEqual(self.settings_run(), 1)

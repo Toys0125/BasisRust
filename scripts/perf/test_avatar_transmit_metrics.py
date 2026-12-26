@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from harness.analysis import interpolate_health_counter, server_udp_metrics, summarize
-from harness.server import OBSERVER_FILE
+from harness.server import OBSERVER_FILE, OBSERVER_ID
 
 
 def sample(time, bytes_in, bytes_out):
@@ -116,6 +116,15 @@ class ServerTransmitMetricsTests(unittest.TestCase):
                     checks = summarize(capture, experiment, entry)['checks']
                     self.assertEqual(checks['observer_file_provenance'], valid)
                     self.assertTrue(checks['setting_provenance'])
+                for kind, fallback, valid in (('revisions', '0', True), ('revisions', '9', False),
+                                              ('settings', '0', False)):
+                    current = dict(commands, client_environment={OBSERVER_FILE: observer},
+                                   server_environment={**entry['server_settings'], OBSERVER_FILE: observer,
+                                                       OBSERVER_ID: fallback})
+                    (capture / 'commands.json').write_text(json.dumps(current))
+                    checked = summarize(capture, dict(experiment, comparison_kind=kind),
+                                        dict(entry, variant='baseline'))
+                    self.assertEqual(checked['checks']['observer_file_provenance'], valid)
                 (capture / 'commands.json').write_text(json.dumps(commands))
 
             # One moving peer stays outside the observation radius for the whole window.

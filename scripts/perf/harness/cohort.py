@@ -91,7 +91,8 @@ def run_experiment_cohort(args, experiment, server_env, client_env, save):
             trial = copy.copy(args)
             trial.server = Path(frozen["server"]["path"])
             directory = args.output / entry["name"]
-            run_workload(trial, directory, selected, client_env)
+            run_workload(trial, directory, selected, client_env,
+                         legacy_fallback=experiment["comparison_kind"] == "revisions")
             result = summarize(directory, dict(experiment, frozen=frozen), entry)
             runs.append(result)
             write_json(directory / "validated-summary.json", result)
