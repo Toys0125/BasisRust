@@ -6,7 +6,7 @@ use basis_protocol::{
     channels,
     io::{NetReader, NetWriter},
     messages::{
-        AdminRequest, AdminRequestMode, BasisDeserialize, BasisSerialize, BytesMessage,
+        AdminRequestMode, BasisDeserialize, BasisSerialize, BytesMessage,
         ClientAvatarChangeMessage, ClientMetaDataMessage, LocalAvatarSyncMessage, ReadyMessage,
     },
     version::{LITENETLIB_PROTOCOL_ID, SERVER_VERSION},
@@ -255,10 +255,6 @@ impl Client {
             .await;
     }
 
-    pub(crate) async fn send_raw_identity(&mut self, payload: &[u8]) {
-        self.send(channels::AUTH_IDENTITY, payload, true).await;
-    }
-
     pub(crate) async fn receive_disconnect(&mut self) -> Vec<u8> {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -309,17 +305,6 @@ impl Client {
         }
         writer.put_bytes(payload);
         self.send_datagram(writer.as_slice()).await;
-    }
-
-    pub(crate) async fn admin(
-        &mut self,
-        mode: AdminRequestMode,
-        payload: impl FnOnce(&mut NetWriter),
-    ) {
-        let mut writer = NetWriter::new();
-        AdminRequest { mode }.serialize(&mut writer).unwrap();
-        payload(&mut writer);
-        self.send(channels::ADMIN, writer.as_slice(), true).await;
     }
 
     pub(crate) async fn receive(&mut self, matches: impl Fn(u8, &[u8]) -> bool) -> Vec<u8> {
