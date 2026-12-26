@@ -53,6 +53,7 @@ For deployment, configure a non-empty password on both ends; see
 
 - [Architecture](docs/architecture.md): server workspace/domain crates and shared client dependencies.
 - [Server](BasisRustServer/README.md) and [client](BasisRustClient/README.md): CLI, configuration and optional features.
+- [Unity message routing, image replay and the ownership patch](scripts/unity-interop/README.md).
 - [Protocol and ACK vectors](scripts/interop/README.md), [moderation parity](docs/basisvr-moderation-permission-comparison.md), and [verified audit](docs/reviews/findings-verification-2026-10-03.md).
 - [Fresh workload runs and published results](docs/performance/results/README.md), [historical artifact availability](docs/performance/artifact-availability.md).
 - [Contributing](CONTRIBUTING.md), [security guidance](SECURITY.md), [MIT license](LICENSE).

@@ -32,6 +32,16 @@ static class Program
             "matching release was missed or a transfer was mistaken for a release");
         NoListeners();
 
+        // Two back-to-back releases must both get a request on the wire and
+        // complete independently even when replies arrive in reverse order.
+        var first = BasisNetworkOwnership.RemoveOwnershipAsync("first", 1000);
+        var second = BasisNetworkOwnership.RemoveOwnershipAsync("second", 1000);
+        Receiver.HandleOwnershipRemove(new NetPacketReader("second"));
+        Require((await second).Success && !first.IsCompleted, "overlapping releases crossed");
+        Receiver.HandleOwnershipRemove(new NetPacketReader("first"));
+        Require((await first).Success, "release required an unrelated transfer");
+        NoListeners();
+
         var pending = BasisNetworkOwnership.RemoveOwnershipAsync("missing", 40);
         Receiver.HandleOwnershipRemove(new NetPacketReader("other"));
         Require(!(await pending).Success, "unrelated release completed the task");
@@ -107,7 +117,8 @@ public sealed class TestPeer
     public void Send(NetDataWriter data, byte channel, DeliveryMethod delivery)
     {
         if (Fail) throw new InvalidOperationException();
-        if (channel != 21) throw new Exception("wrong release channel");
+        if (channel != 21 || delivery != DeliveryMethod.ReliableOrdered)
+            throw new Exception("release must use the reliable ordered removal channel");
         Last = data.Message;
     }
 }

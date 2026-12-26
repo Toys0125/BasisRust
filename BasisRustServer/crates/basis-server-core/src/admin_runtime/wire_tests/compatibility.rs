@@ -88,41 +88,61 @@ async fn with_handlers(messages: ServerMessageRegistry) -> (ServerState, oneshot
 
 #[tokio::test]
 async fn server_bound_payloads_do_not_reach_another_peer() {
-    let mut messages = ServerMessageRegistry::default();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    messages.on_server_bound(move |session, delivery, body| {
-        tx.send((session.peer_id(), delivery, body.to_vec()))
-            .unwrap();
-    });
-    let (state, shutdown) = with_handlers(messages).await;
-    let mut sender = Client::connect(&state, "server-bound-sender").await;
-    let mut other = Client::connect(&state, "other").await;
-    let id = peer_by_uuid(&state, "server-bound-sender").unwrap();
-    sender
-        .send(channels::SERVER_BOUND, b"for the server", true)
-        .await;
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+    for registered in [false, true] {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (state, shutdown) = if registered {
+            let mut messages = ServerMessageRegistry::default();
+            messages.on_server_bound(move |session, delivery, body| {
+                tx.send((session.peer_id(), delivery, body.to_vec()))
+                    .unwrap();
+            });
+            with_handlers(messages).await
+        } else {
+            let (state, shutdown, _) = test_server(false).await;
+            (state, shutdown)
+        };
+        let mut sender = Client::connect(&state, "server-bound-sender").await;
+        let mut other = Client::connect(&state, "other").await;
+        let (id, session) = session_for_uuid(&state, "server-bound-sender");
+        let body = b"for the server";
+        if registered {
+            sender.send(channels::SERVER_BOUND, body, true).await;
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .unwrap(),
+                Some((id, DeliveryMethod::ReliableOrdered, body.to_vec()))
+            );
+        } else {
+            // With no callback, await dispatch itself so a delayed input cannot
+            // make the negative network assertion pass before the server saw it.
+            crate::handle_message(
+                &state,
+                id,
+                Some(&session),
+                channels::SERVER_BOUND,
+                DeliveryMethod::ReliableOrdered,
+                Bytes::from_static(body),
+                false,
+                false,
+                false,
+            )
             .await
-            .unwrap(),
-        Some((
-            id,
-            DeliveryMethod::ReliableOrdered,
-            b"for the server".to_vec()
-        ))
-    );
-    sender
-        .send(channels::SCENE, &scene(999, &[], b"live"), true)
-        .await;
-    other.receive(|c, _| c == channels::SCENE).await;
-    assert!(tokio::time::timeout(
-        Duration::from_millis(150),
-        other.receive_inner(|c, _| c == channels::SERVER_BOUND)
-    )
-    .await
-    .is_err());
-    state.shutdown().await.unwrap();
-    let _ = shutdown.send(());
+            .unwrap();
+        }
+        sender
+            .send(channels::SCENE, &scene(999, &[], b"live"), true)
+            .await;
+        other.receive(|c, _| c == channels::SCENE).await;
+        assert!(tokio::time::timeout(
+            Duration::from_millis(150),
+            other.receive_inner(|c, _| c == channels::SERVER_BOUND)
+        )
+        .await
+        .is_err());
+        state.shutdown().await.unwrap();
+        let _ = shutdown.send(());
+    }
 }
 
 #[tokio::test]

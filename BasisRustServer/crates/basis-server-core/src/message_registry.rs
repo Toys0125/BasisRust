@@ -21,6 +21,28 @@ struct Plugin {
 
 /// Per-server callbacks, configured before startup. Callbacks run synchronously
 /// under the sender's session lease. Queue expensive work outside the callback.
+///
+/// ```no_run
+/// use basis_protocol::config::ServerConfig;
+/// use basis_server_core::{ServerMessageRegistry, ServerState};
+/// use basis_server_storage::backend::StorageBackendRegistry;
+/// use basis_transport::DeliveryMethod;
+/// use std::path::Path;
+///
+/// # async fn start(config: ServerConfig, base: &Path) -> anyhow::Result<()> {
+/// let mut messages = ServerMessageRegistry::default();
+/// messages.on_server_bound(|peer, _, body| {
+///     println!("peer {} sent {} bytes to the server", peer.peer_id(), body.len());
+/// });
+/// messages.register_plugin("example.ping", 1, DeliveryMethod::ReliableOrdered,
+///     |peer, _, body| println!("ping from {} ({} bytes)", peer.peer_id(), body.len()))?;
+/// let (state, shutdown) = ServerState::start_with_registries(
+///     config, base, &base.join("config/config.xml"),
+///     StorageBackendRegistry::default(), messages,
+/// ).await?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Default)]
 pub struct ServerMessageRegistry {
     server_bound: Option<Handler>,
