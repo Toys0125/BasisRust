@@ -1,4 +1,6 @@
 use super::*;
+use flate2::{write::DeflateEncoder, Compression};
+use std::io::Write;
 
 // A raw compact ID, a LiteNetLib display name, WindowsPlayer, avatar timing,
 // four permission bytes (prop load and announce), one raw extra and delta on.

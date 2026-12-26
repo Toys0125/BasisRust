@@ -66,6 +66,15 @@ impl NetWriter {
         self.data.extend_from_slice(&value.to_le_bytes());
     }
 
+    pub(crate) fn put_u8_count(&mut self, count: usize) -> WriteResult<()> {
+        let count = u8::try_from(count).map_err(|_| NetWriteError::LengthOverflow {
+            length: count,
+            max: usize::from(u8::MAX),
+        })?;
+        self.put_u8(count);
+        Ok(())
+    }
+
     pub(crate) fn put_u16_count(&mut self, count: usize) -> WriteResult<()> {
         let count = u16::try_from(count).map_err(|_| NetWriteError::LengthOverflow {
             length: count,

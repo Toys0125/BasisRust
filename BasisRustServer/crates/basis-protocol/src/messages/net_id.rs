@@ -28,25 +28,7 @@ impl BasisDeserialize for NetIdMessage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UshortUniqueIdMessage {
-    pub unique_id_ushort: u16,
-}
-
-impl BasisSerialize for UshortUniqueIdMessage {
-    fn serialize(&self, writer: &mut NetWriter) -> WriteResult<()> {
-        writer.put_u16(self.unique_id_ushort);
-        Ok(())
-    }
-}
-
-impl BasisDeserialize for UshortUniqueIdMessage {
-    fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
-        Ok(Self {
-            unique_id_ushort: reader.get_u16()?,
-        })
-    }
-}
+wire_struct! { UshortUniqueIdMessage { unique_id_ushort: u16 } }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerNetIdMessage {
@@ -95,26 +77,10 @@ impl BasisDeserialize for ServerUniqueIdMessages {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OwnershipTransferMessage {
-    pub player_id: u16,
-    pub ownership_id: String,
-}
-
-impl BasisSerialize for OwnershipTransferMessage {
-    fn serialize(&self, writer: &mut NetWriter) -> WriteResult<()> {
-        writer.put_u16(self.player_id);
-        writer.put_string(&self.ownership_id)?;
-        Ok(())
-    }
-}
-
-impl BasisDeserialize for OwnershipTransferMessage {
-    fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
-        Ok(Self {
-            player_id: reader.get_u16()?,
-            ownership_id: reader.get_string()?,
-        })
+wire_struct! {
+    OwnershipTransferMessage {
+        player_id: u16,
+        ownership_id: String,
     }
 }
 

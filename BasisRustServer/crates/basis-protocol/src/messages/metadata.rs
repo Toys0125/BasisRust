@@ -1,11 +1,9 @@
 use super::{
-    compression::decompress_deflate_bounded, BasisDeserialize, BasisSerialize,
-    ClientMetaDataMessage,
+    compression::{decompress_deflate_bounded, deflate_if_smaller},
+    BasisDeserialize, BasisSerialize, ClientMetaDataMessage,
 };
 use crate::io::{NetReadError, NetReader, NetWriter, Result as ReadResult, WriteResult};
 use crate::permissions;
-use flate2::{write::DeflateEncoder, Compression};
-use std::io::Write;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerMetaDataMessage {
@@ -175,20 +173,11 @@ fn read_permissions(reader: &mut NetReader<'_>) -> ReadResult<(Vec<String>, Vec<
 
 fn compress_permission_extras(extras: &[String]) -> Vec<u8> {
     let raw = extras.join("\0").into_bytes();
-    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
-    if encoder.write_all(&raw).is_ok() {
-        if let Ok(deflated) = encoder.finish() {
-            if deflated.len() < raw.len() {
-                let mut out = Vec::with_capacity(1 + deflated.len());
-                out.push(1);
-                out.extend_from_slice(&deflated);
-                return out;
-            }
-        }
-    }
-    let mut out = Vec::with_capacity(1 + raw.len());
-    out.push(0);
-    out.extend_from_slice(&raw);
+    let compressed = deflate_if_smaller(&raw);
+    let body = compressed.as_deref().unwrap_or(&raw);
+    let mut out = Vec::with_capacity(1 + body.len());
+    out.push(u8::from(compressed.is_some()));
+    out.extend_from_slice(body);
     out
 }
 

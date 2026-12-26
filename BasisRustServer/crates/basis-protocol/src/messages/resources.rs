@@ -91,7 +91,6 @@ impl BasisDeserialize for LocalLoadResource {
             modify_scale,
             load_strategy,
         };
-        value.mode = mode;
         if mode == 0 {
             value.position_x = reader.get_f32()?;
             value.position_y = reader.get_f32()?;
@@ -110,124 +109,36 @@ impl BasisDeserialize for LocalLoadResource {
 
 pub type ResourceManagementMessage = LocalLoadResource;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModifyResource {
-    pub loaded_net_id: String,
-    pub mode: u8,
-    pub static_resource: bool,
-    pub static_admin_locked: bool,
-}
-
-impl BasisSerialize for ModifyResource {
-    fn serialize(&self, writer: &mut NetWriter) -> WriteResult<()> {
-        writer.put_string(&self.loaded_net_id)?;
-        writer.put_u8(self.mode);
-        writer.put_bool(self.static_resource);
-        writer.put_bool(self.static_admin_locked);
-        Ok(())
+wire_struct! {
+    ModifyResource {
+        loaded_net_id: String,
+        mode: u8,
+        static_resource: bool,
+        static_admin_locked: bool,
     }
 }
 
-impl BasisDeserialize for ModifyResource {
-    fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
-        Ok(Self {
-            loaded_net_id: reader.get_string()?,
-            mode: reader.get_u8()?,
-            static_resource: reader.get_bool()?,
-            static_admin_locked: reader.get_bool()?,
-        })
+wire_struct! {
+    UnloadResource {
+        mode: u8,
+        loaded_net_id: String,
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnloadResource {
-    pub mode: u8,
-    pub loaded_net_id: String,
-}
-
-impl BasisSerialize for UnloadResource {
-    fn serialize(&self, writer: &mut NetWriter) -> WriteResult<()> {
-        writer.put_u8(self.mode);
-        writer.put_string(&self.loaded_net_id)?;
-        Ok(())
+wire_struct! {
+    PreloadReadyMessage {
+        loaded_net_id: String,
+        is_ready: bool,
     }
 }
 
-impl BasisDeserialize for UnloadResource {
-    fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
-        Ok(Self {
-            mode: reader.get_u8()?,
-            loaded_net_id: reader.get_string()?,
-        })
-    }
-}
+wire_struct! { SpawnPreloadedMessage { loaded_net_id: String } }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreloadReadyMessage {
-    pub loaded_net_id: String,
-    pub is_ready: bool,
-}
-
-impl BasisSerialize for PreloadReadyMessage {
-    fn serialize(&self, writer: &mut NetWriter) -> WriteResult<()> {
-        writer.put_string(&self.loaded_net_id)?;
-        writer.put_bool(self.is_ready);
-        Ok(())
-    }
-}
-
-impl BasisDeserialize for PreloadReadyMessage {
-    fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
-        Ok(Self {
-            loaded_net_id: reader.get_string()?,
-            is_ready: reader.get_bool()?,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpawnPreloadedMessage {
-    pub loaded_net_id: String,
-}
-
-impl BasisSerialize for SpawnPreloadedMessage {
-    fn serialize(&self, writer: &mut NetWriter) -> WriteResult<()> {
-        writer.put_string(&self.loaded_net_id)?;
-        Ok(())
-    }
-}
-
-impl BasisDeserialize for SpawnPreloadedMessage {
-    fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
-        Ok(Self {
-            loaded_net_id: reader.get_string()?,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServerLibraryItem {
-    pub mode: u8,
-    pub url: String,
-    pub password: String,
-}
-
-impl BasisSerialize for ServerLibraryItem {
-    fn serialize(&self, writer: &mut NetWriter) -> WriteResult<()> {
-        writer.put_u8(self.mode);
-        writer.put_string(&self.url)?;
-        writer.put_string(&self.password)?;
-        Ok(())
-    }
-}
-
-impl BasisDeserialize for ServerLibraryItem {
-    fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
-        Ok(Self {
-            mode: reader.get_u8()?,
-            url: reader.get_string()?,
-            password: reader.get_string()?,
-        })
+wire_struct! {
+    ServerLibraryItem {
+        mode: u8,
+        url: String,
+        password: String,
     }
 }
 

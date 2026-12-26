@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn empty_ready_and_additional_movement_sections_have_distinct_link_framing() {
+    let sync = LocalAvatarSyncMessage {
+        linked_avatar_index: 9,
+        ..LocalAvatarSyncMessage::empty_high()
+    };
+    let mut writer = NetWriter::new();
+    sync.serialize(&mut writer).unwrap();
+    assert_eq!(&writer.as_slice()[1 + sync.array.len()..], &[0]);
+    writer.clear();
+    sync.serialize_for_channel(&mut writer, true).unwrap();
+    assert_eq!(&writer.as_slice()[sync.array.len()..], &[0, 9]);
+}
+
+#[test]
 fn avatar_load_data_checks_byte_length_and_preserves_valid_wire_bytes() {
     for length in [0, 3, 65535, 65536] {
         let message = AvatarLoadDataMessage {

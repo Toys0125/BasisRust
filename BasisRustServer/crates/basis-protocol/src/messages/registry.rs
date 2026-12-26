@@ -1,35 +1,13 @@
 use super::{BasisDeserialize, BasisSerialize};
 use crate::io::{NetReader, NetWriter, Result as ReadResult, WriteResult};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BasisMessageDescriptor {
-    pub id: u16,
-    pub version: u8,
-    pub channel: u8,
-    pub flags: u8,
-    pub name: String,
-}
-
-impl BasisSerialize for BasisMessageDescriptor {
-    fn serialize(&self, writer: &mut NetWriter) -> WriteResult<()> {
-        writer.put_u16(self.id);
-        writer.put_u8(self.version);
-        writer.put_u8(self.channel);
-        writer.put_u8(self.flags);
-        writer.put_string(&self.name)?;
-        Ok(())
-    }
-}
-
-impl BasisDeserialize for BasisMessageDescriptor {
-    fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
-        Ok(Self {
-            id: reader.get_u16()?,
-            version: reader.get_u8()?,
-            channel: reader.get_u8()?,
-            flags: reader.get_u8()?,
-            name: reader.get_string()?,
-        })
+wire_struct! {
+    BasisMessageDescriptor {
+        id: u16,
+        version: u8,
+        channel: u8,
+        flags: u8,
+        name: String,
     }
 }
 

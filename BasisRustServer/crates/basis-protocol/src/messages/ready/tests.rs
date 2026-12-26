@@ -1,6 +1,8 @@
 use super::*;
 use crate::avatar::BitQuality;
 use crate::messages::decompress_permission_extras;
+use flate2::{write::DeflateEncoder, Compression};
+use std::io::Write;
 
 #[test]
 fn nested_ready_message_propagates_string_overflow() {

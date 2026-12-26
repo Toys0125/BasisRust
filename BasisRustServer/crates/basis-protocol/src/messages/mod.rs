@@ -10,6 +10,36 @@ pub trait BasisDeserialize: Sized {
     fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self>;
 }
 
+// Straight-line records only. Conditional fields and nonstandard string
+// encodings keep their explicit codecs in the corresponding domain module.
+macro_rules! wire_struct {
+    ($name:ident { $($field:ident: $ty:ident),+ $(,)? }) => {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct $name { $(pub $field: $ty,)+ }
+
+        impl BasisSerialize for $name {
+            fn serialize(&self, writer: &mut NetWriter) -> WriteResult<()> {
+                $(wire_struct!(@put writer, self.$field, $ty);)+
+                Ok(())
+            }
+        }
+
+        impl BasisDeserialize for $name {
+            fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
+                Ok(Self { $($field: wire_struct!(@get reader, $ty)?,)+ })
+            }
+        }
+    };
+    (@put $w:ident, $v:expr, u8) => { $w.put_u8($v) };
+    (@put $w:ident, $v:expr, u16) => { $w.put_u16($v) };
+    (@put $w:ident, $v:expr, bool) => { $w.put_bool($v) };
+    (@put $w:ident, $v:expr, String) => { $w.put_string(&$v)? };
+    (@get $r:ident, u8) => { $r.get_u8() };
+    (@get $r:ident, u16) => { $r.get_u16() };
+    (@get $r:ident, bool) => { $r.get_bool() };
+    (@get $r:ident, String) => { $r.get_string() };
+}
+
 mod admin;
 mod avatar;
 mod camera;
@@ -37,7 +67,7 @@ pub use avatar::{
 pub use camera::{
     CameraCountdownMessage, CameraPipPositionMessage, CameraPipStateMessage,
     CameraShutterSoundMessage, ClientCameraCountdownMessage, ClientCameraPipPositionMessage,
-    ClientCameraPipStateMessage,
+    ClientCameraPipStateMessage, PipTransform,
 };
 pub use communication::{
     AudioSegmentDataMessage, ChatMessage, ServerAudioSegmentMessage, ServerChatMessage,
@@ -79,32 +109,13 @@ impl BasisSerialize for BytesMessage {
 
 impl BasisDeserialize for BytesMessage {
     fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
-        let len = reader.get_u16()? as usize;
         Ok(Self {
-            data: reader.get_bytes(len)?.to_vec(),
+            data: reader.get_bytes_with_length()?.to_vec(),
         })
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlayerIdMessage {
-    pub player_id: u16,
-}
-
-impl BasisSerialize for PlayerIdMessage {
-    fn serialize(&self, writer: &mut NetWriter) -> WriteResult<()> {
-        writer.put_u16(self.player_id);
-        Ok(())
-    }
-}
-
-impl BasisDeserialize for PlayerIdMessage {
-    fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
-        Ok(Self {
-            player_id: reader.get_u16()?,
-        })
-    }
-}
+wire_struct! { PlayerIdMessage { player_id: u16 } }
 
 #[cfg(test)]
 mod tests;

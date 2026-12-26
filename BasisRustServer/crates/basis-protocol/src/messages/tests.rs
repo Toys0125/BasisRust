@@ -2,6 +2,20 @@ use super::*;
 use crate::avatar::BitQuality;
 
 #[test]
+fn enum_wire_fallbacks_are_stable_for_every_byte() {
+    for code in 0..=u8::MAX {
+        assert_eq!(
+            ContentShareType::from(code) as u8,
+            if code <= 8 { code } else { 0 }
+        );
+        assert_eq!(
+            AdminRequestMode::from(code) as u8,
+            if code <= 97 { code } else { 255 }
+        );
+    }
+}
+
+#[test]
 fn oversized_bytes_message_propagates_error_without_writing() {
     let message = BytesMessage {
         data: vec![0; usize::from(u16::MAX) + 1],

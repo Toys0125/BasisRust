@@ -27,8 +27,7 @@ impl BasisSerialize for ClientAvatarChangeMessage {
 impl BasisDeserialize for ClientAvatarChangeMessage {
     fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
         let load_mode = reader.get_u8()?;
-        let len = reader.get_u16()? as usize;
-        let byte_array = reader.get_bytes(len)?.to_vec();
+        let byte_array = reader.get_bytes_with_length()?.to_vec();
         let local_avatar_index = reader.get_u8()?;
         let arm_scale = decompress_fit_scale(reader.get_u16()?);
         let leg_scale = decompress_fit_scale(reader.get_u16()?);
@@ -117,14 +116,8 @@ pub struct AdditionalAvatarData {
 
 impl BasisSerialize for AdditionalAvatarData {
     fn serialize(&self, writer: &mut NetWriter) -> WriteResult<()> {
-        let len = u8::try_from(self.data.len()).map_err(|_| {
-            crate::io::NetWriteError::LengthOverflow {
-                length: self.data.len(),
-                max: usize::from(u8::MAX),
-            }
-        })?;
-        writer.put_u8(len);
-        if len > 0 {
+        writer.put_u8_count(self.data.len())?;
+        if !self.data.is_empty() {
             writer.put_u8(self.message_index);
             writer.put_bytes(&self.data);
         }
@@ -174,17 +167,16 @@ impl LocalAvatarSyncMessage {
     ) -> WriteResult<()> {
         writer.put_bytes(&self.array);
         if has_additional_data {
-            let count = u8::try_from(self.additional_avatar_datas.len()).map_err(|_| {
-                crate::io::NetWriteError::LengthOverflow {
-                    length: self.additional_avatar_datas.len(),
-                    max: usize::from(u8::MAX),
-                }
-            })?;
-            writer.put_u8(count);
-            writer.put_u8(self.linked_avatar_index);
-            for item in &self.additional_avatar_datas {
-                item.serialize(writer)?;
-            }
+            self.write_additional(writer)?;
+        }
+        Ok(())
+    }
+
+    fn write_additional(&self, writer: &mut NetWriter) -> WriteResult<()> {
+        writer.put_u8_count(self.additional_avatar_datas.len())?;
+        writer.put_u8(self.linked_avatar_index);
+        for item in &self.additional_avatar_datas {
+            item.serialize(writer)?;
         }
         Ok(())
     }
@@ -194,18 +186,12 @@ impl BasisSerialize for LocalAvatarSyncMessage {
     fn serialize(&self, writer: &mut NetWriter) -> WriteResult<()> {
         writer.put_u8(self.data_quality_level);
         writer.put_bytes(&self.array);
-        let count = u8::try_from(self.additional_avatar_datas.len()).map_err(|_| {
-            crate::io::NetWriteError::LengthOverflow {
-                length: self.additional_avatar_datas.len(),
-                max: usize::from(u8::MAX),
-            }
-        })?;
-        writer.put_u8(count);
-        if !self.additional_avatar_datas.is_empty() {
-            writer.put_u8(self.linked_avatar_index);
-            for item in &self.additional_avatar_datas {
-                item.serialize(writer)?;
-            }
+        // An empty READY section omits the link byte. An explicitly selected
+        // additional-data movement channel always includes it.
+        if self.additional_avatar_datas.is_empty() {
+            writer.put_u8(0);
+        } else {
+            self.write_additional(writer)?;
         }
         Ok(())
     }
@@ -368,11 +354,10 @@ impl BasisDeserialize for AvatarLoadDataMessage {
     fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
         let message_index = reader.get_u8()?;
         let who_sent_us_this = reader.get_u16()?;
-        let len = reader.get_u16()? as usize;
         Ok(Self {
             message_index,
             who_sent_us_this,
-            payload: reader.get_bytes(len)?.to_vec(),
+            payload: reader.get_bytes_with_length()?.to_vec(),
         })
     }
 }

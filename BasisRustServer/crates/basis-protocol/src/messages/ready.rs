@@ -1,11 +1,9 @@
 use super::{
-    compression::decompress_deflate_bounded, ClientAvatarChangeMessage, ClientMetaDataMessage,
-    LocalAvatarSyncMessage, PlayerIdMessage,
+    compression::{decompress_deflate_bounded, deflate_if_smaller},
+    ClientAvatarChangeMessage, ClientMetaDataMessage, LocalAvatarSyncMessage, PlayerIdMessage,
 };
 use super::{BasisDeserialize, BasisSerialize};
 use crate::io::{NetReader, NetWriter, Result as ReadResult, WriteResult};
-use flate2::{write::DeflateEncoder, Compression};
-use std::io::Write;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReadyMessage {
@@ -58,27 +56,16 @@ impl BasisSerialize for ServerReadyBatchMessage {
                 max: Self::MAX_DECODED_PAYLOAD_BYTES,
             });
         }
-        let mut compressed_payload = None;
-        if self.payload.len() >= Self::MIN_COMPRESS_BYTES {
-            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
-            if encoder.write_all(&self.payload).is_ok() {
-                if let Ok(deflated) = encoder.finish() {
-                    if deflated.len() < self.payload.len() {
-                        compressed_payload = Some(deflated);
-                    }
-                }
-            }
-        }
-
-        writer.put_u16(self.count);
-        writer.put_bool(compressed_payload.is_some());
-        if let Some(compressed) = compressed_payload.as_ref() {
-            writer.put_i32(compressed.len() as i32);
-            writer.put_bytes(compressed);
+        let compressed = if self.payload.len() >= Self::MIN_COMPRESS_BYTES {
+            deflate_if_smaller(&self.payload)
         } else {
-            writer.put_i32(self.payload.len() as i32);
-            writer.put_bytes(&self.payload);
-        }
+            None
+        };
+        let body = compressed.as_deref().unwrap_or(&self.payload);
+        writer.put_u16(self.count);
+        writer.put_bool(compressed.is_some());
+        writer.put_i32(body.len() as i32);
+        writer.put_bytes(body);
         Ok(())
     }
 }

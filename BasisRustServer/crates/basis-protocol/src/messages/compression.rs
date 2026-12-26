@@ -1,4 +1,12 @@
-use flate2::{Decompress, FlushDecompress, Status};
+use flate2::{write::DeflateEncoder, Compression, Decompress, FlushDecompress, Status};
+use std::io::Write;
+
+pub(super) fn deflate_if_smaller(data: &[u8]) -> Option<Vec<u8>> {
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+    encoder.write_all(data).ok()?;
+    let compressed = encoder.finish().ok()?;
+    (compressed.len() < data.len()).then_some(compressed)
+}
 
 pub(super) fn decompress_deflate_bounded(data: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
     let mut decoder = Decompress::new(false);

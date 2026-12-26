@@ -1,34 +1,19 @@
 use super::{BasisDeserialize, BasisSerialize};
 use crate::io::{NetReader, NetWriter, Result as ReadResult, WriteResult};
+use crate::wire::u8_enum;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ContentShareType {
-    Avatar = 0,
-    Prop = 1,
-    World = 2,
-    Server = 3,
-    DollyTrack = 4,
-    Link = 5,
-    Text = 6,
-    Folder = 7,
-    Setting = 8,
-}
-
-impl From<u8> for ContentShareType {
-    fn from(value: u8) -> Self {
-        match value {
-            1 => Self::Prop,
-            2 => Self::World,
-            3 => Self::Server,
-            4 => Self::DollyTrack,
-            5 => Self::Link,
-            6 => Self::Text,
-            7 => Self::Folder,
-            8 => Self::Setting,
-            _ => Self::Avatar,
-        }
-    }
+u8_enum! {
+    ContentShareType {
+        Avatar = 0,
+        Prop = 1,
+        World = 2,
+        Server = 3,
+        DollyTrack = 4,
+        Link = 5,
+        Text = 6,
+        Folder = 7,
+        Setting = 8,
+    } => Avatar
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -90,25 +75,7 @@ impl BasisSerialize for ServerContentShareMessage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContentShareCleanupMessage {
-    pub sphere_net_id: String,
-}
-
-impl BasisSerialize for ContentShareCleanupMessage {
-    fn serialize(&self, writer: &mut NetWriter) -> WriteResult<()> {
-        writer.put_string(&self.sphere_net_id)?;
-        Ok(())
-    }
-}
-
-impl BasisDeserialize for ContentShareCleanupMessage {
-    fn deserialize(reader: &mut NetReader<'_>) -> ReadResult<Self> {
-        Ok(Self {
-            sphere_net_id: reader.get_string()?,
-        })
-    }
-}
+wire_struct! { ContentShareCleanupMessage { sphere_net_id: String } }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerContentShareCleanupMessage {
