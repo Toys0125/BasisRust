@@ -109,6 +109,17 @@ fn nested_default_branch_exact_revision_and_alternate_rust_repo() {
 }
 
 #[test]
+fn filtering_remote_can_supply_omitted_blobs_for_both_repositories() {
+    let dir = fixture();
+    let repo = dir.path();
+    // Local Git normally ignores --filter. Exercise the same lazy fetch used by hosting services.
+    git(repo, &["config", "uploadpack.allowFilter", "true"]);
+    let output = check(repo, &["--rust-repo", "."]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("PASS:"));
+}
+
+#[test]
 fn failures_cover_every_check_and_warnings_alone_fail() {
     let dir = fixture();
     let repo = dir.path();

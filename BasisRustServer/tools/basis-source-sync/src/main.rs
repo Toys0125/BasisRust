@@ -43,15 +43,24 @@ fn main() -> Result<ExitCode> {
         &args.repo,
         args.branch.as_deref(),
         &[
-            "Basis Server/BasisNetworkCore/Protocol",
-            "Basis Server/BasisNetworkCore/Configuration",
-            "Basis Server/BasisNetworkServer/Security",
+            "/Basis Server/BasisNetworkCore/Protocol/",
+            "/Basis Server/BasisNetworkCore/Configuration/",
+            "/Basis Server/BasisNetworkServer/Security/",
         ],
     )?;
     let rust_repo = args
         .rust_repo
         .as_deref()
-        .map(|repo| source::checkout(repo, None, &[":(glob)**/crates/basis-protocol/src/**"]))
+        .map(|repo| {
+            source::checkout(
+                repo,
+                None,
+                &[
+                    "/crates/basis-protocol/src/",
+                    "/BasisRustServer/crates/basis-protocol/src/",
+                ],
+            )
+        })
         .transpose()?;
     let rust_source = if let Some(repo) = &rust_repo {
         source::workspace(repo.path())?

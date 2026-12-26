@@ -95,9 +95,12 @@ pub(super) fn checkout(repo: &str, requested: Option<&str>, paths: &[&str]) -> R
             target,
         ],
     )?;
-    let mut restore = vec!["restore", "--source=FETCH_HEAD", "--"];
-    restore.extend_from_slice(paths);
-    git(dir.path(), &restore)?;
+    // A sparse tree checkout prefetches the selected blobs from a filtering remote.
+    // A path-only restore can instead fail on the missing objects in a fresh repository.
+    let mut sparse = vec!["sparse-checkout", "set", "--no-cone", "--"];
+    sparse.extend_from_slice(paths);
+    git(dir.path(), &sparse)?;
+    git(dir.path(), &["checkout", "--detach", "FETCH_HEAD"])?;
     Ok(dir)
 }
 
