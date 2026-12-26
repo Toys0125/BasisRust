@@ -1,5 +1,6 @@
 //! Read-only import of BasisVR C# BSTR v1 files into persistent SQLite only.
 //! Format reference: BasisVR/Basis acfca6b1, BasisStorageRecord.Serialize/TryParse.
+use super::prepared::PreparedSql;
 use crate::player::PlayerRecord;
 use anyhow::{ensure, Context, Result};
 use basis_protocol::storage::{valid_name, MAX_BYTES_PER_PLAYER, MAX_NAME_BYTES};
@@ -173,7 +174,7 @@ fn read_record(path: &Path, key: &str) -> Result<PlayerRecord> {
 
 pub(super) async fn import(
     pool: &SqlitePool,
-    table: &str,
+    sql: &PreparedSql,
     root: PathBuf,
 ) -> Result<LegacyImportReport> {
     let files = tokio::task::spawn_blocking(move || candidates(&root)).await??;
@@ -181,20 +182,14 @@ pub(super) async fn import(
     if files.is_empty() {
         return Ok(report);
     }
-    let ledger = format!("{}_legacy", super::accounting::usage_table(table));
+    let legacy = sql.legacy();
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "CREATE TABLE IF NOT EXISTS {ledger} (owner_key TEXT PRIMARY KEY NOT NULL)"
-    )))
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query(legacy.create_ledger).execute(&mut *tx).await?;
     for (key, path) in files {
-        let seen: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM {ledger} WHERE owner_key=?1"
-        )))
-        .bind(&key)
-        .fetch_one(&mut *tx)
-        .await?;
+        let seen: i64 = sqlx::query_scalar(legacy.seen.clone())
+            .bind(&key)
+            .fetch_one(&mut *tx)
+            .await?;
         if seen != 0 {
             report.previously_imported += 1;
             continue;
@@ -204,14 +199,12 @@ pub(super) async fn import(
         if record.scopes.is_empty() {
             report.empty += 1;
         } else {
-            let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
-                "INSERT INTO {table} (owner,payload) VALUES (?1,?2) ON CONFLICT(owner) DO NOTHING"
-            )))
-            .bind(&record.owner)
-            .bind(serde_json::to_vec(&record)?)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+            let inserted = sqlx::query(legacy.insert.clone())
+                .bind(&record.owner)
+                .bind(serde_json::to_vec(&record)?)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
             if inserted == 1 {
                 report.imported += 1;
             } else {
@@ -219,12 +212,10 @@ pub(super) async fn import(
             }
         }
         // Mark both imported and preserved accounts. Never resurrect a later wipe.
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO {ledger} (owner_key) VALUES (?1)"
-        )))
-        .bind(key)
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query(legacy.mark.clone())
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await?;
     Ok(report)
