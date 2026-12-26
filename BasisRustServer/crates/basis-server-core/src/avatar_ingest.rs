@@ -162,14 +162,16 @@ fn ingest_avatar_delta(
     if should_nack {
         if let Some(session) = session {
             // Queue directly on the captured connection after releasing the baseline guard.
-            anyhow::ensure!(
-                state.transport.queue_reliable_ordered_session(
-                    session,
-                    channels::DELTA_AVATAR,
-                    &[channels::DELTA_CONTROL_UPLINK_KEYFRAME_REQUEST],
-                ),
-                "failed to queue uplink keyframe request"
-            );
+            // A closing session or a full reliable queue can refuse a valid
+            // request. The next missing baseline can retry after the cooldown.
+            if !state.transport.queue_reliable_ordered_session(
+                session,
+                channels::DELTA_AVATAR,
+                &[channels::DELTA_CONTROL_UPLINK_KEYFRAME_REQUEST],
+            ) && state.transport.is_current_session(session)
+            {
+                tracing::debug!(peer, "uplink keyframe request was not queued");
+            }
         }
     }
     Ok(false)

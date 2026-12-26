@@ -183,6 +183,39 @@ async fn offloaded_recipient_hears_announcements_on_both_ingress_paths() {
 }
 
 #[tokio::test]
+async fn closing_session_keyframe_request_is_not_a_protocol_error() {
+    let (state, _shutdown, _) = test_server(false).await;
+    let _client = Client::connect(&state, "closing-uplink").await;
+    let (peer, session) = session_for_uuid(&state, "closing-uplink");
+    // A worker can already have admitted the delta when teardown closes the send gate.
+    let lease = session.try_read_lease().unwrap();
+    request_disconnect(&state, &session, "closing uplink")
+        .await
+        .unwrap();
+    assert!(session.try_read_lease().is_none());
+    assert!(state.peer_runtime(peer).is_some());
+    state.statistics.set_enabled(true);
+    let before = state.statistics.snapshot().protocol_errors;
+    let ingest = |payload: &[u8]| {
+        crate::ingest_avatar(
+            &state,
+            peer,
+            Some(&session),
+            channels::DELTA_AVATAR,
+            payload,
+        )
+    };
+    let high = BitQuality::High as u8;
+    assert!(!ingest(&[high, 43, 42]));
+    assert_eq!(state.statistics.snapshot().protocol_errors, before);
+    // A malformed delta still counts even when no reply can be sent.
+    assert!(!ingest(&[high, 43]));
+    assert_eq!(state.statistics.snapshot().protocol_errors, before + 1);
+    drop(lease);
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn realtime_delta_requests_a_keyframe_and_charges_each_upload_once() {
     let (state, _shutdown, _) = test_server(false).await;
     let mut client = Client::connect(&state, "delta-sender").await;
