@@ -1,4 +1,15 @@
-use super::*;
+use super::{loopback_addr, test_peer_state};
+use crate::reliable::send::{
+    build_outbound_packet, enqueue_reliable_payload, record_pending_reliable,
+};
+use crate::reliable::staging::StagedDatagram;
+use crate::stats::TransportStats;
+use crate::wire::DeliveryMethod;
+use crate::{TransportDepthSnapshot, TransportHandle};
+use basis_protocol::channels;
+use bytes::Bytes;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 #[tokio::test]
 async fn transport_depths_track_actual_queues_and_disconnection() {

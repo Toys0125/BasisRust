@@ -1,4 +1,11 @@
-use super::*;
+use super::{loopback_addr, test_peer_state};
+use crate::reliable::dispatch::snapshot_active_peers;
+use crate::{OrderedAdmissionConfig, TransportHandle};
+use basis_protocol::channels;
+use dashmap::DashMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Instant;
 
 #[tokio::test]
 #[ignore = "microbenchmark; run explicitly for matched before/after samples"]
@@ -48,7 +55,7 @@ async fn ordered_admission_microbench() {
 #[test]
 #[ignore = "manual peer snapshot microbenchmark"]
 fn peer_snapshot_microbench() {
-    use std::{hint::black_box, time::Instant};
+    use std::hint::black_box;
 
     const PASSES: usize = 5000;
     const SAMPLES: usize = 6;
