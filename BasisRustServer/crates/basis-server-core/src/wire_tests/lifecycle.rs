@@ -1,8 +1,8 @@
 use super::{
-    receive_leave_for, replace_leave_worker, wait_for_disconnect_cleanups, wait_for_peer_id_recycle,
+    ordinary_worker_limit, receive_leave_for, wait_for_disconnect_cleanups,
+    wait_for_peer_id_recycle, OrderedIngress,
 };
 use crate::test_support::{session_for_uuid, test_server, Client};
-use basis_protocol::channels;
 use basis_transport::ServerEvent;
 use parking_lot::Mutex;
 use std::{collections::HashSet, sync::Arc, time::Duration};
@@ -11,31 +11,13 @@ use tokio::sync::{mpsc, oneshot};
 #[tokio::test]
 async fn saturated_ordinary_handlers_do_not_block_transport_lifecycle_cleanup() {
     let (mut state, shutdown, _) = test_server(false).await;
-    let (transport, transport_events) =
-        basis_transport::TransportHandle::bind_with_statistics_options(
-            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
-            true,
-            true,
-        )
-        .await
+    let ingress = OrderedIngress::install(&mut state).await;
+    let lifecycle_receivers = state
+        .transport
+        .enable_lifecycle_event_queues(256, 256)
         .unwrap();
-    let (ordered_receiver, critical_receiver) = transport
-        .enable_ordered_admission(basis_transport::OrderedAdmissionConfig {
-            regular_capacity: crate::MAX_PENDING_ORDERED_EVENTS,
-            critical_capacity: crate::MAX_CRITICAL_ORDERED_EVENTS,
-            per_lane: crate::MAX_PENDING_ORDERED_PER_LANE,
-            per_peer: crate::MAX_PENDING_ORDERED_PER_PEER,
-            critical_per_lane: 2,
-            critical_per_peer: 2,
-            critical_channel: channels::AUTH_IDENTITY,
-        })
-        .unwrap();
-    let lifecycle_receivers = transport.enable_lifecycle_event_queues(256, 256).unwrap();
-    state.transport = transport.clone();
 
-    let worker_limit = std::thread::available_parallelism()
-        .map(|count| (count.get() * 4).clamp(8, 256))
-        .unwrap_or(32);
+    let worker_limit = ordinary_worker_limit();
     let (events, event_receiver) = mpsc::channel(worker_limit);
     let (stop, stopping) = oneshot::channel();
     let (blocked_tx, mut blocked_rx) = mpsc::unbounded_channel();
@@ -45,8 +27,8 @@ async fn saturated_ordinary_handlers_do_not_block_transport_lifecycle_cleanup() 
     let dispatcher = tokio::spawn(crate::event_loop_with_handler(
         state.clone(),
         event_receiver,
-        ordered_receiver,
-        critical_receiver,
+        ingress.ordered,
+        ingress.critical,
         lifecycle_receivers,
         stopping,
         move |state, event| {
@@ -122,42 +104,24 @@ async fn saturated_ordinary_handlers_do_not_block_transport_lifecycle_cleanup() 
     wait_for_disconnect_cleanups(&state).await;
     state.shutdown().await.unwrap();
     let _ = shutdown.send(());
-    drop(transport_events);
+    drop(ingress.events);
 }
 
 #[tokio::test]
 async fn held_disconnect_leases_do_not_block_new_connections_or_reuse_peer_ids_early() {
     let (mut state, shutdown, _) = test_server(false).await;
-    let (transport, events) = basis_transport::TransportHandle::bind_with_statistics_options(
-        std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
-        true,
-        true,
-    )
-    .await
-    .unwrap();
-    let (ordered_events, critical_events) = transport
-        .enable_ordered_admission(basis_transport::OrderedAdmissionConfig {
-            regular_capacity: crate::MAX_PENDING_ORDERED_EVENTS,
-            critical_capacity: crate::MAX_CRITICAL_ORDERED_EVENTS,
-            per_lane: crate::MAX_PENDING_ORDERED_PER_LANE,
-            per_peer: crate::MAX_PENDING_ORDERED_PER_PEER,
-            critical_per_lane: 2,
-            critical_per_peer: 2,
-            critical_channel: channels::AUTH_IDENTITY,
-        })
-        .unwrap();
+    let ingress = OrderedIngress::install(&mut state).await;
+    let transport = &state.transport;
     let lifecycle_events = transport.enable_lifecycle_event_queues(256, 256).unwrap();
-    state.transport = transport.clone();
-    replace_leave_worker(&state).await;
 
     let (disconnect_started_tx, mut disconnect_started_rx) = mpsc::unbounded_channel();
     let (disconnect_done_tx, mut disconnect_done_rx) = mpsc::unbounded_channel();
     let (stop, stopping) = oneshot::channel();
     let dispatcher = tokio::spawn(crate::event_loop_with_handler(
         state.clone(),
-        events,
-        ordered_events,
-        critical_events,
+        ingress.events,
+        ingress.ordered,
+        ingress.critical,
         lifecycle_events,
         stopping,
         move |state, event| {
@@ -278,24 +242,8 @@ async fn held_disconnect_leases_do_not_block_new_connections_or_reuse_peer_ids_e
 #[tokio::test]
 async fn shutdown_drains_queued_transport_disconnects_after_lifecycle_workers_free() {
     let (mut state, shutdown, _) = test_server(false).await;
-    let (transport, events) = basis_transport::TransportHandle::bind_with_statistics_options(
-        std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
-        true,
-        true,
-    )
-    .await
-    .unwrap();
-    let (ordered_events, critical_events) = transport
-        .enable_ordered_admission(basis_transport::OrderedAdmissionConfig {
-            regular_capacity: crate::MAX_PENDING_ORDERED_EVENTS,
-            critical_capacity: crate::MAX_CRITICAL_ORDERED_EVENTS,
-            per_lane: crate::MAX_PENDING_ORDERED_PER_LANE,
-            per_peer: crate::MAX_PENDING_ORDERED_PER_PEER,
-            critical_per_lane: 2,
-            critical_per_peer: 2,
-            critical_channel: channels::AUTH_IDENTITY,
-        })
-        .unwrap();
+    let ingress = OrderedIngress::install(&mut state).await;
+    let transport = &state.transport;
     let transport_lifecycle_events = transport.enable_lifecycle_event_queues(16, 16).unwrap();
     let connections = transport_lifecycle_events.connections;
     let mut transport_disconnects = transport_lifecycle_events.disconnects;
@@ -316,7 +264,6 @@ async fn shutdown_drains_queued_transport_disconnects_after_lifecycle_workers_fr
             }
         }
     });
-    state.transport = transport.clone();
 
     let release = Arc::new(tokio::sync::Semaphore::new(0));
     let handler_release = release.clone();
@@ -327,9 +274,9 @@ async fn shutdown_drains_queued_transport_disconnects_after_lifecycle_workers_fr
     let (stop, stopping) = oneshot::channel();
     let dispatcher = tokio::spawn(crate::event_loop_with_handler(
         state.clone(),
-        events,
-        ordered_events,
-        critical_events,
+        ingress.events,
+        ingress.ordered,
+        ingress.critical,
         basis_transport::LifecycleEventReceivers {
             connections,
             disconnects: lifecycle_events,

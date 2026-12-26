@@ -1,16 +1,12 @@
 use super::{
-    receive_leave_for, registry_subscribe_event, stop_leave_worker, wait_for_disconnect_cleanups,
-    wait_for_peer_id_recycle,
+    receive_leave_for, registry_subscribe_event, registry_subscription, stop_leave_worker,
+    wait_for_disconnect_cleanups, wait_for_peer_id_recycle,
 };
 use crate::{
     request_disconnect,
     test_support::{session_for_uuid, test_server, unpack, Client},
 };
-use basis_protocol::{
-    channels,
-    io::NetWriter,
-    messages::{BasisMessageSubscribe, BasisSerialize},
-};
+use basis_protocol::channels;
 use basis_transport::{DeliveryMethod, PacketProperty, ServerEvent};
 use std::{
     sync::{
@@ -183,13 +179,8 @@ async fn leave_barriers_disconnect_non_acknowledging_peers_without_parking_ingre
         .expect("join tick must skip a held retirement fence")
         .unwrap();
 
-        let mut subscribe = NetWriter::new();
-        subscribe.put_u8(channels::REGISTRY_SUB_SUBSCRIBE);
-        BasisMessageSubscribe { ids: vec![42] }
-            .serialize(&mut subscribe)
-            .unwrap();
         stalled
-            .send(channels::REGISTRY_CONTROL, subscribe.as_slice(), true)
+            .send(channels::REGISTRY_CONTROL, &registry_subscription(42), true)
             .await;
         tokio::time::timeout(Duration::from_secs(1), async {
             while !state.message_subscriptions.contains_key(&stalled_peer) {

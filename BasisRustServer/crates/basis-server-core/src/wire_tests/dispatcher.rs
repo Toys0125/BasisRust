@@ -1,6 +1,6 @@
 use super::{
-    registry_subscribe_event, replace_leave_worker, wait_for_disconnect_cleanups,
-    wait_for_peer_id_recycle,
+    ordinary_worker_limit, registry_subscribe_event, registry_subscription,
+    wait_for_disconnect_cleanups, wait_for_peer_id_recycle, OrderedIngress,
 };
 use crate::{
     request_disconnect,
@@ -171,12 +171,10 @@ async fn signed_identity_uses_reserved_workers_when_ordinary_workers_are_full() 
         .map(|entry| (*entry.key(), entry.value().session.clone()))
         .expect("identity challenge reserves a pending session");
 
-    let worker_limit = std::thread::available_parallelism()
-        .map(|count| (count.get() * 4).clamp(8, 256))
-        .unwrap_or(32);
+    let worker_limit = ordinary_worker_limit();
     let (events, event_receiver) = mpsc::channel(worker_limit);
-    let (_ordered, ordered_receiver) = mpsc::channel(crate::MAX_PENDING_ORDERED_EVENTS);
-    let (_critical, critical_receiver) = mpsc::channel(crate::MAX_CRITICAL_ORDERED_EVENTS);
+    let (ordered, ordered_receiver) = mpsc::channel(crate::MAX_PENDING_ORDERED_EVENTS);
+    let (critical, critical_receiver) = mpsc::channel(crate::MAX_CRITICAL_ORDERED_EVENTS);
     let (stop, stopping) = oneshot::channel();
     let (started_tx, mut started_rx) = mpsc::unbounded_channel();
     let release = Arc::new(tokio::sync::Notify::new());
@@ -218,22 +216,8 @@ async fn signed_identity_uses_reserved_workers_when_ordinary_workers_are_full() 
     }
     // Queue ordinary ordered work behind the exhausted worker pool. Identity ingress
     // must still reach its reserved handler while this lane waits.
-    let mut queued_ordinary = NetWriter::new();
-    queued_ordinary.put_u8(channels::REGISTRY_SUB_SUBSCRIBE);
-    BasisMessageSubscribe { ids: vec![42] }
-        .serialize(&mut queued_ordinary)
-        .unwrap();
-    _ordered
-        .send(
-            ServerEvent::Message {
-                peer,
-                session: pending.clone(),
-                channel: channels::REGISTRY_CONTROL,
-                delivery: DeliveryMethod::ReliableOrdered,
-                payload: Bytes::from(queued_ordinary.as_slice().to_vec()),
-            }
-            .into(),
-        )
+    ordered
+        .send(registry_subscribe_event(peer, pending.clone()).into())
         .await
         .unwrap();
 
@@ -244,7 +228,6 @@ async fn signed_identity_uses_reserved_workers_when_ordinary_workers_are_full() 
     }
     .serialize(&mut payload)
     .unwrap();
-    let critical = _critical;
     critical
         .send(
             ServerEvent::Message {
@@ -278,16 +261,9 @@ async fn signed_identity_uses_reserved_workers_when_ordinary_workers_are_full() 
 #[tokio::test]
 async fn replacement_session_releases_old_ordered_admissions_before_new_lane_progress() {
     let (mut state, shutdown, _) = test_server(false).await;
-    let (transport, legacy_events) =
-        basis_transport::TransportHandle::bind_with_statistics_options(
-            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
-            true,
-            true,
-        )
-        .await
-        .unwrap();
-    let (mut ordered_events, _critical_events) = transport
-        .enable_ordered_admission(basis_transport::OrderedAdmissionConfig {
+    let mut ingress = OrderedIngress::with_limits(
+        &mut state,
+        basis_transport::OrderedAdmissionConfig {
             regular_capacity: 3,
             critical_capacity: 1,
             per_lane: 3,
@@ -295,11 +271,11 @@ async fn replacement_session_releases_old_ordered_admissions_before_new_lane_pro
             critical_per_lane: 1,
             critical_per_peer: 1,
             critical_channel: channels::AUTH_IDENTITY,
-        })
-        .unwrap();
+        },
+    )
+    .await;
+    let transport = &state.transport;
     let mut lifecycle_events = transport.enable_lifecycle_event_queues(16, 16).unwrap();
-    state.transport = transport.clone();
-    replace_leave_worker(&state).await;
 
     // Run only connection admission. Ordered envelopes below stay in the explicit
     // lane queues, modeling the dispatcher with no ordinary worker slots available.
@@ -319,9 +295,7 @@ async fn replacement_session_releases_old_ordered_admissions_before_new_lane_pro
 
     // Hold every ordinary permit while accepted OrderedEvents are staged in the
     // production handler queue without starting a lane head.
-    let worker_limit = std::thread::available_parallelism()
-        .map(|count| (count.get() * 4).clamp(8, 256))
-        .unwrap_or(32);
+    let worker_limit = ordinary_worker_limit();
     let ordinary_workers = Arc::new(Semaphore::new(worker_limit));
     let mut held_workers = Vec::with_capacity(worker_limit);
     for _ in 0..worker_limit {
@@ -350,7 +324,7 @@ async fn replacement_session_releases_old_ordered_admissions_before_new_lane_pro
         old_client
             .send(channels::REGISTRY_CONTROL, &[sequence], true)
             .await;
-        let envelope = tokio::time::timeout(Duration::from_secs(3), ordered_events.recv())
+        let envelope = tokio::time::timeout(Duration::from_secs(3), ingress.ordered.recv())
             .await
             .expect("old ordered message admitted before ACK")
             .expect("ordered ingress remains open");
@@ -382,7 +356,7 @@ async fn replacement_session_releases_old_ordered_admissions_before_new_lane_pro
     new_client
         .send(channels::REGISTRY_CONTROL, &[0], true)
         .await;
-    let first_new = tokio::time::timeout(Duration::from_secs(3), ordered_events.recv())
+    let first_new = tokio::time::timeout(Duration::from_secs(3), ingress.ordered.recv())
         .await
         .expect("replacement lane head gets the remaining global permit")
         .expect("ordered ingress remains open");
@@ -413,7 +387,7 @@ async fn replacement_session_releases_old_ordered_admissions_before_new_lane_pro
         new_client
             .send(channels::REGISTRY_CONTROL, &[sequence], true)
             .await;
-        let envelope = tokio::time::timeout(Duration::from_secs(3), ordered_events.recv())
+        let envelope = tokio::time::timeout(Duration::from_secs(3), ingress.ordered.recv())
             .await
             .expect("replacement lane progresses after retired permits release")
             .expect("ordered ingress remains open");
@@ -437,31 +411,13 @@ async fn replacement_session_releases_old_ordered_admissions_before_new_lane_pro
         .unwrap();
     state.shutdown().await.unwrap();
     let _ = shutdown.send(());
-    drop((legacy_events, old_client, new_client));
+    drop((ingress, old_client, new_client));
 }
 
 #[tokio::test]
 async fn ordered_udp_burst_backpressures_and_retries_in_fifo_order() {
     let (mut state, shutdown, _) = test_server(false).await;
-    let (transport, events) = basis_transport::TransportHandle::bind_with_statistics_options(
-        std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
-        true,
-        true,
-    )
-    .await
-    .unwrap();
-    let (ordered_receiver, critical_receiver) = transport
-        .enable_ordered_admission(basis_transport::OrderedAdmissionConfig {
-            regular_capacity: crate::MAX_PENDING_ORDERED_EVENTS,
-            critical_capacity: crate::MAX_CRITICAL_ORDERED_EVENTS,
-            per_lane: crate::MAX_PENDING_ORDERED_PER_LANE,
-            per_peer: crate::MAX_PENDING_ORDERED_PER_PEER,
-            critical_per_lane: 2,
-            critical_per_peer: 2,
-            critical_channel: channels::AUTH_IDENTITY,
-        })
-        .unwrap();
-    state.transport = transport.clone();
+    let ingress = OrderedIngress::install(&mut state).await;
 
     let release = Arc::new(tokio::sync::Notify::new());
     let handler_release = release.clone();
@@ -470,9 +426,9 @@ async fn ordered_udp_burst_backpressures_and_retries_in_fifo_order() {
     let (stop, stopping) = oneshot::channel();
     let dispatcher = tokio::spawn(crate::event_loop_with_handler(
         state.clone(),
-        events,
-        ordered_receiver,
-        critical_receiver,
+        ingress.events,
+        ingress.ordered,
+        ingress.critical,
         empty_lifecycle_receivers(),
         stopping,
         move |state, event| {
@@ -506,13 +462,6 @@ async fn ordered_udp_burst_backpressures_and_retries_in_fifo_order() {
     const BURST: u16 = 400;
     let mut packets = Vec::with_capacity(BURST as usize);
     for sequence in 0..BURST {
-        let mut payload = NetWriter::new();
-        payload.put_u8(channels::REGISTRY_SUB_SUBSCRIBE);
-        BasisMessageSubscribe {
-            ids: vec![sequence],
-        }
-        .serialize(&mut payload)
-        .unwrap();
         let mut packet = NetWriter::new();
         packet.put_u8(PacketProperty::Channeled as u8);
         packet.put_u16(sequence);
@@ -520,8 +469,8 @@ async fn ordered_udp_burst_backpressures_and_retries_in_fifo_order() {
             channels::REGISTRY_CONTROL,
             DeliveryMethod::ReliableOrdered,
         ));
-        packet.put_bytes(payload.as_slice());
-        packets.push(packet.as_slice().to_vec());
+        packet.put_bytes(&registry_subscription(sequence));
+        packets.push(packet.into_vec());
     }
     for packet in &packets {
         client.socket.send(packet).await.unwrap();
