@@ -17,6 +17,26 @@ use support::{Fault, Live, LIMIT, SILENCE};
 use tokio::io::AsyncWriteExt;
 use tokio::time::{timeout, Instant};
 
+/// Read the two-column summary section of a completed scene or avatar report.
+#[track_caller]
+fn csv_metric(csv: &str, name: &str) -> u64 {
+    let (_, value) = csv
+        .lines()
+        .filter_map(|line| line.split_once(','))
+        .find(|(key, _)| *key == name)
+        .unwrap_or_else(|| panic!("missing metric {name} in {csv}"));
+    value
+        .parse()
+        .unwrap_or_else(|err| panic!("invalid metric {name}={value}: {err}"))
+}
+
+#[test]
+fn csv_metric_matches_whole_names_and_accepts_crlf() {
+    let csv = "metric,value\r\nnear_peers_seen,10\r\nall_near_peers,2\r\nnear_peers,0\r\n";
+    assert_eq!(csv_metric(csv, "near_peers"), 0);
+    assert_eq!(csv_metric(csv, "near_peers_seen"), 10);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticated_client_completes_post_login_mtu_discovery() {
     Live::start("default_password", 1, false, Fault::None)
@@ -380,20 +400,13 @@ async fn actual_clients_forward_avatar_state_and_exact_opus_payload_to_other_pee
                 .await;
                 live.finish().await;
                 let csv = std::fs::read_to_string(live.dir.path().join("avatar.csv")).unwrap();
-                let metric = |name: &str| -> u64 {
-                    csv.lines()
-                        .find_map(|line| line.strip_prefix(&format!("{name},")))
-                        .unwrap()
-                        .parse()
-                        .unwrap()
-                };
                 assert!(
-                    metric("applied_full_items") > 0,
+                    csv_metric(&csv, "applied_full_items") > 0,
                     "observer did not apply forwarded state: {csv}"
                 );
-                assert_eq!(metric("near_peers"), 1);
-                assert_eq!(metric("decode_errors"), 0);
-                assert_eq!(metric("malformed_items"), 0);
+                assert_eq!(csv_metric(&csv, "near_peers"), 1);
+                assert_eq!(csv_metric(&csv, "decode_errors"), 0);
+                assert_eq!(csv_metric(&csv, "malformed_items"), 0);
             })
         })
         .await;
@@ -505,6 +518,7 @@ async fn scene_shutdown_does_not_wait_for_long_interval() {
                         .await
                         .unwrap();
                     if let Ok(csv) = std::fs::read_to_string(&report_path) {
+                        // This report may still be in the middle of a write.
                         if csv.lines().any(|line| line == "sent_messages,1") {
                             break;
                         }
@@ -519,7 +533,7 @@ async fn scene_shutdown_does_not_wait_for_long_interval() {
                 .await
                 .expect("scene shutdown waited for the next 60-second tick");
             let csv = std::fs::read_to_string(live.dir.path().join("scene.csv")).unwrap();
-            assert!(csv.lines().any(|line| line == "sent_messages,1"));
+            assert_eq!(csv_metric(&csv, "sent_messages"), 1);
         })
     })
     .await;
@@ -576,20 +590,13 @@ async fn scene_script_payloads_survive_unreliable_and_reliable_relay() {
                     }
                     live.finish().await;
                     let csv = std::fs::read_to_string(live.dir.path().join("scene.csv")).unwrap();
-                    let metric = |name: &str| -> u64 {
-                        csv.lines()
-                            .find_map(|l| l.strip_prefix(&format!("{name},")))
-                            .unwrap()
-                            .parse()
-                            .unwrap()
-                    };
                     assert!(
-                        metric("received_messages") > 0,
+                        csv_metric(&csv, "received_messages") > 0,
                         "client did not observe scene relay: {csv}"
                     );
-                    assert_eq!(metric("observed_senders"), 1);
-                    assert_eq!(metric("malformed_messages"), 0);
-                    assert_eq!(metric("send_errors"), 0);
+                    assert_eq!(csv_metric(&csv, "observed_senders"), 1);
+                    assert_eq!(csv_metric(&csv, "malformed_messages"), 0);
+                    assert_eq!(csv_metric(&csv, "send_errors"), 0);
                 })
             })
             .await;
@@ -643,18 +650,13 @@ async fn additional_avatar_data_survives_real_client_fanout() {
             .await;
             live.finish().await;
             let csv = std::fs::read_to_string(live.dir.path().join("avatar.csv")).unwrap();
-            let applied: u64 = csv
-                .lines()
-                .find_map(|l| l.strip_prefix("applied_full_items,"))
-                .unwrap()
-                .parse()
-                .unwrap();
+            let applied = csv_metric(&csv, "applied_full_items");
             assert!(
                 applied > 0,
                 "observer did not apply additional avatar state: {csv}"
             );
-            assert!(csv.contains("decode_errors,0"));
-            assert!(csv.contains("malformed_items,0"));
+            assert_eq!(csv_metric(&csv, "decode_errors"), 0);
+            assert_eq!(csv_metric(&csv, "malformed_items"), 0);
         })
     })
     .await;
