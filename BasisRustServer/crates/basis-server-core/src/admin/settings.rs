@@ -242,15 +242,8 @@ impl Edit {
         peer: PeerId,
         body: Bytes,
     ) -> Result<()> {
-        let _serial = state.admin_runtime.config_edits.lock().await;
-        let outcome = if state.config.read().has_file_support {
-            let state = state.clone();
-            tokio::task::spawn_blocking(move || self.commit(&state, &body))
-                .await
-                .context("admin configuration worker failed")??
-        } else {
-            self.commit(state, &body)?
-        };
+        let _serial = state.admin_runtime.persistent_edits.lock().await;
+        let outcome = run_edit(state, body, move |state, body| self.commit(state, body)).await?;
         let field = match outcome {
             Outcome::InvalidRestriction(value) => {
                 return send_admin_text(

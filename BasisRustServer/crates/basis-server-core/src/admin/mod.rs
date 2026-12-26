@@ -20,7 +20,6 @@ use basis_protocol::{
     messages::{AdminRequest, AdminRequestMode, BasisDeserialize, BasisSerialize},
 };
 use basis_server_admin::{GlobalState, LocomotionPolicy};
-use basis_server_resources::DefaultLibrary;
 use basis_transport::{DeliveryMethod, PeerId};
 use bytes::Bytes;
 pub(super) use identity::peer_by_uuid;
@@ -31,7 +30,7 @@ use policy::Action;
 use settings::Setting;
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::Path,
 };
 use tracing::warn;
 pub(super) use wire::send_admin_text;
@@ -45,27 +44,13 @@ pub(super) struct AdminRuntime {
     shouting: RwLock<HashSet<PeerId>>,
     pub(crate) rejoin_population: RwLock<RejoinPopulation>,
     audio: RwLock<GlobalState>,
-    config_edits: tokio::sync::Mutex<()>,
-    library: RwLock<DefaultLibrary>,
-    library_wire: RwLock<Option<Vec<u8>>>,
-    library_path: PathBuf,
+    // Keep commit and broadcast order identical across administrative edits.
+    persistent_edits: tokio::sync::Mutex<()>,
+    library: library::Library,
 }
 
 impl AdminRuntime {
     pub(super) fn load(base_dir: &Path, config: &ServerConfig) -> Result<Self> {
-        let library_path = base_dir.join(ServerConfig::DEFAULT_LIBRARY_FOLDER_NAME);
-        let library = if config.has_file_support {
-            DefaultLibrary::load_xml_dir(&library_path)?
-        } else {
-            DefaultLibrary::default()
-        };
-        let wire = match library.encode_library() {
-            Ok(wire) => Some(wire),
-            Err(error) => {
-                warn!("default library loaded but cannot be broadcast: {error:#}; remove entries to fit the client packet limit");
-                None
-            }
-        };
         Ok(Self {
             queries: Mutex::new(HashMap::new()),
             permission_retries: Mutex::new(HashSet::new()),
@@ -77,10 +62,8 @@ impl AdminRuntime {
                 members: HashSet::new(),
             }),
             audio: RwLock::default(),
-            config_edits: tokio::sync::Mutex::new(()),
-            library: RwLock::new(library),
-            library_wire: RwLock::new(wire),
-            library_path,
+            persistent_edits: tokio::sync::Mutex::new(()),
+            library: library::Library::load(base_dir, config.has_file_support)?,
         })
     }
 
@@ -140,7 +123,7 @@ pub(super) fn refresh_rejoin_population(state: &ServerState) {
 }
 
 pub(super) async fn broadcast_live_policy(state: &ServerState) {
-    let _serial = state.admin_runtime.config_edits.lock().await;
+    let _serial = state.admin_runtime.persistent_edits.lock().await;
     let policy = {
         let mut config = state.config.write();
         let policy = LocomotionPolicy::from(&*config);
@@ -186,8 +169,7 @@ pub(super) async fn send_join_state(state: &ServerState, peer: PeerId) -> Result
             send_admin_payload_to_peer(state, peer, mode_payload(mode, target, target)).await?;
         }
     }
-    let wire = state.admin_runtime.library_wire.read().clone();
-    if let Some(wire) = wire {
+    if let Some(wire) = state.admin_runtime.library.wire() {
         state
             .transport
             .send(
@@ -199,6 +181,22 @@ pub(super) async fn send_join_state(state: &ServerState, peer: PeerId) -> Result
             .await?;
     }
     Ok(())
+}
+
+/// Disk-backed edits run on a worker. Memory-only servers can apply the same
+/// operation directly without scheduling work or touching the filesystem.
+async fn run_edit<T: Send + 'static>(
+    state: &ServerState,
+    body: Bytes,
+    apply: impl FnOnce(&ServerState, &[u8]) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    if !state.config.read().has_file_support {
+        return apply(state, &body);
+    }
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || apply(&state, &body))
+        .await
+        .context("admin persistence worker failed")?
 }
 
 pub(super) async fn handle_admin_message(
@@ -224,10 +222,14 @@ pub(super) async fn handle_admin_message(
         }
     }
 
+    let body_start = payload.len() - reader.remaining();
     match rule.action {
         Action::Edit(edit) => {
-            let body = payload.slice(payload.len() - reader.remaining()..);
-            edit.execute(state, peer, body).await?;
+            edit.execute(state, peer, payload.slice(body_start..))
+                .await?
+        }
+        Action::Library => {
+            library::handle_library(state, peer, mode, payload.slice(body_start..)).await?
         }
         Action::Read(field) => {
             send_admin_payload_to_peer(state, peer, field.current(state)).await?
@@ -243,7 +245,6 @@ pub(super) async fn handle_admin_message(
         Action::Rename => moderation::handle_rename(state, peer, &mut reader).await?,
         Action::Announce => moderation::announce(state, peer, mode, &mut reader).await?,
         Action::Allowlist => moderation::change_allowlist(state, mode, &mut reader).await?,
-        Action::Library => library::handle_library(state, peer, mode, &mut reader).await?,
         Action::QueryPermission => permissions::handle_query(state, peer, &mut reader).await?,
         Action::Permissions => permissions::send_permissions_snapshot(state, peer).await?,
         Action::EditPermissions => permissions::edit(state, peer, mode, &mut reader).await?,

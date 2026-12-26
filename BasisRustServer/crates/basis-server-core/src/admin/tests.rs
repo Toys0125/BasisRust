@@ -6,6 +6,8 @@ use crate::ConnectedPeer;
 use basis_protocol::messages::{ClientMetaDataMessage, ReadyMessage};
 use basis_server_admin::ModerationLists;
 use basis_server_permissions::PermissionManager;
+use basis_server_resources::DefaultLibrary;
+use std::path::PathBuf;
 use std::{
     fs,
     sync::Arc,
@@ -523,8 +525,8 @@ async fn oversized_existing_library_starts_and_can_be_reduced_without_data_loss(
     }
     assert!(library.encode_library().is_err());
     let (state, shutdown) = ServerState::start(test_config(true), &dir).await.unwrap();
-    assert_eq!(state.admin_runtime.library.read().entries.len(), 3);
-    assert!(state.admin_runtime.library_wire.read().is_none());
+    assert_eq!(state.admin_runtime.library.item_count(), 3);
+    assert!(state.admin_runtime.library.wire().is_none());
     add_peer(&state, 1, "admin");
     state.permissions.add_user_to_group("admin", "admin");
     for i in 0..2 {
@@ -536,8 +538,8 @@ async fn oversized_existing_library_starts_and_can_be_reduced_without_data_loss(
             DefaultLibrary::load_xml_dir(&path).unwrap().entries.len(),
             2 - i
         );
-        assert_eq!(state.admin_runtime.library.read().entries.len(), 2 - i);
-        assert_eq!(state.admin_runtime.library_wire.read().is_some(), i == 1);
+        assert_eq!(state.admin_runtime.library.item_count(), 2 - i);
+        assert_eq!(state.admin_runtime.library.wire().is_some(), i == 1);
     }
     state.shutdown().await.unwrap();
     let _ = shutdown.send(());
@@ -596,13 +598,15 @@ async fn config_policy_and_library_actions_persist_and_reload() {
     assert_eq!(library.entries.len(), 1);
     assert_eq!(library.entries[0].password, "secret");
     // Reject an oversized broadcast before changing the files or live library.
+    let previous_packet = state.admin_runtime.library.wire();
     request(&state, 1, AdminRequestMode::AddDefaultLibraryItem, |w| {
         w.put_u8(1);
         w.put_string(&"x".repeat(60_000)).unwrap();
         w.put_string(&"p".repeat(10_000)).unwrap();
     })
     .await;
-    assert_eq!(state.admin_runtime.library.read().entries.len(), 1);
+    assert_eq!(state.admin_runtime.library.item_count(), 1);
+    assert_eq!(state.admin_runtime.library.wire(), previous_packet);
     assert_eq!(
         DefaultLibrary::load_xml_dir(&dir.join("defaultlibrary"))
             .unwrap()
@@ -777,6 +781,75 @@ async fn lock_commands_update_only_their_basisvr_wire_position_without_files() {
     expected[7] = 0xad;
     expected[8] = 2;
     assert_eq!(Setting::Locks.current(&state), expected);
+    state.shutdown().await.unwrap();
+    let _ = shutdown.send(());
+    assert!(!dir.exists());
+}
+
+#[tokio::test]
+async fn concurrent_library_edits_publish_the_committed_contents_for_late_joins() {
+    let (state, shutdown, dir) = test_server(true).await;
+    for (id, name) in [(1, "first"), (2, "second")] {
+        add_peer(&state, id, name);
+        state.permissions.add_user_to_group(name, "admin");
+    }
+    let add = |id, url: &'static str| {
+        request(
+            &state,
+            id,
+            AdminRequestMode::AddDefaultLibraryItem,
+            move |writer| {
+                writer.put_u8(1);
+                writer.put_string(url).unwrap();
+                writer.put_string("").unwrap();
+            },
+        )
+    };
+    tokio::join!(add(1, "https://example/one"), add(2, "https://example/two"));
+    let items =
+        DefaultLibrary::load_xml_dir(&dir.join(ServerConfig::DEFAULT_LIBRARY_FOLDER_NAME)).unwrap();
+    assert_eq!(items.entries.len(), 2);
+    let expected = items.encode_library().unwrap();
+    assert_eq!(
+        state.admin_runtime.library.wire().as_deref(),
+        Some(expected.as_slice())
+    );
+    state.shutdown().await.unwrap();
+    let _ = shutdown.send(());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn memory_only_library_updates_and_removals_replace_the_join_packet_without_files() {
+    let (state, shutdown, dir) = test_server(false).await;
+    add_peer(&state, 1, "admin");
+    state.permissions.add_user_to_group("admin", "admin");
+    let library = &state.admin_runtime.library;
+    let initial = library.wire();
+    request(
+        &state,
+        1,
+        AdminRequestMode::AddDefaultLibraryItem,
+        |writer| {
+            writer.put_u8(1);
+            writer.put_string("https://example/world").unwrap();
+            writer.put_string("").unwrap();
+        },
+    )
+    .await;
+    assert_eq!(library.item_count(), 1);
+    assert_ne!(library.wire(), initial);
+    request(
+        &state,
+        1,
+        AdminRequestMode::RemoveDefaultLibraryItem,
+        |writer| {
+            writer.put_string("https://example/world").unwrap();
+        },
+    )
+    .await;
+    assert_eq!(library.item_count(), 0);
+    assert_eq!(library.wire(), initial);
     state.shutdown().await.unwrap();
     let _ = shutdown.send(());
     assert!(!dir.exists());
