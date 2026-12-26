@@ -26,6 +26,7 @@ mod linux_udp;
 use linux_udp::send_raw_dontwait;
 mod unreliable;
 pub use unreliable::clear_current_thread_send_scratch;
+mod lifecycle;
 mod pre_auth;
 mod reliable_send;
 #[cfg(test)]
@@ -2342,26 +2343,7 @@ impl TransportHandle {
             // This accept never became visible to its caller, so it owns rollback only while
             // the exact state inserted above is still current. A concurrent remote disconnect
             // or replacement has already claimed its own lifecycle cleanup and owns recycling.
-            let rolled_back = {
-                let _allocation = self.peer_allocation.lock();
-                let current = self.peers.get(&id).map(|peer| peer.clone());
-                if current
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &session.state))
-                    && session.state.read_gate.close_and_claim_cleanup()
-                {
-                    self.peers.remove(&id);
-                    if self.by_addr.get(&request.remote_addr).map(|peer| *peer) == Some(id) {
-                        self.by_addr.remove(&request.remote_addr);
-                    }
-                    self.retire_peer_id(id);
-                    true
-                } else {
-                    false
-                }
-            };
-            if rolled_back {
-                session.state.clear_ordered_reorder();
+            if self.claim_and_retire(&session) {
                 session.wait_for_read_leases().await;
                 self.recycle_peer_id(id);
             }
@@ -2428,10 +2410,8 @@ impl TransportHandle {
 
     pub async fn reject_payload(&self, request: &ConnectionRequest, payload: &[u8]) -> Result<()> {
         self.remove_pending_request(request);
-        let mut writer = NetWriter::with_capacity(payload.len() + 9);
-        writer.put_u8(PacketProperty::Disconnect as u8 | (request.connection_number << 5));
-        writer.put_i64(request.connect_time);
-        writer.put_bytes(payload);
+        let writer =
+            lifecycle::disconnect_packet(request.connection_number, request.connect_time, payload);
         self.send_raw_to(writer.as_slice(), request.remote_addr)
             .await?;
         Ok(())
@@ -2588,24 +2568,15 @@ impl TransportHandle {
     pub async fn disconnect_session(&self, session: &PeerSession, reason: &str) -> Result<bool> {
         let mut payload = NetWriter::new();
         payload.put_string(reason)?;
-        let state = {
-            let _allocation = self.peer_allocation.lock();
-            let Some(state) = self.peers.get(&session.peer).map(|current| current.clone()) else {
-                return Ok(false);
-            };
-            if !Arc::ptr_eq(&state, &session.state) || !state.read_gate.close_and_claim_cleanup() {
-                return Ok(false);
-            }
-            self.peers.remove(&session.peer);
-            self.by_addr.remove(&state.addr);
-            self.retire_peer_id(session.peer);
-            state
-        };
-        state.clear_ordered_reorder();
-        let mut writer = NetWriter::with_capacity(payload.len() + 9);
-        writer.put_u8(PacketProperty::Disconnect as u8 | (state.connection_number << 5));
-        writer.put_i64(state.connect_time);
-        writer.put_bytes(payload.as_slice());
+        if !self.claim_and_retire(session) {
+            return Ok(false);
+        }
+        let state = &session.state;
+        let writer = lifecycle::disconnect_packet(
+            state.connection_number,
+            state.connect_time,
+            payload.as_slice(),
+        );
         if let Err(err) = self.send_raw_to(writer.as_slice(), state.addr).await {
             // Removal and cleanup ownership have already committed; a failed courtesy packet
             // must not strand a closed session in the transport map or suppress app cleanup.
@@ -2628,42 +2599,16 @@ impl TransportHandle {
         const REASON: &str = "invalid reliable fragment sequence";
         let mut payload = NetWriter::new();
         payload.put_string(REASON)?;
-        let lifecycle_senders = self.lifecycle_senders();
-        let disconnect_tx = lifecycle_senders
-            .as_ref()
-            .map_or(tx, |senders| &senders.disconnects);
-        // Rejected reliable fragments remain uncommitted/unACKed. Retry on the
-        // next retransmit/drain pass instead of parking a UDP worker or dispatcher.
-        let Some(permit) = try_reserve_lifecycle_event(disconnect_tx)? else {
+        // A full lifecycle queue leaves the fragment uncommitted for retry.
+        if !self.retire_with_event(tx, session, DisconnectReason::Rejected(REASON.to_owned()))? {
             return Ok(false);
-        };
-        let state = {
-            let _allocation = self.peer_allocation.lock();
-            let Some(state) = self.peers.get(&session.peer).map(|current| current.clone()) else {
-                return Ok(false);
-            };
-            if !Arc::ptr_eq(&state, &session.state)
-                || self.by_addr.get(&state.addr).map(|id| *id) != Some(session.peer)
-                || state.read_gate.is_closed()
-            {
-                return Ok(false);
-            }
-            state.read_gate.close_admission();
-            self.peers.remove(&session.peer);
-            self.by_addr.remove(&state.addr);
-            self.retire_peer_id(session.peer);
-            state
-        };
-        state.clear_ordered_reorder();
-        permit.send(ServerEvent::PeerDisconnected {
-            peer: session.peer,
-            session: session.clone(),
-            reason: DisconnectReason::Rejected(REASON.to_owned()),
-        });
-        let mut writer = NetWriter::with_capacity(payload.len() + 9);
-        writer.put_u8(PacketProperty::Disconnect as u8 | (state.connection_number << 5));
-        writer.put_i64(state.connect_time);
-        writer.put_bytes(payload.as_slice());
+        }
+        let state = &session.state;
+        let writer = lifecycle::disconnect_packet(
+            state.connection_number,
+            state.connect_time,
+            payload.as_slice(),
+        );
         if let Err(err) = self.send_control_reply(writer.as_slice(), state.addr).await {
             warn!(
                 peer = session.peer,
@@ -2918,7 +2863,7 @@ fn connected_peer(
 ) -> Option<Arc<PeerState>> {
     let id = *handle.by_addr.get(&addr)?;
     let peer = handle.peers.get(&id)?.clone();
-    matches_connection(handle, &peer, connection_number).then_some(peer)
+    (peer.addr == addr && matches_connection(handle, &peer, connection_number)).then_some(peer)
 }
 
 #[inline]
@@ -3123,194 +3068,24 @@ async fn dispatch_wire_frame(
 ) -> Result<()> {
     match property {
         PacketProperty::ConnectRequest => {
-            if !handle.pre_auth_limiter.lock().allow(
-                remote_addr.ip(),
-                pre_auth::Kind::Connection,
-                Instant::now(),
-            ) {
-                return Ok(());
-            }
-            match parse_connect_request(bytes) {
-                ConnectRequestParse::Ok(parsed) => {
-                    if let Some(existing_peer_id) = handle.by_addr.get(&remote_addr).map(|p| *p) {
-                        if let Some(existing_peer) = handle.peers.get(&existing_peer_id) {
-                            if parsed.connect_time == existing_peer.connect_time {
-                                let accept = build_connect_accept(
-                                    existing_peer.connection_number,
-                                    existing_peer.connect_time,
-                                    existing_peer.id,
-                                );
-                                handle
-                                    .send_control_reply(accept.as_slice(), remote_addr)
-                                    .await?;
-                                return Ok(());
-                            }
-                            if parsed.connect_time < existing_peer.connect_time {
-                                return Ok(());
-                            }
-                        }
-                    }
-                    let request = ConnectionRequest {
-                        remote_addr,
-                        payload: Bytes::copy_from_slice(parsed.payload),
-                        connection_number,
-                        connect_time: parsed.connect_time,
-                        local_peer_id: parsed.local_peer_id,
-                    };
-                    let retired_session = {
-                        // Commit replacement teardown only once both admission and event
-                        // capacity are reserved. Serialize against concurrent accepts.
-                        let _allocation = handle.peer_allocation.lock();
-                        let old_peer_id = handle.by_addr.get(&remote_addr).map(|p| *p);
-                        if old_peer_id.is_some_and(|id| {
-                            handle
-                                .peers
-                                .get(&id)
-                                .is_some_and(|peer| parsed.connect_time <= peer.connect_time)
-                        }) {
-                            return Ok(());
-                        }
-                        let now = Instant::now();
-                        let mut pending = handle.pending_requests.lock();
-                        pending.retain(|_, request| request.expires_at > now);
-                        // Coalesce retries while queued. A newer generation can retry once
-                        // this request finishes or expires, rather than adding unlimited events.
-                        if pending.contains_key(&remote_addr)
-                            || pending.len() >= pre_auth::MAX_PENDING_REQUESTS
-                        {
-                            return Ok(());
-                        }
-                        let event_count = if old_peer_id.is_some() { 2 } else { 1 };
-                        let lifecycle_senders = handle.lifecycle_senders();
-                        let mut connection_permit = None;
-                        let mut disconnect_permit = None;
-                        let mut legacy_permits = None;
-                        if let Some(senders) = lifecycle_senders.as_ref() {
-                            let Some(permit) = try_reserve_lifecycle_event(&senders.connections)?
-                            else {
-                                return Ok(());
-                            };
-                            connection_permit = Some(permit);
-                            if old_peer_id.is_some() {
-                                let Some(permit) =
-                                    try_reserve_lifecycle_event(&senders.disconnects)?
-                                else {
-                                    return Ok(());
-                                };
-                                disconnect_permit = Some(permit);
-                            }
-                        } else {
-                            let Some(permits) = reserve_pre_auth_events(tx, event_count)? else {
-                                return Ok(());
-                            };
-                            legacy_permits = Some(permits);
-                        }
-                        pending.insert(
-                            remote_addr,
-                            PendingRequestInfo {
-                                connect_time: parsed.connect_time,
-                                connection_number,
-                                expires_at: now + pre_auth::REQUEST_TTL,
-                            },
-                        );
-                        let mut retired_session = None;
-                        if let Some(id) = old_peer_id {
-                            if let Some((_, old_peer)) = handle.peers.remove(&id) {
-                                old_peer.read_gate.close_admission();
-                                handle.by_addr.remove(&old_peer.addr);
-                                handle.retire_peer_id(id);
-                                let session = PeerSession {
-                                    peer: id,
-                                    state: old_peer,
-                                };
-                                let event = ServerEvent::PeerDisconnected {
-                                    peer: id,
-                                    session: session.clone(),
-                                    reason: DisconnectReason::Remote,
-                                };
-                                if let Some(permit) = disconnect_permit.take() {
-                                    permit.send(event);
-                                } else if let Some(permits) = &mut legacy_permits {
-                                    permits.next().unwrap().send(event);
-                                }
-                                retired_session = Some(session);
-                            }
-                        }
-                        if let Some(permit) = connection_permit {
-                            permit.send(ServerEvent::ConnectionRequest(request));
-                        } else if let Some(permits) = &mut legacy_permits {
-                            permits
-                                .next()
-                                .unwrap()
-                                .send(ServerEvent::ConnectionRequest(request));
-                        }
-                        retired_session
-                    };
-                    if let Some(session) = retired_session {
-                        session.state.clear_ordered_reorder();
-                    }
-                }
-                ConnectRequestParse::InvalidProtocol => {
-                    send_simple_property(handle, remote_addr, PacketProperty::InvalidProtocol)
-                        .await?;
-                }
-                ConnectRequestParse::Malformed => {}
-            }
+            handle
+                .receive_connection_request(tx, remote_addr, connection_number, bytes)
+                .await?;
         }
         PacketProperty::Disconnect => {
             let Some(peer) = active_peer else {
                 return Ok(());
             };
-            let peer_id = &peer.id;
-            if !disconnect_matches(peer, bytes, connection_number) {
+            if peer.addr != remote_addr || !disconnect_matches(peer, bytes, connection_number) {
                 return Ok(());
             }
-            // Reserve outside the lock, then publish removal and its event together.
-            // A concurrent replacement must not overtake this disconnect event.
-            let lifecycle_senders = handle.lifecycle_senders();
-            let disconnect_tx = lifecycle_senders
-                .as_ref()
-                .map_or(tx, |senders| &senders.disconnects);
-            let permit = match disconnect_tx.try_reserve() {
-                Ok(permit) => permit,
-                Err(mpsc::error::TrySendError::Full(())) => {
-                    #[cfg(test)]
-                    handle
-                        .hooks
-                        .event_full_count
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Ok(());
-                }
-                Err(mpsc::error::TrySendError::Closed(())) => {
-                    return Err(TransportError::EventChannelClosed);
-                }
+            let session = PeerSession {
+                peer: peer.id,
+                state: peer.clone(),
             };
-            let session = {
-                let _allocation = handle.peer_allocation.lock();
-                if handle.by_addr.get(&remote_addr).map(|p| *p) != Some(*peer_id)
-                    || !handle.peers.get(peer_id).is_some_and(|current| {
-                        Arc::ptr_eq(&current, peer)
-                            && disconnect_matches(&current, bytes, connection_number)
-                    })
-                {
-                    return Ok(());
-                }
-                peer.read_gate.close_admission();
-                handle.peers.remove(peer_id);
-                handle.by_addr.remove(&remote_addr);
-                handle.retire_peer_id(*peer_id);
-                PeerSession {
-                    peer: *peer_id,
-                    state: peer.clone(),
-                }
-            };
-            session.state.clear_ordered_reorder();
-            permit.send(ServerEvent::PeerDisconnected {
-                peer: *peer_id,
-                session,
-                reason: DisconnectReason::Remote,
-            });
-            send_simple_property(handle, remote_addr, PacketProperty::ShutdownOk).await?;
+            if handle.retire_with_event(tx, &session, DisconnectReason::Remote)? {
+                send_simple_property(handle, remote_addr, PacketProperty::ShutdownOk).await?;
+            }
         }
         PacketProperty::Ping => {
             let Some(peer) = active_peer else {
@@ -5137,48 +4912,22 @@ async fn timeout_loop(handle: TransportHandle, tx: mpsc::Sender<ServerEvent>) {
             if cursor == end {
                 cursor = 0;
             }
-            let expired = handle.peers.get(&peer_id).is_some_and(|peer| {
-                now.duration_since(*peer.last_seen.lock()) > handle.disconnect_timeout
-            });
-            if !expired {
-                continue;
-            }
-            let lifecycle_senders = handle.lifecycle_senders();
-            let disconnect_tx = lifecycle_senders
-                .as_ref()
-                .map_or(&tx, |senders| &senders.disconnects);
-            let permit = match disconnect_tx.try_reserve() {
-                Ok(permit) => permit,
-                Err(mpsc::error::TrySendError::Full(())) => continue,
-                Err(mpsc::error::TrySendError::Closed(())) => return,
-            };
-            let retired = {
-                let _allocation = handle.peer_allocation.lock();
-                // Queue backpressure may have delayed this timeout. Recheck liveness
-                // and generation (a recycled ID has a fresh timestamp) before removal.
-                if !handle.peers.get(&peer_id).is_some_and(|peer| {
-                    Instant::now().duration_since(*peer.last_seen.lock())
-                        > handle.disconnect_timeout
-                }) {
-                    continue;
-                }
-                handle.peers.remove(&peer_id).map(|(_, peer)| {
-                    peer.read_gate.close_admission();
-                    handle.by_addr.remove(&peer.addr);
-                    handle.retire_peer_id(peer_id);
-                    peer
-                })
-            };
-            if let Some(peer) = retired {
-                peer.clear_ordered_reorder();
-                permit.send(ServerEvent::PeerDisconnected {
+            // Clone only expired sessions. Retirement rechecks both the incarnation
+            // and its last activity after reserving capacity.
+            let expired = handle.peers.get(&peer_id).and_then(|peer| {
+                let idle = now.saturating_duration_since(*peer.last_seen.lock());
+                (idle > handle.disconnect_timeout).then(|| PeerSession {
                     peer: peer_id,
-                    session: PeerSession {
-                        peer: peer_id,
-                        state: peer,
-                    },
-                    reason: DisconnectReason::Timeout,
-                });
+                    state: peer.clone(),
+                })
+            });
+            if let Some(session) = expired {
+                if handle
+                    .retire_with_event(&tx, &session, DisconnectReason::Timeout)
+                    .is_err()
+                {
+                    return;
+                }
             }
         }
     }
@@ -11915,6 +11664,49 @@ mod tests {
             .unwrap()
             .unwrap();
         handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn timeout_retirement_rechecks_activity_and_incarnation_after_queue_pressure() {
+        let (handle, _) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
+        handle.shutdown();
+        let peer = test_peer_state(9);
+        let addr = peer.addr;
+        handle.by_addr.insert(addr, peer.id);
+        handle.peers.insert(peer.id, peer.clone());
+        let session = handle.peer_session(peer.id).unwrap();
+        let expired = Instant::now() - handle.disconnect_timeout - Duration::from_secs(1);
+        *peer.last_seen.lock() = expired;
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(ServerEvent::PeerConnected(peer.id)).unwrap();
+        let retire = |session: &PeerSession| {
+            handle
+                .retire_with_event(&tx, session, DisconnectReason::Timeout)
+                .unwrap()
+        };
+        assert!(!retire(&session));
+        assert!(!peer.read_gate.is_closed());
+        rx.try_recv().unwrap();
+        *peer.last_seen.lock() = Instant::now();
+        assert!(!retire(&session));
+        assert_eq!(tx.capacity(), 1);
+        *peer.last_seen.lock() = expired;
+        let replacement = test_peer_state(peer.id);
+        *replacement.last_seen.lock() = expired;
+        handle.peers.insert(peer.id, replacement.clone());
+        assert!(!retire(&session));
+        assert!(rx.try_recv().is_err());
+        assert!(!replacement.read_gate.is_closed());
+        let current = handle.peer_session(peer.id).unwrap();
+        assert!(retire(&current));
+        assert!(!retire(&current));
+        assert!(replacement.read_gate.is_closed());
+        assert!(!handle.by_addr.contains_key(&addr));
+        assert!(matches!(rx.try_recv(), Ok(ServerEvent::PeerDisconnected {
+            session, reason: DisconnectReason::Timeout, ..
+        }) if session.same_connection(&current)));
+        assert!(handle.close_session_admission(&current));
+        assert!(!handle.close_session_admission(&current));
     }
 
     #[tokio::test]
