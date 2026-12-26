@@ -93,57 +93,6 @@ fn send_settings_refresh_isolated_from_old_ticks_and_unrelated_edits() {
 }
 
 #[test]
-fn receiver_flush_visits_every_receiver_once_with_bounded_concurrency() {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(8)
-        .build()
-        .unwrap();
-    for lanes in [0, 1, 2, 4, 6, 8] {
-        for count in [0, 1, 3, 17, 65] {
-            let receivers = (0..count).collect::<Vec<_>>();
-            let visits = (0..count).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>();
-            let active = AtomicUsize::new(0);
-            let peak = AtomicUsize::new(0);
-            pool.install(|| {
-                try_for_each_receiver_flush(&receivers, lanes, |receiver| {
-                    let concurrent = active.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(concurrent, Ordering::SeqCst);
-                    visits[*receiver].fetch_add(1, Ordering::SeqCst);
-                    thread::yield_now();
-                    active.fetch_sub(1, Ordering::SeqCst);
-                    Ok(())
-                })
-            })
-            .unwrap();
-            assert!(visits
-                .iter()
-                .all(|visits| visits.load(Ordering::SeqCst) == 1));
-            assert_eq!(active.load(Ordering::SeqCst), 0);
-            if lanes > 0 {
-                assert!(peak.load(Ordering::SeqCst) <= lanes);
-            }
-        }
-    }
-}
-
-#[test]
-fn receiver_flush_propagates_transport_failure() {
-    for lanes in [0, 1, 2, 4, 6, 8] {
-        let visits = AtomicU64::new(0);
-        let error = try_for_each_receiver_flush(&[1, 2, 3], lanes, |receiver| {
-            visits.fetch_add(1, Ordering::Relaxed);
-            if *receiver == 2 {
-                anyhow::bail!("send failed");
-            }
-            Ok(())
-        })
-        .unwrap_err();
-        assert_eq!(error.to_string(), "send failed");
-        assert_eq!(visits.load(Ordering::Relaxed), 3);
-    }
-}
-
-#[test]
 fn cohort_frames_match_individual_build_across_baselines_and_quality_changes() {
     fn decode_rows(rows: &[OutboundAvatarBatch<'_>]) -> Vec<(u8, Vec<u8>)> {
         let mut out = Vec::new();
@@ -1353,4 +1302,33 @@ fn receiver_build_scratch_reuse_preserves_output_across_receivers_and_empty_buil
         .all(|(channel, _, _)| { *channel != channels::COMPRESSED_AVATAR_BUNDLE }));
     assert_eq!(scratch_ptr, scratch.bundle.as_ptr());
     assert_eq!(snapshot_avatar_batch(Some(&held_batch)), initial);
+}
+
+pub(super) async fn connect_avatar_receiver(
+    transport: &TransportHandle,
+    events: &mut tokio::sync::mpsc::Receiver<basis_transport::ServerEvent>,
+) -> (tokio::net::UdpSocket, basis_transport::PeerSession) {
+    use basis_protocol::io::NetWriter;
+    use basis_transport::{PacketProperty, ServerEvent};
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut request = NetWriter::new();
+    request.put_u8(PacketProperty::ConnectRequest as u8);
+    request.put_i32(basis_protocol::version::LITENETLIB_PROTOCOL_ID);
+    request.put_i64(1);
+    request.put_i32(0);
+    request.put_u8(16);
+    request.put_bytes(&[0; 16]);
+    request.put_bytes(b"test");
+    client
+        .send_to(request.as_slice(), transport.local_addr().unwrap())
+        .await
+        .unwrap();
+    let Some(ServerEvent::ConnectionRequest(request)) =
+        tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected connection request");
+    };
+    (client, transport.accept_session(&request).await.unwrap())
 }

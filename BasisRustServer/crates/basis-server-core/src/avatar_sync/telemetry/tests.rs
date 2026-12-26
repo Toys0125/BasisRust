@@ -1,7 +1,10 @@
 use super::*;
 #[cfg(target_os = "linux")]
 use crate::avatar_sync::{flush_receiver_groups_parallel, OutboundAvatarBatch, OutboundAvatarSend};
-use crate::avatar_sync::{tests::receiver_build_test_config, AvatarSyncConfig};
+use crate::avatar_sync::{
+    tests::{connect_avatar_receiver, receiver_build_test_config},
+    AvatarSyncConfig,
+};
 use basis_protocol::{avatar::BitQuality, channels};
 use basis_transport::TransportHandle;
 #[cfg(target_os = "linux")]
@@ -83,35 +86,6 @@ fn late_observer_does_not_shift_the_server_capture() {
     assert_eq!(diagnostics.observer_id.get(), Some(&42));
     assert_eq!(diagnostics.state.lock().started_at, Some(start));
     std::fs::remove_dir_all(dir).unwrap();
-}
-
-async fn connect_avatar_receiver(
-    transport: &TransportHandle,
-    events: &mut tokio::sync::mpsc::Receiver<basis_transport::ServerEvent>,
-) -> (tokio::net::UdpSocket, basis_transport::PeerSession) {
-    use basis_protocol::io::NetWriter;
-    use basis_transport::{PacketProperty, ServerEvent};
-    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let mut request = NetWriter::new();
-    request.put_u8(PacketProperty::ConnectRequest as u8);
-    request.put_i32(basis_protocol::version::LITENETLIB_PROTOCOL_ID);
-    request.put_i64(1);
-    request.put_i32(0);
-    request.put_u8(16);
-    request.put_bytes(&[0; 16]);
-    request.put_bytes(b"test");
-    client
-        .send_to(request.as_slice(), transport.local_addr().unwrap())
-        .await
-        .unwrap();
-    let Some(ServerEvent::ConnectionRequest(request)) =
-        tokio::time::timeout(Duration::from_secs(2), events.recv())
-            .await
-            .unwrap()
-    else {
-        panic!("expected connection request");
-    };
-    (client, transport.accept_session(&request).await.unwrap())
 }
 
 #[cfg(target_os = "linux")]
