@@ -101,6 +101,10 @@ pub(super) fn checkout(repo: &str, requested: Option<&str>, paths: &[&str]) -> R
     sparse.extend_from_slice(paths);
     git(dir.path(), &sparse)?;
     git(dir.path(), &["checkout", "--detach", "FETCH_HEAD"])?;
+    println!(
+        "Revision: {}",
+        git(dir.path(), &["rev-parse", "HEAD"])?.trim()
+    );
     Ok(dir)
 }
 

@@ -89,6 +89,10 @@ fn nested_default_branch_exact_revision_and_alternate_rust_repo() {
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("branch: release/nested"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("Revision: {revision}")),
+        "{stdout}"
+    );
     assert!(stdout.contains("PASS:"), "{stdout}");
 
     // Committed Rust and C# sources must be independent of edits to the working copy.
@@ -117,6 +121,58 @@ fn filtering_remote_can_supply_omitted_blobs_for_both_repositories() {
     let output = check(repo, &["--rust-repo", "."]);
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("PASS:"));
+}
+
+#[test]
+fn protocol_permission_registry_and_initialized_fields_are_checked() {
+    let dir = fixture();
+    let repo = dir.path();
+    // BasisVR a7bef0d507 defines the constants in Protocol and refers to them from Security.
+    write(
+        repo,
+        "Basis Server/BasisNetworkServer/Security/PermissionManager.cs",
+        "private static readonly string[] DefaultGroupNodes = { PermNodes.help };",
+    );
+    write(
+        repo,
+        "Basis Server/BasisNetworkCore/Protocol/PermNodes.cs",
+        "public const string help = \"basis.command.help\";",
+    );
+    write(
+        repo,
+        "Basis Server/BasisNetworkCore/Protocol/BasisNetworkCommons.cs",
+        "public const byte AnnounceVoiceChannel = 4;",
+    );
+    write(
+        repo,
+        "Basis Server/BasisNetworkCore/Configuration/BasisServerConfiguration.cs",
+        "public string ServerUUID = Guid.NewGuid().ToString(\"N\");\npublic void Save() {}",
+    );
+    git(repo, &["add", "Basis Server"]);
+    git(
+        repo,
+        &["commit", "--no-gpg-sign", "-m", "protocol registry"],
+    );
+    let rust = repo.join("BasisRustServer/crates/basis-protocol/src");
+    write(&rust, "channels.rs", "pub const SHOUT_VOICE: u8 = 4;");
+    let output = check(repo, &[]);
+    assert!(output.status.success(), "{output:?}");
+
+    write(&rust, "channels.rs", "pub const SHOUT_VOICE: u8 = 5;");
+    write(&rust, "permissions.rs", "");
+    write(&rust, "config.rs", "");
+    let output = check(repo, &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("missing permission node in Rust: basis.command.help"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("AnnounceVoiceChannel=4, Rust SHOUT_VOICE=5"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("ServerUUID"), "{stdout}");
 }
 
 #[test]

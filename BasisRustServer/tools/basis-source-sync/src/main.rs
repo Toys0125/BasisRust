@@ -2,7 +2,7 @@ mod source;
 
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -169,14 +169,26 @@ fn check_permission_nodes(
     rust_source: &Path,
     findings: &mut Vec<Finding>,
 ) -> Result<()> {
-    let csharp = fs::read_to_string(
-        temp_dir
-            .join("Basis Server")
-            .join("BasisNetworkServer")
-            .join("Security")
-            .join("PermissionManager.cs"),
-    )
-    .context("reading PermissionManager.cs from cloned branch")?;
+    // BasisVR a7bef0d507 keeps node literals in PermNodes. Also check the older manager layout.
+    let mut nodes = BTreeSet::new();
+    for file in [
+        "BasisNetworkCore/Protocol/PermNodes.cs",
+        "BasisNetworkServer/Security/PermissionManager.cs",
+    ] {
+        let path = temp_dir.join("Basis Server").join(file);
+        if path.try_exists()? {
+            let csharp = fs::read_to_string(&path).with_context(|| format!("reading {file}"))?;
+            nodes.extend(
+                extract_csharp_string_consts(&csharp)
+                    .into_iter()
+                    .filter(|value| value.starts_with("basis.")),
+            );
+        }
+    }
+    ensure!(
+        !nodes.is_empty(),
+        "no C# permission nodes found in PermNodes.cs or PermissionManager.cs"
+    );
     let rust = fs::read_to_string(
         rust_source
             .join("crates")
@@ -186,14 +198,6 @@ fn check_permission_nodes(
     )
     .context("reading Rust permissions.rs")?;
 
-    let mut nodes = extract_csharp_string_consts(&csharp)
-        .into_iter()
-        .filter(|value| value.starts_with("basis."))
-        .peekable();
-    ensure!(
-        nodes.peek().is_some(),
-        "no C# permission nodes found in PermissionManager.cs"
-    );
     for value in nodes {
         if !rust.contains(&format!("\"{value}\"")) {
             findings.push(Finding {
@@ -347,7 +351,8 @@ fn extract_csharp_string_consts(text: &str) -> Vec<String> {
 fn extract_public_config_fields(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
+        // Ignore calls in field initializers (e.g. ServerUUID = Guid.NewGuid().ToString(...)).
+        let line = line.split(['=', '/']).next().unwrap_or_default().trim();
         if !line.starts_with("public ")
             || line.starts_with("public const ")
             || line.contains('(')
@@ -355,10 +360,7 @@ fn extract_public_config_fields(text: &str) -> Vec<String> {
         {
             continue;
         }
-        let Some(before_equals) = line.split('=').next() else {
-            continue;
-        };
-        let parts: Vec<_> = before_equals.split_whitespace().collect();
+        let parts: Vec<_> = line.split_whitespace().collect();
         if parts.len() >= 3 {
             out.push(parts[2].trim_end_matches(';').to_string());
         }
@@ -384,6 +386,7 @@ fn csharp_name_to_rust(name: &str) -> String {
     }
     let name = name.strip_suffix("Channel").unwrap_or(name);
     match name {
+        "AnnounceVoice" => "SHOUT_VOICE".to_string(),
         "metaData" => "META_DATA".to_string(),
         "netIDAssign" => "NET_ID_ASSIGN".to_string(),
         "NetIDAssigns" => "NET_ID_ASSIGNS".to_string(),
