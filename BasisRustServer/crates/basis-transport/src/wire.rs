@@ -2,6 +2,10 @@
 //! Sequence numbers, sizes and timestamps use little-endian wire order.
 //! A connection number is the decoded two-bit value (0 through 3).
 
+mod reliable;
+pub(crate) use reliable::ReliableFragment;
+pub use reliable::{reliable_ordered_parts, ReliablePart};
+
 pub const DEFAULT_WINDOW_SIZE: usize = 128;
 pub const MAX_SEQUENCE: u16 = 32768;
 pub const SOCKET_BUFFER_SIZE: usize = 32 * 1024 * 1024;

@@ -1,4 +1,4 @@
-//! Voice subscriptions must not survive their recipient's disconnect.
+//! End-to-end voice recipient updates, fragmentation and session lifetimes.
 use super::traffic::{expected_voice_downlink, voice_payload, voice_recipients, RecipientMode};
 use super::transport::WirePeer;
 use basis_protocol::channels;
@@ -113,6 +113,40 @@ async fn departed_voice_recipient_is_removed_before_peer_id_reuse() {
     replacement.disconnect().await;
     sender.disconnect().await;
     observer.disconnect().await;
+    state.shutdown().await.unwrap();
+    let _ = shutdown.send(());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_inverted_voice_update_is_fragmented_and_acked_per_part() {
+    let (state, shutdown, dir) = crate::test_support::test_server(false).await;
+    let mut sender = WirePeer::connect(&state, "large-voice-sender").await;
+    let mut observer = WirePeer::connect(&state, "large-voice-observer").await;
+    let mut excluded = WirePeer::connect(&state, "large-voice-excluded").await;
+
+    // The 850-player hour sends 849 exclusions. Put the live ID in part two
+    // so accepting only the prefix would incorrectly include this recipient.
+    let mut users: Vec<u16> = (10_000..10_848).collect();
+    users.push(excluded.id);
+    let (channel, payload) = voice_recipients(&users, RecipientMode::InvertedLarge).unwrap();
+    assert_eq!(payload.len(), 1700);
+    let before = sender.view.lock().reliable_acks;
+    sender.send(channel, &payload, true).await;
+    sender
+        .wait_until(|view| view.reliable_acks == before + 2)
+        .await;
+    wait_state(|| {
+        state
+            .voice_recipients
+            .get(&sender.id)
+            .is_some_and(|ids| ids.as_slice() == [observer.id])
+    })
+    .await;
+
+    excluded.disconnect().await;
+    observer.disconnect().await;
+    sender.disconnect().await;
     state.shutdown().await.unwrap();
     let _ = shutdown.send(());
     let _ = std::fs::remove_dir_all(dir);

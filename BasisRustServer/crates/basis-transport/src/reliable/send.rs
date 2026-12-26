@@ -10,8 +10,8 @@ use crate::stats::TransportStats;
 #[cfg(test)]
 use crate::wire::reliable_window_capacity;
 use crate::wire::{
-    DeliveryMethod, PacketProperty, LITENETLIB_CHANNELED_HEADER_SIZE,
-    LITENETLIB_FRAGMENTED_HEADER_SIZE, MAX_SEQUENCE,
+    DeliveryMethod, PacketProperty, ReliableFragment, ReliablePart,
+    LITENETLIB_CHANNELED_HEADER_SIZE, LITENETLIB_FRAGMENTED_HEADER_SIZE, MAX_SEQUENCE,
 };
 use crate::{PeerSession, TransportHandle};
 use basis_protocol::io::NetWriter;
@@ -35,13 +35,6 @@ pub(crate) struct OutgoingReliable {
     pub(crate) fragment: Option<ReliableFragment>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ReliableFragment {
-    pub(crate) id: u16,
-    pub(crate) part: u16,
-    pub(crate) total: u16,
-}
-
 pub(crate) fn build_queued_reliable_packet(
     state: &PeerState,
     channel_id: u8,
@@ -52,27 +45,12 @@ pub(crate) fn build_queued_reliable_packet(
     } else {
         next_channel_sequence(&state.send.next_reliable_sequence, channel_id)
     };
-    let header_size = if outgoing.fragment.is_some() {
-        LITENETLIB_FRAGMENTED_HEADER_SIZE
-    } else {
-        LITENETLIB_CHANNELED_HEADER_SIZE
-    };
-    let mut writer = NetWriter::with_capacity(outgoing.payload.len() + header_size);
-    let mut header = PacketProperty::Channeled as u8 | (state.connection_number << 5);
-    if outgoing.fragment.is_some() {
-        header |= 0x80;
-    }
-    writer.put_u8(header);
-    writer.put_u16(sequence);
-    writer.put_u8(channel_id);
-    if let Some(fragment) = outgoing.fragment {
-        writer.put_u16(fragment.id);
-        writer.put_u16(fragment.part);
-        writer.put_u16(fragment.total);
-    }
-    writer.put_bytes(&outgoing.payload);
     BuiltPacket {
-        bytes: writer.into_vec(),
+        bytes: ReliablePart {
+            payload: &outgoing.payload,
+            fragment: outgoing.fragment,
+        }
+        .encode(state.connection_number, channel_id, sequence),
         completion_generation: outgoing.completion_generation,
         sequence,
         reliable_key: Some((channel_id, sequence)),

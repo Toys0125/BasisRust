@@ -16,9 +16,12 @@ use basis_transport::{
     framing::{
         next_merged_entry, COMPACT_CHANNEL_MASK, COMPACT_LONG_LENGTH_FLAG, COMPACT_RAW_PACKET_FLAG,
     },
-    wire::{build_ack_packet, build_reliable_sequenced_ack, parse_packet, ACK_BITMAP_SIZE},
+    wire::{
+        build_ack_packet, build_reliable_sequenced_ack, parse_packet, reliable_ordered_parts,
+        ACK_BITMAP_SIZE,
+    },
     DeliveryMethod, OutboundSeal, PacketProperty, PeerId, PeerSession, TransportHandle,
-    DEFAULT_WINDOW_SIZE,
+    DEFAULT_WINDOW_SIZE, MAX_SEQUENCE,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use std::{
@@ -119,6 +122,22 @@ pub(crate) fn session_for_uuid(state: &ServerState, uuid: &str) -> (PeerId, Peer
 
 pub(crate) fn client_did(key: &SigningKey) -> String {
     basis_protocol::did::did_key_from_verifying_key(&key.verifying_key())
+}
+
+/// Reserve the ordered sequences for one message. Each loopback peer has a
+/// single sender per channel, so the first sequence also identifies the assembly.
+pub(crate) fn reliable_datagrams<'a>(
+    channel_id: u8,
+    payload: &'a [u8],
+    next: &mut u16,
+) -> impl ExactSizeIterator<Item = (u16, Vec<u8>)> + 'a {
+    let first = *next;
+    let parts = reliable_ordered_parts(payload, move || first).expect("loopback fragment count");
+    *next = first.wrapping_add(parts.len() as u16) % MAX_SEQUENCE;
+    parts.enumerate().map(move |(index, part)| {
+        let sequence = first.wrapping_add(index as u16) % MAX_SEQUENCE;
+        (sequence, part.encode(0, channel_id, sequence))
+    })
 }
 
 pub(crate) struct Client {
@@ -288,22 +307,19 @@ impl Client {
     }
 
     pub(crate) async fn send(&mut self, channel: u8, payload: &[u8], reliable: bool) {
-        let mut writer = NetWriter::new();
         if reliable {
-            writer.put_u8(PacketProperty::Channeled as u8);
-            let sequence = self.sequences.entry(channel).or_default();
-            writer.put_u16(*sequence);
-            *sequence += 1;
-            writer.put_u8(DeliveryMethod::channel_id(
-                channel,
-                DeliveryMethod::ReliableOrdered,
-            ));
+            let id = DeliveryMethod::channel_id(channel, DeliveryMethod::ReliableOrdered);
+            let next = self.sequences.entry(channel).or_default();
+            for (_, packet) in reliable_datagrams(id, payload, next) {
+                self.send_datagram(&packet).await;
+            }
         } else {
+            let mut writer = NetWriter::with_capacity(payload.len() + 2);
             writer.put_u8(PacketProperty::Unreliable as u8);
             writer.put_u8(channel);
+            writer.put_bytes(payload);
+            self.send_datagram(writer.as_slice()).await;
         }
-        writer.put_bytes(payload);
-        self.send_datagram(writer.as_slice()).await;
     }
 
     pub(crate) async fn receive(&mut self, matches: impl Fn(u8, &[u8]) -> bool) -> Vec<u8> {

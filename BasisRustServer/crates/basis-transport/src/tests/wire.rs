@@ -190,3 +190,40 @@ fn server_info_payload_accepts_raw_and_litenetlib_unconnected() {
     wrapped.extend_from_slice(&payload);
     assert_eq!(server_info_payload(&wrapped).unwrap()[6..8], [0xFE, 0xCA]);
 }
+
+#[test]
+fn reliable_client_parts_keep_the_header_boundary_and_share_one_fragment_id() {
+    use crate::wire::{
+        reliable_ordered_parts, LITENETLIB_CHANNELED_HEADER_SIZE,
+        LITENETLIB_FRAGMENTED_HEADER_SIZE, RELIABLE_FRAGMENT_PAYLOAD_SIZE,
+    };
+
+    let capacity = LITENETLIB_INITIAL_MTU - LITENETLIB_CHANNELED_HEADER_SIZE;
+    let payload = vec![42; capacity + 1];
+    for len in [0, RELIABLE_FRAGMENT_PAYLOAD_SIZE + 1, capacity] {
+        let mut parts =
+            reliable_ordered_parts(&payload[..len], || panic!("unexpected fragment")).unwrap();
+        assert_eq!(parts.len(), 1);
+        let packet = parts.next().unwrap().encode(2, 202, 7);
+        assert_eq!(&packet[..4], &[0x41, 7, 0, 202]);
+        assert_eq!(&packet[4..], &payload[..len]);
+    }
+
+    let parts = reliable_ordered_parts(&payload, || 0x1234).unwrap();
+    assert_eq!(parts.len(), 2);
+    for (index, part) in parts.enumerate() {
+        let packet = part.encode(2, 202, index as u16);
+        assert!(packet.len() <= LITENETLIB_INITIAL_MTU);
+        let index = index as u8;
+        assert_eq!(
+            &packet[..LITENETLIB_FRAGMENTED_HEADER_SIZE],
+            &[0xc1, index, 0, 202, 0x34, 0x12, index, 0, 2, 0]
+        );
+        let expected = if index == 0 {
+            &payload[..RELIABLE_FRAGMENT_PAYLOAD_SIZE]
+        } else {
+            &payload[RELIABLE_FRAGMENT_PAYLOAD_SIZE..]
+        };
+        assert_eq!(&packet[LITENETLIB_FRAGMENTED_HEADER_SIZE..], expected);
+    }
+}

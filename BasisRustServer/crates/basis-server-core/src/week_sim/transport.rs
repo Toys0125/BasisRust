@@ -1,6 +1,6 @@
 //! Continuously drained loopback peers for the accelerated lifecycle simulation.
 use super::traffic::AvatarReceiver;
-use crate::test_support::{unpack_with_controls, Client, Frame};
+use crate::test_support::{reliable_datagrams, unpack_with_controls, Client, Frame};
 use crate::ServerState;
 use basis_protocol::{
     channels,
@@ -309,33 +309,29 @@ impl WirePeer {
     }
 
     pub async fn send(&mut self, channel: u8, payload: &[u8], reliable: bool) {
-        let mut writer = NetWriter::with_capacity(payload.len() + 4);
-        let mut reliable_key = None;
-        if reliable {
-            writer.put_u8(PacketProperty::Channeled as u8);
-            let channel_id = DeliveryMethod::channel_id(channel, DeliveryMethod::ReliableOrdered);
-            let next = self.sequences.get(&channel).copied().unwrap_or(0);
+        if !reliable {
+            let mut writer = NetWriter::with_capacity(payload.len() + 2);
+            writer.put_u8(PacketProperty::Unreliable as u8);
+            writer.put_u8(channel);
+            writer.put_bytes(payload);
+            self.socket
+                .send(writer.as_slice())
+                .await
+                .expect("wire send");
+            return;
+        }
+
+        let channel_id = DeliveryMethod::channel_id(channel, DeliveryMethod::ReliableOrdered);
+        let next = self.sequences.entry(channel).or_default();
+        for (sequence, packet) in reliable_datagrams(channel_id, payload, next) {
             tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    if self.outbound.lock().has_capacity(channel_id, next) {
-                        break;
-                    }
+                while !self.outbound.lock().has_capacity(channel_id, sequence) {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await
             .expect("wire reliable send window stalled");
-            let sequence = self.sequences.entry(channel).or_default();
-            reliable_key = Some((channel_id, *sequence));
-            writer.put_u16(*sequence);
-            *sequence = sequence.wrapping_add(1) % MAX_SEQUENCE;
-            writer.put_u8(channel_id);
-        } else {
-            writer.put_u8(PacketProperty::Unreliable as u8);
-            writer.put_u8(channel);
-        }
-        writer.put_bytes(payload);
-        if let Some((channel_id, sequence)) = reliable_key {
+            // Track each fragment before sending so even an immediate ACK can retire it.
             let now = tokio::time::Instant::now();
             self.outbound
                 .lock()
@@ -344,15 +340,12 @@ impl WirePeer {
                 .or_default()
                 .push_back(PendingSend {
                     sequence,
-                    packet: writer.as_slice().to_vec(),
+                    packet: packet.clone(),
                     first_sent: now,
                     last_sent: now,
                 });
+            self.socket.send(&packet).await.expect("wire send");
         }
-        self.socket
-            .send(writer.as_slice())
-            .await
-            .expect("wire send");
     }
 
     /// Send the real LiteNetLib leave packet; wait for server removal separately.
@@ -741,6 +734,22 @@ async fn read_loop(
             view.lock().keyframe_requests += 1;
         }
     }
+}
+
+#[test]
+fn fragmented_message_reserves_the_wrapping_sequences_for_each_part() {
+    let channel = DeliveryMethod::channel_id(channels::SCENE, DeliveryMethod::ReliableOrdered);
+    let mut next = MAX_SEQUENCE - 1;
+    let payload = [7; 1700];
+    let mut parts = reliable_datagrams(channel, &payload, &mut next);
+    assert_eq!(parts.len(), 2);
+    for expected in [MAX_SEQUENCE - 1, 0] {
+        let (sequence, packet) = parts.next().unwrap();
+        assert_eq!(sequence, expected);
+        assert_eq!(parse_packet(&packet).unwrap().sequence, Some(expected));
+        assert!(packet.len() <= basis_transport::LITENETLIB_INITIAL_MTU);
+    }
+    assert_eq!(next, 1);
 }
 
 #[test]

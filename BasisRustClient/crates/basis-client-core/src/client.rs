@@ -26,9 +26,8 @@ use basis_protocol::version::LITENETLIB_PROTOCOL_ID;
 use basis_transport::framing::{next_compact_entry, next_merged_entry, CompactEntry};
 use basis_transport::wire::{
     build_ping_packet, build_pong_packet, dotnet_utc_ticks, parse_ack_header,
-    reliable_window_capacity, AckBitmapFilter, AckHeader, DeliveryMethod, PacketProperty,
-    ParsedPacket, ACK_PACKET_SIZE, LITENETLIB_CHANNELED_HEADER_SIZE,
-    LITENETLIB_FRAGMENTED_HEADER_SIZE, LITENETLIB_FRAGMENT_HEADER_SIZE, LITENETLIB_INITIAL_MTU,
+    reliable_ordered_parts, reliable_window_capacity, AckBitmapFilter, AckHeader, DeliveryMethod,
+    PacketProperty, ParsedPacket, ACK_PACKET_SIZE, LITENETLIB_FRAGMENT_HEADER_SIZE,
     LITENETLIB_UNRELIABLE_HEADER_SIZE, MAX_SEQUENCE, RELIABLE_FRAGMENT_PAYLOAD_SIZE,
 };
 use std::collections::VecDeque;
@@ -356,56 +355,27 @@ impl BasisClient {
         }
 
         let channel_id = DeliveryMethod::channel_id(channel, DeliveryMethod::ReliableOrdered);
-        let mut packets = Vec::new();
-        if payload.len() + LITENETLIB_CHANNELED_HEADER_SIZE <= LITENETLIB_INITIAL_MTU {
-            let mut packet = Vec::with_capacity(LITENETLIB_CHANNELED_HEADER_SIZE + payload.len());
-            packet.push(PacketProperty::Channeled as u8 | (self.transport.connection_number << 5));
-            packet.extend_from_slice(&0u16.to_le_bytes());
-            packet.push(channel_id);
-            packet.extend_from_slice(payload);
-            packets.push(ReliableSend {
-                channel_id,
-                sequence: None,
-                bytes: packet,
-                last_sent: None,
-            });
-        } else {
-            let total_fragments = payload.len().div_ceil(RELIABLE_FRAGMENT_PAYLOAD_SIZE);
-            if total_fragments > u16::MAX as usize {
-                return Err(anyhow!(
-                    "reliable payload requires {} fragments, exceeding LiteNetLib limit",
-                    total_fragments
-                ));
-            }
-
-            let fragment_id = self
-                .transport
+        let parts = reliable_ordered_parts(payload, || {
+            self.transport
                 .fragment_id
                 .fetch_add(1, Ordering::SeqCst)
-                .wrapping_add(1);
-            packets.reserve(total_fragments);
-            for (part, chunk) in payload.chunks(RELIABLE_FRAGMENT_PAYLOAD_SIZE).enumerate() {
-                let mut packet =
-                    Vec::with_capacity(LITENETLIB_FRAGMENTED_HEADER_SIZE + chunk.len());
-                packet.push(
-                    PacketProperty::Channeled as u8
-                        | (self.transport.connection_number << 5)
-                        | 0x80,
-                );
-                packet.extend_from_slice(&0u16.to_le_bytes());
-                packet.push(channel_id);
-                packet.extend_from_slice(&fragment_id.to_le_bytes());
-                packet.extend_from_slice(&(part as u16).to_le_bytes());
-                packet.extend_from_slice(&(total_fragments as u16).to_le_bytes());
-                packet.extend_from_slice(chunk);
-                packets.push(ReliableSend {
-                    channel_id,
-                    sequence: None,
-                    bytes: packet,
-                    last_sent: None,
-                });
-            }
-        }
+                .wrapping_add(1)
+        })
+        .ok_or_else(|| {
+            anyhow!(
+                "reliable payload requires {} fragments, exceeding LiteNetLib limit",
+                payload.len().div_ceil(RELIABLE_FRAGMENT_PAYLOAD_SIZE)
+            )
+        })?;
+        let packets: Vec<_> = parts
+            .map(|part| ReliableSend {
+                channel_id,
+                sequence: None,
+                // The reliable window assigns each sequence when promoting the packet.
+                bytes: part.encode(self.transport.connection_number, channel_id, 0),
+                last_sent: None,
+            })
+            .collect();
 
         // Record the complete message before its first datagram can elicit an ACK. If a send
         // fails, every packet remains queued (unsent entries have last_sent == None) for retry.
