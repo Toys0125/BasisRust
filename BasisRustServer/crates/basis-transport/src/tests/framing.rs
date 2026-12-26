@@ -4,10 +4,11 @@ use crate::framing::{
     COMPACT_LONG_LENGTH_FLAG, COMPACT_RAW_PACKET_FLAG,
 };
 use crate::receive::{process_compact_merged_packet, process_merged_packet};
-use crate::reliable::ack::build_ack_packet;
 use crate::reliable::send::{build_outbound_packet, record_pending_reliable};
 use crate::reliable::staging::MergedDatagramBuilder;
-use crate::wire::{DeliveryMethod, PacketProperty, DEFAULT_WINDOW_SIZE};
+use crate::wire::{
+    build_ack_packet, DeliveryMethod, PacketProperty, ACK_BITMAP_SIZE, DEFAULT_WINDOW_SIZE,
+};
 use crate::{ConnectionRequest, ServerEvent, TransportError, TransportHandle};
 use basis_protocol::channels;
 use bytes::Bytes;
@@ -621,7 +622,7 @@ async fn merged_parsers_reject_nested_wrappers_and_keep_flat_entries() {
         None,
     );
     assert_eq!(peer_state.total_pending(), 1);
-    let mut ack_bits = vec![0; (DEFAULT_WINDOW_SIZE - 1) / 8 + 2];
+    let mut ack_bits = [0; ACK_BITMAP_SIZE];
     let bit = pending_sequence as usize % DEFAULT_WINDOW_SIZE;
     ack_bits[bit / 8] |= 1 << (bit % 8);
     let ack = build_ack_packet(0, pending_channel, pending_sequence, &ack_bits);

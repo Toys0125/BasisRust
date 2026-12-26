@@ -5,10 +5,10 @@ use basis_transport::{
         COMPACT_RAW_PACKET_FLAG,
     },
     wire::{
-        build_ping_packet, build_pong_packet, mtu_probe_reply, parse_ack_header, parse_packet,
-        reliable_window_capacity, validate_mtu_probe, AckBitmapFilter, DeliveryMethod,
-        PacketProperty, ACK_BITMAP_SIZE, DEFAULT_WINDOW_SIZE, LITENETLIB_INITIAL_MTU,
-        LITENETLIB_MAX_MTU, MAX_SEQUENCE,
+        build_ack_packet, build_ping_packet, build_pong_packet, build_reliable_sequenced_ack,
+        mtu_probe_reply, parse_ack_header, parse_packet, reliable_window_capacity,
+        validate_mtu_probe, AckBitmapFilter, DeliveryMethod, PacketProperty, ACK_BITMAP_SIZE,
+        DEFAULT_WINDOW_SIZE, LITENETLIB_INITIAL_MTU, LITENETLIB_MAX_MTU, MAX_SEQUENCE,
     },
 };
 
@@ -24,12 +24,16 @@ fn ack_headers_distinguish_sequenced_from_bitmap_and_reject_invalid_inputs() {
     assert_eq!(ack.channel_id, packet[3]);
     assert_eq!(ack.window_start, 42);
     assert_eq!(ack.bits, &packet[4..]);
+    let mut bitmap = [0; ACK_BITMAP_SIZE];
+    bitmap[0] = 7;
+    assert_eq!(build_ack_packet(2, packet[3], 42, &bitmap), packet);
     for len in 0..packet.len() {
         assert!(parse_ack_header(&packet[..len]).is_none());
     }
     packet[3] = DeliveryMethod::channel_id(4, DeliveryMethod::ReliableSequenced);
     assert!(parse_ack_header(&packet).is_none());
     assert!(parse_ack_header(&packet[..4]).unwrap().bits.is_empty());
+    assert_eq!(build_reliable_sequenced_ack(2, packet[3], 42), packet[..4]);
     packet[1..3].copy_from_slice(&MAX_SEQUENCE.to_le_bytes());
     assert!(parse_ack_header(&packet[..4]).is_none());
     packet[1..3].fill(0);

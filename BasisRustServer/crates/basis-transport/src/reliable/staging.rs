@@ -1,7 +1,7 @@
 //! Per-peer datagram staging and nonblocking socket retries.
 use crate::peer::PeerState;
 use crate::reliable::{MAX_PENDING_DATAGRAMS_PER_PEER, MAX_PENDING_DATAGRAM_BYTES_PER_PEER};
-use crate::wire::PacketProperty;
+use crate::wire::{parse_packet, PacketProperty, ParsedPacket};
 use crate::{framing, Result, TransportHandle};
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
@@ -24,36 +24,25 @@ impl StagedDatagram {
         let sent_at = Instant::now();
         let mut pending = peer.send.pending_reliable.lock();
         let mut mark = |frame: &[u8]| {
-            let Some(([tag, lo, hi, channel], _)) = frame.split_first_chunk::<4>() else {
+            let Some(ParsedPacket {
+                property: PacketProperty::Channeled,
+                sequence: Some(sequence),
+                channel_id: Some(channel),
+                ..
+            }) = parse_packet(frame)
+            else {
                 return;
             };
-            if PacketProperty::from_byte(*tag) == Some(PacketProperty::Channeled) {
-                let sequence = u16::from_le_bytes([*lo, *hi]);
-                if let Some(item) = pending
-                    .get_mut(channel)
-                    .and_then(|queue| queue.iter_mut().find(|item| item.sequence == sequence))
-                {
-                    item.last_sent = sent_at;
-                }
+            if let Some(item) = pending
+                .get_mut(&channel)
+                .and_then(|queue| queue.iter_mut().find(|item| item.sequence == sequence))
+            {
+                item.last_sent = sent_at;
             }
         };
-        // The local reliable builder emits either one bare packet or classic Merged.
-        if self
-            .bytes
-            .first()
-            .and_then(|b| PacketProperty::from_byte(*b))
-            == Some(PacketProperty::Merged)
-        {
-            let mut entries = &self.bytes[1..];
-            while let Some((size, rest)) = entries.split_first_chunk::<2>() {
-                let Some((frame, tail)) =
-                    rest.split_at_checked(usize::from(u16::from_le_bytes(*size)))
-                else {
-                    break;
-                };
-                mark(frame);
-                entries = tail;
-            }
+        // Local reliable staging emits either one bare packet or classic Merged.
+        if let Some(entries) = framing::iter_merged(&self.bytes) {
+            entries.for_each(mark);
         } else {
             mark(&self.bytes);
         }

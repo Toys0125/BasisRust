@@ -1,8 +1,11 @@
 //! Sequenced and unordered reliable message admission.
 use crate::fragment::{FragmentInsertError, IncomingFragment};
 use crate::peer::PeerState;
-use crate::reliable::ack::{build_reliable_sequenced_ack, queue_ack, queue_reliable_sequenced_ack};
-use crate::wire::{relative_sequence, DeliveryMethod, DEFAULT_WINDOW_SIZE, MAX_SEQUENCE};
+use crate::reliable::ack::{queue_ack, queue_reliable_sequenced_ack};
+use crate::wire::{
+    build_reliable_sequenced_ack, relative_sequence, DeliveryMethod, DEFAULT_WINDOW_SIZE,
+    MAX_SEQUENCE,
+};
 use crate::{PeerId, PeerSession, Result, ServerEvent, TransportError, TransportHandle};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;

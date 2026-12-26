@@ -1,14 +1,13 @@
 //! Fair active-peer dispatch, retransmission, keepalives and MTU probes.
 use crate::mtu::try_send_mtu_probe;
 use crate::peer::PeerState;
-use crate::reliable::ack::build_ack_packet;
 use crate::reliable::ordered::drain_ordered_peer;
 use crate::reliable::send::{
     build_queued_reliable_packet, record_pending_reliable_at_generation, OutgoingReliable,
 };
 use crate::reliable::staging::{retry_peer_datagrams, try_peer_send_turn, MergedDatagramBuilder};
 use crate::reliable::{MAX_ORDERED_DRAIN_PER_PEER_PER_PASS, MAX_PENDING_RELIABLE_PER_PEER};
-use crate::wire::{build_ping_packet, reliable_window_capacity};
+use crate::wire::{build_ack_packet, build_ping_packet, reliable_window_capacity, ACK_PACKET_SIZE};
 use crate::{PeerId, PeerSession, ServerEvent, TransportError, TransportHandle};
 use dashmap::DashMap;
 use std::collections::VecDeque;
@@ -46,7 +45,7 @@ pub(crate) async fn reliable_dispatch_loop(handle: TransportHandle, tx: mpsc::Se
     // Reuse the snapshot and per-peer scratch allocations across passes. Only retain strong peer
     // references for peers that currently have work; the map scan itself keeps its guards short-lived.
     let mut peers: Vec<(PeerId, Arc<PeerState>)> = Vec::new();
-    let mut built_acks: Vec<Vec<u8>> = Vec::new();
+    let mut built_acks: Vec<[u8; ACK_PACKET_SIZE]> = Vec::new();
     let mut newly_queued: Vec<(u8, OutgoingReliable)> = Vec::new();
     let mut active_last_pass = true;
     while !handle.shutdown.load(Ordering::Relaxed) {
@@ -146,19 +145,18 @@ pub(crate) async fn reliable_dispatch_loop(handle: TransportHandle, tx: mpsc::Se
             {
                 built_acks.clear();
                 let mut acks = peer_state.receive.outgoing_acks.lock();
-                acks.retain(|channel_id, ack| {
+                for (&channel_id, ack) in acks.iter_mut() {
                     if !ack.dirty {
-                        return true;
+                        continue;
                     }
                     ack.dirty = false;
                     built_acks.push(build_ack_packet(
                         connection_number,
-                        *channel_id,
+                        channel_id,
                         ack.window_start,
                         &ack.bits,
                     ));
-                    true
-                });
+                }
                 drop(acks);
                 for packet in built_acks.drain(..) {
                     builder.push(&packet);

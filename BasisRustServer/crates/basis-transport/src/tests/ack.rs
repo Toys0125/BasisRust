@@ -1,17 +1,14 @@
 use super::test_peer_state;
 use crate::peer::PeerState;
-use crate::reliable::ack::{
-    build_ack_packet, build_reliable_sequenced_ack, process_ack, queue_ack,
-    queue_reliable_sequenced_ack,
-};
+use crate::reliable::ack::{process_ack, queue_ack, queue_reliable_sequenced_ack};
 use crate::reliable::send::{
     build_outbound_packet, build_queued_reliable_packet, dequeue_reliable_window,
     record_pending_reliable, OutgoingReliable, PendingReliable,
 };
 use crate::reliable::MAX_PENDING_RELIABLE_PER_PEER;
 use crate::wire::{
-    ack_bit, relative_sequence, reliable_window_capacity, DeliveryMethod, PacketProperty,
-    DEFAULT_WINDOW_SIZE, MAX_SEQUENCE,
+    ack_bit, build_ack_packet, build_reliable_sequenced_ack, relative_sequence,
+    reliable_window_capacity, DeliveryMethod, PacketProperty, DEFAULT_WINDOW_SIZE, MAX_SEQUENCE,
 };
 use basis_protocol::channels;
 use std::collections::VecDeque;
@@ -695,7 +692,8 @@ fn outgoing_ack_window_slides_exactly_like_the_csharp() {
     let ack = &acks[&channel_id];
     assert_eq!(ack.window_start, expected_start);
     assert_eq!(
-        ack.bits, expected_bits,
+        ack.bits.as_slice(),
+        expected_bits.as_slice(),
         "the slid window and its cleared bits must match the C#"
     );
     assert_eq!(

@@ -20,6 +20,7 @@ pub const RELIABLE_FRAGMENT_PAYLOAD_SIZE: usize =
 
 /// LiteNetLib includes a trailing padding byte after the absolute sequence bits.
 pub const ACK_BITMAP_SIZE: usize = (DEFAULT_WINDOW_SIZE - 1) / 8 + 2;
+pub const ACK_PACKET_SIZE: usize = LITENETLIB_CHANNELED_HEADER_SIZE + ACK_BITMAP_SIZE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -138,9 +139,9 @@ pub fn dotnet_utc_ticks() -> i64 {
     TICKS_AT_UNIX_EPOCH + unix.as_secs() as i64 * 10_000_000 + (unix.subsec_nanos() / 100) as i64
 }
 
-/// Number of new sequence values that fit before the LiteNetLib send-window span reaches 128.
-/// The oldest unacknowledged packet, not the number of outstanding packets, anchors the window:
-/// an ACK for sequence 1 cannot make room for sequence 128 while sequence 0 is still missing.
+/// Number of new sequences available before the send window spans 128 values.
+/// For example, an ACK for sequence 1 cannot make room for sequence 128 while
+/// sequence 0 is still outstanding.
 #[inline]
 pub fn reliable_window_capacity(next_sequence: u16, oldest_unacked: Option<u16>) -> usize {
     let window_start = oldest_unacked.unwrap_or(next_sequence);
@@ -152,7 +153,7 @@ pub fn reliable_window_capacity(next_sequence: u16, oldest_unacked: Option<u16>)
 }
 
 /// A minimum-length header view. The payload still contains any fragment header.
-/// Use parse_ack_header for the stricter ACK length and sequence checks.
+/// Use [parse_ack_header] for the stricter ACK length and sequence checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedPacket<'a> {
     pub property: PacketProperty,
@@ -197,6 +198,50 @@ pub fn parse_packet(bytes: &[u8]) -> Option<ParsedPacket<'_>> {
     })
 }
 
+#[inline]
+fn ack_header(
+    connection_number: u8,
+    channel_id: u8,
+    sequence: u16,
+) -> [u8; LITENETLIB_CHANNELED_HEADER_SIZE] {
+    let [lo, hi] = sequence.to_le_bytes();
+    [
+        PacketProperty::Ack as u8 | (connection_number << 5),
+        lo,
+        hi,
+        channel_id,
+    ]
+}
+
+/// Build the header-only ACK for the newest ReliableSequenced value.
+#[inline]
+pub fn build_reliable_sequenced_ack(
+    connection_number: u8,
+    channel_id: u8,
+    sequence: u16,
+) -> [u8; LITENETLIB_CHANNELED_HEADER_SIZE] {
+    ack_header(connection_number, channel_id, sequence)
+}
+
+/// Build a ReliableOrdered or ReliableUnordered ACK. The absolute sequence
+/// bitmap includes LiteNetLib's trailing padding byte.
+#[inline]
+pub fn build_ack_packet(
+    connection_number: u8,
+    channel_id: u8,
+    window_start: u16,
+    bits: &[u8; ACK_BITMAP_SIZE],
+) -> [u8; ACK_PACKET_SIZE] {
+    let mut packet = [0; ACK_PACKET_SIZE];
+    packet[..LITENETLIB_CHANNELED_HEADER_SIZE].copy_from_slice(&ack_header(
+        connection_number,
+        channel_id,
+        window_start,
+    ));
+    packet[LITENETLIB_CHANNELED_HEADER_SIZE..].copy_from_slice(bits);
+    packet
+}
+
 /// A complete ACK. ReliableSequenced uses a four-byte header with no bitmap.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AckHeader<'a> {
@@ -230,6 +275,26 @@ pub fn parse_ack_header(bytes: &[u8]) -> Option<AckHeader<'_>> {
 
 /// Apply a bitmap only to in-flight sequences on its own channel.
 /// The ACK window must contain the oldest unacknowledged sequence.
+///
+/// `seq % DEFAULT_WINDOW_SIZE` selects a bit only after the sequence has
+/// passed both window bounds. Check the connection and channel before using
+/// a received bitmap with a send queue.
+///
+/// ```
+/// use basis_transport::wire::{
+///     build_ack_packet, parse_ack_header, AckBitmapFilter, DeliveryMethod, ACK_BITMAP_SIZE,
+/// };
+///
+/// let channel = DeliveryMethod::channel_id(2, DeliveryMethod::ReliableOrdered);
+/// let mut bits = [0; ACK_BITMAP_SIZE];
+/// bits[0] = 1 << 3;
+/// let packet = build_ack_packet(1, channel, 3, &bits);
+/// let ack = parse_ack_header(&packet).unwrap();
+/// assert_eq!((ack.connection_number, ack.channel_id), (1, channel));
+/// let filter = AckBitmapFilter::new(3, ack.window_start, ack.bits).unwrap();
+/// assert!(filter.acknowledges(3));
+/// assert!(!filter.acknowledges(131));
+/// ```
 #[derive(Debug, Clone, Copy)]
 pub struct AckBitmapFilter<'a> {
     window_start: u16,

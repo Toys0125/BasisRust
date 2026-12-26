@@ -1,7 +1,7 @@
 use super::ack::CsReliableChannel;
 use super::{collect_reliable_sequences, loopback_addr, packet_has_ack, test_peer_state};
 use crate::fragment::MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES;
-use crate::reliable::ack::{build_ack_packet, process_ack, queue_ack};
+use crate::reliable::ack::{process_ack, queue_ack};
 use crate::reliable::dispatch::{
     send_keepalive_pings, snapshot_active_peers, RELIABLE_RETRANSMIT_AFTER,
 };
@@ -18,8 +18,9 @@ use crate::reliable::{
     MAX_QUEUED_RELIABLE_BYTES_PER_PEER, MAX_QUEUED_RELIABLE_PACKETS_PER_PEER,
 };
 use crate::wire::{
-    ack_bit, DeliveryMethod, PacketProperty, DEFAULT_WINDOW_SIZE, LITENETLIB_CHANNELED_HEADER_SIZE,
-    LITENETLIB_INITIAL_MTU, RELIABLE_FRAGMENT_PAYLOAD_SIZE,
+    ack_bit, build_ack_packet, DeliveryMethod, PacketProperty, ACK_BITMAP_SIZE,
+    DEFAULT_WINDOW_SIZE, LITENETLIB_CHANNELED_HEADER_SIZE, LITENETLIB_INITIAL_MTU,
+    RELIABLE_FRAGMENT_PAYLOAD_SIZE,
 };
 use crate::{ConnectionRequest, TransportError, TransportHandle};
 use basis_protocol::channels;
@@ -62,7 +63,7 @@ async fn reliable_idle_covers_queued_inflight_and_staged_packets() {
     record_pending_reliable(&peer, channel_id, sequence, built.bytes, None);
     drop(turn);
     assert!(!handle.reliable_idle(&session));
-    let mut bits = vec![0; 17];
+    let mut bits = [0; ACK_BITMAP_SIZE];
     let bit = sequence as usize % DEFAULT_WINDOW_SIZE;
     bits[bit / 8] |= 1 << (bit % 8);
     process_ack(
@@ -99,7 +100,7 @@ async fn reliable_idle_covers_queued_inflight_and_staged_packets() {
         !handle.reliable_idle(&session),
         "another reliable channel still awaits ACK"
     );
-    let mut ownership_bits = vec![0; 17];
+    let mut ownership_bits = [0; ACK_BITMAP_SIZE];
     let ownership_bit = ownership_sequence as usize % DEFAULT_WINDOW_SIZE;
     ownership_bits[ownership_bit / 8] |= 1 << (ownership_bit % 8);
     process_ack(
@@ -173,7 +174,7 @@ async fn reliable_fence_waits_for_prior_packets_but_ignores_later_traffic() {
     assert!(!builder.flush_with(&peer, |_| false));
     assert!(!handle.reliable_idle_through(&session, fence));
 
-    let mut bits = vec![0u8; (DEFAULT_WINDOW_SIZE - 1) / 8 + 2];
+    let mut bits = [0; ACK_BITMAP_SIZE];
     let bit = sequence as usize % DEFAULT_WINDOW_SIZE;
     bits[bit / 8] |= 1 << (bit % 8);
     process_ack(

@@ -523,16 +523,7 @@ impl TransportHandle {
         let Some(state) = self.peers.get(&peer).map(|p| p.clone()) else {
             return Ok(());
         };
-        self.validate_fixed_mtu(delivery, payload.len())?;
-        if is_reliable_delivery(delivery) {
-            return enqueue_reliable_payload(&state, channel, delivery, payload)
-                .then_some(())
-                .ok_or(TransportError::ReliableQueueFull);
-        }
-        let built = build_outbound_packet(&state, channel, delivery, payload);
-        debug_assert!(built.reliable_key.is_none());
-        self.send_raw_to(&built.bytes, state.addr).await?;
-        Ok(())
+        self.send_to_peer(&state, channel, delivery, payload).await
     }
 
     /// Send only to this captured connection incarnation. The lease makes a disconnect wait
@@ -551,7 +542,17 @@ impl TransportHandle {
         if !self.is_current_session(session) {
             return Ok(());
         }
-        let state = &session.state;
+        self.send_to_peer(&session.state, channel, delivery, payload)
+            .await
+    }
+
+    async fn send_to_peer(
+        &self,
+        state: &PeerState,
+        channel: u8,
+        delivery: DeliveryMethod,
+        payload: &[u8],
+    ) -> Result<()> {
         self.validate_fixed_mtu(delivery, payload.len())?;
         if is_reliable_delivery(delivery) {
             return enqueue_reliable_payload(state, channel, delivery, payload)
@@ -560,8 +561,7 @@ impl TransportHandle {
         }
         let built = build_outbound_packet(state, channel, delivery, payload);
         debug_assert!(built.reliable_key.is_none());
-        self.send_raw_to(&built.bytes, state.addr).await?;
-        Ok(())
+        self.send_raw_to(&built.bytes, state.addr).await
     }
 
     /// Validate all payloads and admit reliable packets as one atomic batch.

@@ -2,11 +2,10 @@ use super::{loopback_addr, test_peer_state};
 use crate::event::enqueue_pre_auth_event;
 use crate::nat::{write_litenet_endpoint, write_litenet_string, NAT_INTRODUCE_REQUEST_HASH};
 use crate::receive::{process_packet, process_packet_in_place, try_dispatch_sync_datagram};
-use crate::reliable::ack::build_ack_packet;
 use crate::reliable::send::{build_outbound_packet, record_pending_reliable};
 use crate::wire::{
-    ack_bit, build_ping_packet, DeliveryMethod, PacketProperty, DEFAULT_WINDOW_SIZE,
-    LITENETLIB_CHANNELED_HEADER_SIZE,
+    ack_bit, build_ack_packet, build_ping_packet, DeliveryMethod, PacketProperty, ACK_BITMAP_SIZE,
+    DEFAULT_WINDOW_SIZE, LITENETLIB_CHANNELED_HEADER_SIZE,
 };
 #[cfg(target_os = "linux")]
 use crate::{
@@ -14,7 +13,7 @@ use crate::{
     loops::{blocking_read_thread, spawn_receiver_sentinel},
     nat::build_nat_introduce_response,
     receive::is_valid_pong,
-    reliable::ack::build_reliable_sequenced_ack,
+    wire::build_reliable_sequenced_ack,
 };
 use crate::{pre_auth, ConnectionRequest, ServerEvent, TransportError, TransportHandle};
 use basis_protocol::channels;
@@ -852,7 +851,7 @@ async fn stale_connection_numbers_are_rejected_for_packets_and_wrappers() {
     );
     let (pending_channel, pending_sequence) = built.reliable_key.unwrap();
     record_pending_reliable(&peer, pending_channel, pending_sequence, built.bytes, None);
-    let mut ack_bits = vec![0; (DEFAULT_WINDOW_SIZE - 1) / 8 + 2];
+    let mut ack_bits = [0; ACK_BITMAP_SIZE];
     let pending_bit = pending_sequence as usize % DEFAULT_WINDOW_SIZE;
     ack_bits[pending_bit / 8] |= 1 << (pending_bit % 8);
     let stale_ack = build_ack_packet(1, channel_id, 0, &ack_bits);
@@ -965,7 +964,7 @@ async fn stale_connection_numbers_are_rejected_for_packets_and_wrappers() {
     );
     let (pending_channel, pending_sequence) = built.reliable_key.unwrap();
     record_pending_reliable(&peer, pending_channel, pending_sequence, built.bytes, None);
-    let mut compact_ack_bits = vec![0; (DEFAULT_WINDOW_SIZE - 1) / 8 + 2];
+    let mut compact_ack_bits = [0; ACK_BITMAP_SIZE];
     let pending_bit = pending_sequence as usize % DEFAULT_WINDOW_SIZE;
     compact_ack_bits[pending_bit / 8] |= 1 << (pending_bit % 8);
     let stale_raw_ack = build_ack_packet(1, channel_id, 0, &compact_ack_bits);

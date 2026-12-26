@@ -3,7 +3,9 @@ use crate::reliable::ack::AckState;
 use crate::reliable::ordered::OrderedReceiveState;
 use crate::reliable::receive::UnorderedReceiveState;
 use crate::reorder_budget::{PeerReorderUsage, ReorderBudget, ReorderBudgetLimits};
-use crate::wire::{ack_bit, DeliveryMethod, PacketProperty, DEFAULT_WINDOW_SIZE, MAX_SEQUENCE};
+use crate::wire::{
+    ack_bit, DeliveryMethod, PacketProperty, ACK_BITMAP_SIZE, DEFAULT_WINDOW_SIZE, MAX_SEQUENCE,
+};
 use crate::{ConnectionRequest, ServerEvent, TransportHandle};
 use basis_protocol::channels;
 use bytes::Bytes;
@@ -180,7 +182,7 @@ async fn ordered_receive_retries_gaps_without_inverting_events_and_wraps() {
         wrap_channel,
         AckState {
             window_start: MAX_SEQUENCE - DEFAULT_WINDOW_SIZE as u16,
-            bits: vec![0; (DEFAULT_WINDOW_SIZE - 1) / 8 + 2],
+            bits: [0; ACK_BITMAP_SIZE],
             dirty: false,
         },
     );
