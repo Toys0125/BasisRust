@@ -1,0 +1,422 @@
+//! Loopback fixtures shared by the library and integration test binaries.
+//! Only use public server APIs here. Private fixtures live in test_support/mod.rs.
+use crate::{ServerConfig, ServerState};
+use basis_protocol::{
+    application::NetworkApplication,
+    channels,
+    io::{NetReader, NetWriter},
+    messages::{
+        AdminRequestMode, BasisDeserialize, BasisSerialize, BytesMessage,
+        ClientAvatarChangeMessage, ClientMetaDataMessage, LocalAvatarSyncMessage, ReadyMessage,
+    },
+    version::{LITENETLIB_PROTOCOL_ID, SERVER_VERSION},
+};
+use basis_transport::{
+    DeliveryMethod, OutboundSeal, PacketProperty, PeerId, PeerSession, TransportHandle,
+};
+use ed25519_dalek::{Signer, SigningKey};
+use hkdf::Hkdf;
+use sha2::Sha256;
+use std::{
+    collections::{HashMap, HashSet},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    time::Duration,
+};
+use tokio::{net::UdpSocket, sync::oneshot};
+use x25519_dalek::{PublicKey, StaticSecret};
+
+pub(crate) fn loopback_config() -> ServerConfig {
+    ServerConfig {
+        has_file_support: false,
+        use_auth: false,
+        override_auto_discovery_of_ipv: true,
+        ipv4_address: "127.0.0.1".into(),
+        set_port: 0,
+        ..ServerConfig::default()
+    }
+}
+
+pub(crate) async fn start_test_server(
+    config: ServerConfig,
+) -> (ServerState, oneshot::Sender<()>, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("basis-server-test-{}", uuid::Uuid::new_v4()));
+    let (state, shutdown) = ServerState::start(config, &dir).await.unwrap();
+    (state, shutdown, dir)
+}
+
+pub(crate) async fn test_server(files: bool) -> (ServerState, oneshot::Sender<()>, PathBuf) {
+    start_test_server(ServerConfig {
+        has_file_support: files,
+        use_auth_identity: false,
+        ..loopback_config()
+    })
+    .await
+}
+
+pub(crate) fn ready_message(uuid: &str, display_name: &str) -> ReadyMessage {
+    ReadyMessage {
+        player_meta_data_message: ClientMetaDataMessage {
+            player_uuid: uuid.into(),
+            player_display_name: display_name.into(),
+            player_platform: "linux".into(),
+        },
+        client_avatar_change_message: ClientAvatarChangeMessage {
+            load_mode: 0,
+            byte_array: Vec::new(),
+            local_avatar_index: 0,
+            arm_scale: 1.0,
+            leg_scale: 1.0,
+            torso_scale: 1.0,
+        },
+        local_avatar_sync_message: LocalAvatarSyncMessage::empty_high(),
+    }
+}
+
+pub(crate) const LOOPBACK: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+const CONNECT_TIME: i64 = 1;
+
+pub(super) fn connect_request(stamp: i64) -> NetWriter {
+    let mut writer = NetWriter::new();
+    writer.put_u8(PacketProperty::ConnectRequest as u8);
+    writer.put_i32(LITENETLIB_PROTOCOL_ID);
+    writer.put_i64(stamp);
+    writer.put_i32(0);
+    writer.put_u8(16);
+    writer.put_bytes(&[0; 16]);
+    writer
+}
+
+pub(super) async fn send_connect_request(
+    transport: &TransportHandle,
+    bind: SocketAddr,
+    request: &NetWriter,
+) -> UdpSocket {
+    let socket = UdpSocket::bind(bind).await.unwrap();
+    socket
+        .connect(transport.local_addr().unwrap())
+        .await
+        .unwrap();
+    socket.send(request.as_slice()).await.unwrap();
+    socket
+}
+
+pub(crate) fn session_for_uuid(state: &ServerState, uuid: &str) -> (PeerId, PeerSession) {
+    let peer = state
+        .authenticated_peers
+        .iter()
+        .find(|entry| entry.metadata.player_uuid == uuid)
+        .expect("authenticated peer");
+    (
+        *peer.key(),
+        peer.session.clone().expect("live peer session"),
+    )
+}
+
+pub(crate) fn client_did(key: &SigningKey) -> String {
+    let mut multicodec = [0u8; 34];
+    multicodec[0] = 0xed;
+    multicodec[1] = 0x01;
+    multicodec[2..].copy_from_slice(&key.verifying_key().to_bytes());
+    format!("did:key:z{}", bs58::encode(multicodec).into_string())
+}
+
+pub(crate) struct Client {
+    pub(crate) socket: UdpSocket,
+    pending: Vec<(u8, Vec<u8>)>,
+    received: HashSet<(u8, u16)>,
+    sequences: HashMap<u8, u16>,
+    fragments: HashMap<(u8, u16), Vec<Option<Vec<u8>>>>,
+    uuid: String,
+    secret: StaticSecret,
+    public: [u8; 32],
+    payload_hash: [u8; 32],
+    outbound: Option<OutboundSeal>,
+}
+
+impl Client {
+    pub(crate) async fn connect(state: &ServerState, uuid: &str) -> Self {
+        let mut client = Self::connect_pending(state, uuid).await;
+        client
+            .receive(|channel, _| channel == channels::META_DATA)
+            .await;
+        client
+    }
+
+    pub(crate) async fn connect_pending(state: &ServerState, uuid: &str) -> Self {
+        Self::connect_pending_with_auth(state, uuid, &[]).await
+    }
+
+    pub(crate) async fn connect_pending_with_auth(
+        state: &ServerState,
+        uuid: &str,
+        auth: &[u8],
+    ) -> Self {
+        Self::connect_pending_with_contract(state, uuid, auth, SERVER_VERSION, None).await
+    }
+
+    pub(crate) async fn connect_pending_with_contract(
+        state: &ServerState,
+        uuid: &str,
+        auth: &[u8],
+        version: u16,
+        application: Option<(&str, &str)>,
+    ) -> Self {
+        let mut writer = connect_request(CONNECT_TIME);
+        writer.put_u16(version);
+        {
+            let config = state.config.read();
+            let (company, product) =
+                application.unwrap_or((&config.company_name, &config.product_name));
+            NetworkApplication::write(&mut writer, company, product).unwrap();
+        }
+        BytesMessage {
+            data: auth.to_vec(),
+        }
+        .serialize(&mut writer)
+        .unwrap();
+        let payload_start = writer.len();
+        let secret = StaticSecret::random();
+        let public = PublicKey::from(&secret).to_bytes();
+        BytesMessage {
+            data: public.to_vec(),
+        }
+        .serialize(&mut writer)
+        .unwrap();
+        ready_message(uuid, "Original")
+            .serialize(&mut writer)
+            .unwrap();
+        let payload_hash =
+            basis_protocol::login::connection_payload_hash(&writer.as_slice()[payload_start..]);
+        let socket = send_connect_request(&state.transport, LOOPBACK, &writer).await;
+        Self {
+            socket,
+            uuid: uuid.to_string(),
+            secret,
+            public,
+            payload_hash,
+            outbound: None,
+            pending: Vec::new(),
+            received: HashSet::new(),
+            sequences: HashMap::new(),
+            fragments: HashMap::new(),
+        }
+    }
+
+    pub(crate) async fn answer_identity(&mut self, key: &SigningKey) -> Vec<u8> {
+        let challenge = self.receive_identity_challenge().await;
+        let signature = key.sign(&challenge);
+        self.send_identity_response(signature.to_bytes().to_vec())
+            .await;
+        challenge
+    }
+
+    pub(crate) async fn receive_identity_challenge(&mut self) -> Vec<u8> {
+        let payload = self
+            .receive(|channel, _| channel == channels::AUTH_IDENTITY)
+            .await;
+        let mut reader = NetReader::new(&payload);
+        let nonce = BytesMessage::deserialize(&mut reader).unwrap().data;
+        let server_key = BytesMessage::deserialize(&mut reader).unwrap().data;
+        let server_uuid =
+            String::from_utf8(BytesMessage::deserialize(&mut reader).unwrap().data).unwrap();
+        let server_public: [u8; 32] = server_key.try_into().unwrap();
+        let shared = self.secret.diffie_hellman(&PublicKey::from(server_public));
+        let mut salt = [0u8; 64];
+        salt[..32].copy_from_slice(&self.public);
+        salt[32..].copy_from_slice(&server_public);
+        let mut key = [0u8; 32];
+        Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes())
+            .expand(b"basis-server-link-v1-c2s", &mut key)
+            .unwrap();
+        self.outbound = Some(OutboundSeal::new(&key));
+        basis_protocol::login::did_login_transcript(
+            &self.uuid,
+            &server_uuid,
+            &nonce,
+            &self.public,
+            &server_public,
+            &self.payload_hash,
+        )
+        .unwrap()
+    }
+
+    pub(crate) async fn send_identity_response(&mut self, signature: Vec<u8>) {
+        let mut response = NetWriter::new();
+        BytesMessage { data: signature }
+            .serialize(&mut response)
+            .unwrap();
+        BytesMessage {
+            data: b"N/A".to_vec(),
+        }
+        .serialize(&mut response)
+        .unwrap();
+        self.send(channels::AUTH_IDENTITY, response.as_slice(), true)
+            .await;
+    }
+
+    pub(crate) async fn receive_disconnect(&mut self) -> Vec<u8> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let mut packet = vec![0; 65535];
+                let length = self.socket.recv(&mut packet).await.unwrap();
+                packet.truncate(length);
+                if PacketProperty::from_byte(packet[0]) == Some(PacketProperty::Disconnect) {
+                    return packet;
+                }
+            }
+        })
+        .await
+        .expect("server did not disconnect rejected identity")
+    }
+
+    pub(crate) async fn disconnect(&mut self) {
+        let mut writer = NetWriter::new();
+        writer.put_u8(PacketProperty::Disconnect as u8);
+        writer.put_i64(CONNECT_TIME);
+        self.send_datagram(writer.as_slice()).await;
+    }
+
+    async fn send_datagram(&mut self, packet: &[u8]) {
+        let sealed = self
+            .outbound
+            .as_mut()
+            .map(|seal| seal.seal_datagram(packet).unwrap());
+        self.socket
+            .send(sealed.as_deref().unwrap_or(packet))
+            .await
+            .unwrap();
+    }
+
+    pub(crate) async fn send(&mut self, channel: u8, payload: &[u8], reliable: bool) {
+        let mut writer = NetWriter::new();
+        if reliable {
+            writer.put_u8(PacketProperty::Channeled as u8);
+            let sequence = self.sequences.entry(channel).or_default();
+            writer.put_u16(*sequence);
+            *sequence += 1;
+            writer.put_u8(DeliveryMethod::channel_id(
+                channel,
+                DeliveryMethod::ReliableOrdered,
+            ));
+        } else {
+            writer.put_u8(PacketProperty::Unreliable as u8);
+            writer.put_u8(channel);
+        }
+        writer.put_bytes(payload);
+        self.send_datagram(writer.as_slice()).await;
+    }
+
+    pub(crate) async fn receive(&mut self, matches: impl Fn(u8, &[u8]) -> bool) -> Vec<u8> {
+        tokio::time::timeout(Duration::from_secs(2), self.receive_inner(matches))
+            .await
+            .expect("expected client payload did not arrive")
+    }
+
+    pub(crate) async fn ack(&mut self, channel_id: u8, sequence: u16) {
+        let mut ack = [0u8; 21];
+        ack[0] = PacketProperty::Ack as u8;
+        ack[1..3].copy_from_slice(&(sequence & !127).to_le_bytes());
+        ack[3] = channel_id;
+        ack[4 + (sequence as usize % 128) / 8] |= 1 << (sequence % 8);
+        self.send_datagram(&ack).await;
+    }
+
+    pub(crate) async fn receive_inner(&mut self, matches: impl Fn(u8, &[u8]) -> bool) -> Vec<u8> {
+        loop {
+            if let Some(index) = self
+                .pending
+                .iter()
+                .position(|(channel, payload)| matches(*channel, payload))
+            {
+                return self.pending.remove(index).1;
+            }
+            let mut packet = vec![0; 65535];
+            let length = self.socket.recv(&mut packet).await.unwrap();
+            let mut frames = Vec::new();
+            unpack(&packet[..length], &mut frames);
+            for (channel, sequence, mut payload, fragment) in frames {
+                if let Some((channel_id, sequence)) = sequence {
+                    self.ack(channel_id, sequence).await;
+                    if !self.received.insert((channel_id, sequence)) {
+                        continue;
+                    }
+                }
+                if let Some((id, part, total)) = fragment {
+                    let parts = self
+                        .fragments
+                        .entry((channel, id))
+                        .or_insert_with(|| vec![None; total as usize]);
+                    parts[part as usize] = Some(payload);
+                    if parts.iter().any(Option::is_none) {
+                        continue;
+                    }
+                    payload = parts
+                        .iter()
+                        .flat_map(|part| part.as_ref().unwrap().iter().copied())
+                        .collect();
+                    self.fragments.remove(&(channel, id));
+                }
+                self.pending.push((channel, payload));
+            }
+        }
+    }
+}
+
+pub(crate) type Frame = (u8, Option<(u8, u16)>, Vec<u8>, Option<(u16, u16, u16)>);
+
+pub(crate) fn unpack(packet: &[u8], frames: &mut Vec<Frame>) {
+    match PacketProperty::from_byte(packet[0]) {
+        Some(PacketProperty::Channeled) => {
+            let sequence = u16::from_le_bytes([packet[1], packet[2]]);
+            let fragment = if packet[0] & 128 != 0 {
+                Some((
+                    u16::from_le_bytes([packet[4], packet[5]]),
+                    u16::from_le_bytes([packet[6], packet[7]]),
+                    u16::from_le_bytes([packet[8], packet[9]]),
+                ))
+            } else {
+                None
+            };
+            let offset = if fragment.is_some() { 10 } else { 4 };
+            frames.push((
+                packet[3] / 4,
+                Some((packet[3], sequence)),
+                packet[offset..].to_vec(),
+                fragment,
+            ));
+        }
+        Some(PacketProperty::Unreliable) => {
+            frames.push((packet[1], None, packet[2..].to_vec(), None))
+        }
+        Some(PacketProperty::Merged) => {
+            let mut reader = NetReader::new(&packet[1..]);
+            while reader.remaining() != 0 {
+                let size = reader.get_u16().unwrap() as usize;
+                unpack(reader.get_bytes(size).unwrap(), frames);
+            }
+        }
+        Some(PacketProperty::CompactMerged) => {
+            let mut reader = NetReader::new(&packet[1..]);
+            while reader.remaining() != 0 {
+                let tag = reader.get_u8().unwrap();
+                let size = if tag & 128 != 0 {
+                    reader.get_u16().unwrap() as usize
+                } else {
+                    reader.get_u8().unwrap() as usize
+                };
+                let payload = reader.get_bytes(size).unwrap();
+                if tag & 64 != 0 {
+                    unpack(payload, frames);
+                } else {
+                    frames.push((tag & 63, None, payload.to_vec(), None));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn admin_mode(payload: &[u8], mode: AdminRequestMode) -> bool {
+    payload.first() == Some(&(mode as u8))
+}

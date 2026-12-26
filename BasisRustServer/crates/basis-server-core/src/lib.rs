@@ -28,7 +28,13 @@ mod realtime;
 mod rest_api;
 mod scene_relay;
 mod statistics;
+#[cfg(test)]
+mod test_support;
 mod upload_budget;
+#[cfg(test)]
+mod week_sim;
+#[cfg(test)]
+mod wire_tests;
 
 pub use avatar_sync::BsrProfilerSnapshot;
 #[cfg(any(feature = "benchmark-validation", test))]
@@ -37,6 +43,8 @@ pub use statistics::{Statistics, StatisticsSnapshot};
 #[cfg(any(feature = "benchmark-validation", test))]
 pub use upload_budget::UploadBudgetSnapshot;
 
+#[cfg(test)]
+use admin::peer_by_uuid;
 use admin::send_admin_text;
 use anyhow::{Context, Result};
 use basis_protocol::{
@@ -342,6 +350,12 @@ impl JoinBroadcastState {
     }
 }
 
+#[derive(Default)]
+struct ServerWorkers {
+    leave_broadcast: Option<tokio::task::JoinHandle<()>>,
+    background: Vec<tokio::task::JoinHandle<()>>,
+}
+
 /// A clone is a single reference to the running server. Only resources that
 /// also outlive a borrow of the server (for example transport callbacks)
 /// require an independent shared owner.
@@ -397,7 +411,7 @@ pub struct ServerStateInner {
     retiring_peer_ids: DashMap<PeerId, ()>,
     shutdown: Arc<AtomicBool>,
     tick_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-    workers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    workers: Mutex<ServerWorkers>,
     disconnect_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     identity_timer_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     realtime_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -545,8 +559,8 @@ impl ServerState {
             }
         }
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        state.workers.lock().extend([
-            departures::spawn_leave_broadcast_loop(state.clone()),
+        let leave_broadcast = departures::spawn_leave_broadcast_loop(state.clone());
+        let background = vec![
             image_share::spawn_image_replay_loop(state.clone()),
             spawn_content_expiry_loop(state.clone()),
             admin_runtime::spawn_permission_updates(state.clone()),
@@ -559,10 +573,12 @@ impl ServerState {
                 shutdown_rx,
             )),
             spawn_database_snapshot_loop(state.database.clone(), state.shutdown.clone()),
-            // Keep lifecycle maintenance after the existing worker entries: some
-            // lifecycle tests intentionally control worker index zero.
             spawn_p2p_lifecycle_loop(state.clone()),
-        ]);
+        ];
+        *state.workers.lock() = ServerWorkers {
+            leave_broadcast: Some(leave_broadcast),
+            background,
+        };
         let start_api = {
             let config = state.config.read();
             config.api_enabled && !config.api_key.is_empty()
@@ -705,7 +721,7 @@ impl ServerState {
             retiring_peer_ids: DashMap::new(),
             shutdown: Arc::new(AtomicBool::new(false)),
             tick_thread: Mutex::new(None),
-            workers: Mutex::new(Vec::new()),
+            workers: Mutex::default(),
             disconnect_tasks: Mutex::new(Vec::new()),
             identity_timer_tasks: Mutex::new(Vec::new()),
             realtime_threads: Mutex::new(Vec::new()),
@@ -956,9 +972,12 @@ impl ServerState {
         if let Err(err) = &initial_save {
             error!("initial shutdown persistence failed: {err:#}");
         }
-        let workers = std::mem::take(&mut *self.workers.lock());
+        let ServerWorkers {
+            leave_broadcast,
+            background,
+        } = std::mem::take(&mut *self.workers.lock());
         let mut worker_result = Ok(());
-        for worker in workers {
+        for worker in leave_broadcast.into_iter().chain(background) {
             if let Err(err) = worker.await {
                 warn!("server worker failed to join: {err}");
                 worker_result = Err(anyhow::anyhow!("server worker failed to join: {err}"));
@@ -3896,6 +3915,9 @@ pub fn migrate_legacy_resource_dirs(base_dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{
+        loopback_config, start_test_server, test_connected_peer, test_ready_message,
+    };
 
     #[tokio::test]
     async fn server_workers_share_a_single_reclaim_hook() {
@@ -4426,14 +4448,18 @@ mod tests {
         let (ready_tx, ready_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
         let database = server.database.clone();
-        server.workers.lock().push(tokio::spawn(async move {
-            ready_tx.send(()).unwrap();
-            release_rx.await.unwrap();
-            database.add_or_update(basis_server_storage::BasisData {
-                name: "final".into(),
-                json_payload: serde_json::json!(2),
-            });
-        }));
+        server
+            .workers
+            .lock()
+            .background
+            .push(tokio::spawn(async move {
+                ready_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                database.add_or_update(basis_server_storage::BasisData {
+                    name: "final".into(),
+                    json_payload: serde_json::json!(2),
+                });
+            }));
         ready_rx.await.unwrap();
         let mut shutdown = Box::pin(server.shutdown());
         // Poll shutdown until it is waiting on the deliberately blocked worker.
@@ -4453,7 +4479,8 @@ mod tests {
             .unwrap();
         saved.load().unwrap();
         assert!(saved.get("final").is_some());
-        assert!(server.workers.lock().is_empty());
+        assert!(server.workers.lock().leave_broadcast.is_none());
+        assert!(server.workers.lock().background.is_empty());
         assert!(server.tick_thread.lock().is_none());
         assert!(Arc::ptr_eq(&server.0, &server.clone().0));
     }
@@ -4487,9 +4514,7 @@ mod tests {
                 use_auth: true,
                 has_file_support: true,
                 set_port: socket.local_addr().unwrap().port(),
-                override_auto_discovery_of_ipv: true,
-                ipv4_address: "127.0.0.1".into(),
-                ..ServerConfig::default()
+                ..loopback_config()
             };
             let error = ServerState::start(config, &path)
                 .await
@@ -4512,15 +4537,10 @@ mod tests {
             std::env::temp_dir().join(format!("basis-empty-api-key-{}", uuid::Uuid::new_v4()));
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = ServerConfig {
-            use_auth: false,
             api_enabled: true,
             api_host: "127.0.0.1".into(),
             api_port: socket.local_addr().unwrap().port(),
-            has_file_support: false,
-            set_port: 0,
-            override_auto_discovery_of_ipv: true,
-            ipv4_address: "127.0.0.1".into(),
-            ..ServerConfig::default()
+            ..loopback_config()
         };
 
         let (server, _shutdown_tx) = ServerState::start(config, &path)
@@ -4543,18 +4563,11 @@ mod tests {
 
     #[tokio::test]
     async fn verbose_status_reports_avatar_pacing_only_with_extended_metrics() {
-        let config = ServerConfig {
-            has_file_support: false,
-            use_auth: false,
-            set_port: 0,
-            override_auto_discovery_of_ipv: true,
-            ipv4_address: "127.0.0.1".into(),
+        let (server, _shutdown_tx, _) = start_test_server(ServerConfig {
             health_include_extended_metrics: true,
-            ..ServerConfig::default()
-        };
-        let (server, _shutdown_tx) = ServerState::start(config, &std::env::temp_dir())
-            .await
-            .unwrap();
+            ..loopback_config()
+        })
+        .await;
         let status = server.status_text_with_detail(true);
         assert!(status.contains("tick_period_ms=4"));
         assert!(status.contains("pending_replacements=0 pending_buffered=0"));
@@ -4574,39 +4587,6 @@ mod tests {
             .status_text_with_detail(true)
             .contains("tick_period_ms="));
         server.shutdown().await.unwrap();
-    }
-
-    fn test_ready_message() -> ReadyMessage {
-        ReadyMessage {
-            player_meta_data_message: ClientMetaDataMessage {
-                player_uuid: "00000000-0000-0000-0000-000000000000".to_string(),
-                player_display_name: "test".to_string(),
-                player_platform: "linux".to_string(),
-            },
-            client_avatar_change_message: basis_protocol::messages::ClientAvatarChangeMessage {
-                load_mode: 0,
-                byte_array: Vec::new(),
-                local_avatar_index: 0,
-                arm_scale: 1.0,
-                leg_scale: 1.0,
-                torso_scale: 1.0,
-            },
-            local_avatar_sync_message: basis_protocol::messages::LocalAvatarSyncMessage::empty_high(
-            ),
-        }
-    }
-
-    pub(super) fn test_connected_peer(peer_id: PeerId) -> ConnectedPeer {
-        ConnectedPeer {
-            id: peer_id,
-            metadata: test_ready_message().player_meta_data_message,
-            ready: test_ready_message(),
-            session: None,
-            identity_verified: false,
-            scene_pending: Arc::new(AtomicU64::new(0)),
-            upload_bucket: Arc::new(Mutex::new(upload_budget::Bucket::default())),
-            runtime: Default::default(),
-        }
     }
 
     #[test]

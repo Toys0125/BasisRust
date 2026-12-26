@@ -114,7 +114,7 @@ mod tests {
 
     #[test]
     fn reconnect_isolated_from_inflight_peer_state() {
-        let old = crate::tests::test_connected_peer(7);
+        let old = crate::test_support::test_connected_peer(7);
         let snapshot = old.clone();
         let now = Instant::now();
         old.runtime.subscribe(vec![5, 5, 42]);
@@ -126,7 +126,7 @@ mod tests {
             assert!(old.runtime.allow_jiggle(now));
         }
         drop(old);
-        let next = crate::tests::test_connected_peer(7);
+        let next = crate::test_support::test_connected_peer(7);
         assert!(!snapshot.runtime.allow_jiggle(now));
         assert!(!snapshot
             .runtime

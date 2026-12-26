@@ -211,6 +211,19 @@ impl UploadBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{
+        connect_transport, loopback_config, peer_with_session, start_test_server,
+        test_connected_peer, test_ready_message,
+    };
+
+    async fn upload_server(rate: u64) -> (ServerState, tokio::sync::oneshot::Sender<()>) {
+        let (server, shutdown, _) = start_test_server(ServerConfig {
+            max_upload_bytes_per_second_per_player: rate,
+            ..loopback_config()
+        })
+        .await;
+        (server, shutdown)
+    }
 
     #[test]
     fn strict_burst_refill_and_oversized_packets() {
@@ -334,18 +347,7 @@ mod tests {
 
     #[tokio::test]
     async fn ingress_charges_once_before_fanout_preserves_images_and_realtime_admission() {
-        let config = ServerConfig {
-            has_file_support: false,
-            use_auth: false,
-            set_port: 0,
-            override_auto_discovery_of_ipv: true,
-            ipv4_address: "127.0.0.1".into(),
-            max_upload_bytes_per_second_per_player: 100,
-            ..ServerConfig::default()
-        };
-        let (server, _shutdown) = ServerState::start(config, &std::env::temp_dir())
-            .await
-            .unwrap();
+        let (server, _shutdown) = upload_server(100).await;
         assert!(!server
             .status_text_with_detail(false)
             .contains("UploadBudget:"));
@@ -360,7 +362,7 @@ mod tests {
         for id in 0..3 {
             server
                 .authenticated_peers
-                .insert(id, crate::tests::test_connected_peer(id));
+                .insert(id, test_connected_peer(id));
         }
         let mut writer = NetWriter::new();
         SceneDataMessage {
@@ -459,13 +461,10 @@ mod tests {
         assert_eq!(server.upload_budget_snapshot().image_exempt_bytes, 300029);
         assert_eq!(server.upload_budget_snapshot().rejected_messages, 1);
 
-        server
-            .authenticated_peers
-            .insert(0, crate::tests::test_connected_peer(0));
+        server.authenticated_peers.insert(0, test_connected_peer(0));
         server.avatar_sync.register_player(0);
         let mut pose = NetWriter::new();
-        crate::tests::test_connected_peer(0)
-            .ready
+        test_ready_message()
             .local_avatar_sync_message
             .serialize(&mut pose)
             .unwrap();
@@ -502,44 +501,14 @@ mod tests {
     #[tokio::test]
     async fn reliable_excess_disconnects_the_exact_connection_with_explicit_reason() {
         use basis_transport::PacketProperty;
-        use tokio::{net::UdpSocket, time::timeout};
-        let config = ServerConfig {
-            has_file_support: false,
-            use_auth: false,
-            set_port: 0,
-            override_auto_discovery_of_ipv: true,
-            ipv4_address: "127.0.0.1".into(),
+        use tokio::time::timeout;
+        let (server, mut events) = ServerState::manual_ingress(ServerConfig {
             max_upload_bytes_per_second_per_player: 100,
-            ..ServerConfig::default()
-        };
-        let (server, mut events) = ServerState::manual_ingress(config).await;
-        let transport = server.transport.clone();
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        socket
-            .connect(transport.local_addr().unwrap())
-            .await
-            .unwrap();
-        let mut writer = NetWriter::new();
-        writer.put_u8(PacketProperty::ConnectRequest as u8);
-        writer.put_i32(basis_protocol::version::LITENETLIB_PROTOCOL_ID);
-        writer.put_i64(1);
-        writer.put_i32(0);
-        writer.put_u8(16);
-        writer.put_bytes(&[0; 16]);
-        socket.send(writer.as_slice()).await.unwrap();
-        let ServerEvent::ConnectionRequest(request) =
-            timeout(Duration::from_secs(2), events.recv())
-                .await
-                .unwrap()
-                .unwrap()
-        else {
-            panic!("expected connection request");
-        };
-        let session = transport.accept_session(&request).await.unwrap();
-        let mut buffer = [0; 1024];
-        socket.recv(&mut buffer).await.unwrap();
-        let mut peer = crate::tests::test_connected_peer(session.peer_id());
-        peer.session = Some(session.clone());
+            ..loopback_config()
+        })
+        .await;
+        let (socket, session) = connect_transport(&server.transport, &mut events).await;
+        let peer = peer_with_session(&session);
         assert!(server
             .upload_budget
             .admit(&peer.upload_bucket, 200, DeliveryMethod::Unreliable));
@@ -557,6 +526,7 @@ mod tests {
         )
         .await
         .unwrap();
+        let mut buffer = [0; 1024];
         let len = timeout(Duration::from_secs(2), socket.recv(&mut buffer))
             .await
             .unwrap()
@@ -568,7 +538,7 @@ mod tests {
         assert!(String::from_utf8_lossy(&buffer[..len])
             .contains("Application upload rate limit exceeded"));
         assert_eq!(server.upload_budget_snapshot().reliable_rejections, 1);
-        assert!(transport.peer_session(session.peer_id()).is_none());
+        assert!(server.transport.peer_session(session.peer_id()).is_none());
         server.shutdown().await.unwrap();
     }
 
@@ -585,43 +555,13 @@ mod tests {
         const PAYLOAD_BYTES: usize = 126_000;
         const PAYLOAD_FRAGMENTS: u16 =
             PAYLOAD_BYTES.div_ceil(RELIABLE_FRAGMENT_PAYLOAD_SIZE) as u16;
-        let config = ServerConfig {
-            has_file_support: false,
-            use_auth: false,
-            set_port: 0,
-            override_auto_discovery_of_ipv: true,
-            ipv4_address: "127.0.0.1".into(),
+        let (server, mut events) = ServerState::manual_ingress(ServerConfig {
             max_upload_bytes_per_second_per_player: 62_000,
-            ..ServerConfig::default()
-        };
-        let (server, mut events) = ServerState::manual_ingress(config).await;
-        let transport = server.transport.clone();
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        socket
-            .connect(transport.local_addr().unwrap())
-            .await
-            .unwrap();
-        let mut writer = NetWriter::new();
-        writer.put_u8(PacketProperty::ConnectRequest as u8);
-        writer.put_i32(basis_protocol::version::LITENETLIB_PROTOCOL_ID);
-        writer.put_i64(1);
-        writer.put_i32(0);
-        writer.put_u8(16);
-        writer.put_bytes(&[0; 16]);
-        socket.send(writer.as_slice()).await.unwrap();
-        let ServerEvent::ConnectionRequest(request) =
-            timeout(Duration::from_secs(2), events.recv())
-                .await
-                .unwrap()
-                .unwrap()
-        else {
-            panic!("expected connection request");
-        };
-        let session = transport.accept_session(&request).await.unwrap();
-        let mut buffer = [0; 1024];
-        socket.recv(&mut buffer).await.unwrap();
-        let mut peer = crate::tests::test_connected_peer(session.peer_id());
-        peer.session = Some(session.clone());
+            ..loopback_config()
+        })
+        .await;
+        let (socket, session) = connect_transport(&server.transport, &mut events).await;
+        let peer = peer_with_session(&session);
         server.authenticated_peers.insert(peer.id, peer);
 
         async fn send_and_handle(

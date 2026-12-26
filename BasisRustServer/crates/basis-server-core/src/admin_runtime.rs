@@ -22,11 +22,3 @@ pub(super) fn spawn_permission_updates(state: ServerState) -> tokio::task::JoinH
         }
     })
 }
-
-// Keep the loopback suite and week-sim test path stable for the simulation harness.
-#[cfg(test)]
-use crate::admin::{peer_by_uuid, tests};
-#[cfg(test)]
-use basis_protocol::messages::{AdminRequest, AdminRequestMode};
-#[cfg(test)]
-mod wire_tests;

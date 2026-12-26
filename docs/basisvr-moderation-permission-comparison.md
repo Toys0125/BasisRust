@@ -93,7 +93,7 @@ rules, mutes, rename, restriction transitions, policy persistence, disk-disabled
 startup, legacy permission migration, staged-removal rollback/recovery, and
 library persistence/reload including oversized imported collections.
 
-The [loopback UDP test](../BasisRustServer/crates/basis-server-core/src/admin_runtime/wire_tests.rs)
+The [loopback UDP test](../BasisRustServer/crates/basis-server-core/tests/wire/admin.rs)
 uses actual transport packets to verify snapshot denial/allowance, inherited
 group queries, mute notifications, muted announce audio suppression, ushort
 sender framing, and live permission metadata refresh. Identity regressions also

@@ -1,6 +1,6 @@
 //! Continuously drained loopback peers for the accelerated lifecycle simulation.
-use super::super::{unpack, Client, Frame};
 use super::traffic::AvatarReceiver;
+use crate::test_support::{unpack, Client, Frame};
 use crate::ServerState;
 use basis_protocol::{
     channels,

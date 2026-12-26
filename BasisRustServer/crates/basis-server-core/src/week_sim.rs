@@ -5,8 +5,14 @@ mod lifecycle;
 mod traffic;
 mod transport;
 
-use super::super::*;
+use crate::{ServerConfig, ServerState};
 use array_sync_script::ArraySyncScript;
+use basis_protocol::{
+    channels,
+    io::NetWriter,
+    messages::{BasisSerialize, LocalLoadResource, NetIdMessage, OwnershipTransferMessage},
+};
+use std::{collections::HashSet, time::Duration};
 use traffic::{avatar_frame, voice_payload, voice_recipients, RecipientMode};
 use transport::WirePeer;
 
@@ -546,22 +552,16 @@ async fn voice_window(
 async fn run_week(peak: usize, hours: usize, output: Option<std::path::PathBuf>) {
     assert!((4..=1000).contains(&peak));
     assert!(hours > 0 && hours <= 168);
-    let dir = std::env::temp_dir().join(format!("basis-week-{}", uuid::Uuid::new_v4()));
     let config = ServerConfig {
         peer_limit: peak as i32 + 8,
-        has_file_support: false,
-        use_auth: false,
         use_auth_identity: false,
-        override_auto_discovery_of_ipv: true,
-        ipv4_address: "127.0.0.1".into(),
-        set_port: 0,
         enable_compute_offload: false,
         strip_additional_data_at_low_quality: false,
         enable_statistics: true,
         health_include_extended_metrics: true,
-        ..ServerConfig::default()
+        ..crate::test_support::loopback_config()
     };
-    let (state, shutdown) = ServerState::start(config, &dir).await.unwrap();
+    let (state, shutdown, dir) = crate::test_support::start_test_server(config).await;
     let started = std::time::Instant::now();
     let (opus, audio_files) = if let Some(path) = std::env::var_os("BASIS_WEEK_OPUS_FILE") {
         let path = std::path::PathBuf::from(path);
