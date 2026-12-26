@@ -45,8 +45,12 @@ impl MergedIter<'_> {
     }
 }
 
+/// Read one length-prefixed entry from the bytes after a Merged wrapper.
+/// The cursor advances only for a complete entry, even if a later entry is
+/// truncated. The caller checks the inner header, empty packets and nesting.
+/// Use [iter_merged] to validate the whole datagram before dispatching.
 #[inline]
-fn next_merged_entry<'a>(entries: &mut &'a [u8]) -> Option<&'a [u8]> {
+pub fn next_merged_entry<'a>(entries: &mut &'a [u8]) -> Option<&'a [u8]> {
     let [lo, hi, rest @ ..] = *entries else {
         return None;
     };
@@ -115,8 +119,12 @@ pub enum CompactEntry<'a> {
     Unreliable(u8, &'a [u8]),
 }
 
+/// Read one entry from the bytes after a CompactMerged wrapper. A malformed
+/// or truncated entry returns `None` without advancing the cursor. This lets
+/// a receiver acknowledge a valid prefix before encountering a bad suffix.
+/// Use [iter_compact_merged] to validate the whole datagram before dispatching.
 #[inline]
-fn next_compact_entry<'a>(entries: &mut &'a [u8]) -> Option<CompactEntry<'a>> {
+pub fn next_compact_entry<'a>(entries: &mut &'a [u8]) -> Option<CompactEntry<'a>> {
     let (&tag, tail) = entries.split_first()?;
     let (len, rest) = if tag & COMPACT_LONG_LENGTH_FLAG != 0 {
         let (length, rest) = tail.split_at_checked(2)?;
