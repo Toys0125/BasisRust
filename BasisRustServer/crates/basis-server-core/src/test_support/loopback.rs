@@ -1,6 +1,7 @@
 //! Loopback fixtures shared by the library and integration test binaries.
 //! Only use public server APIs here. Private fixtures live in test_support/mod.rs.
 use crate::{ServerConfig, ServerState};
+use anyhow::Context;
 use basis_protocol::{
     application::NetworkApplication,
     channels,
@@ -12,7 +13,12 @@ use basis_protocol::{
     version::{LITENETLIB_PROTOCOL_ID, SERVER_VERSION},
 };
 use basis_transport::{
+    framing::{
+        next_merged_entry, COMPACT_CHANNEL_MASK, COMPACT_LONG_LENGTH_FLAG, COMPACT_RAW_PACKET_FLAG,
+    },
+    wire::{build_ack_packet, build_reliable_sequenced_ack, parse_packet, ACK_BITMAP_SIZE},
     DeliveryMethod, OutboundSeal, PacketProperty, PeerId, PeerSession, TransportHandle,
+    DEFAULT_WINDOW_SIZE,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use std::{
@@ -307,11 +313,15 @@ impl Client {
     }
 
     pub(crate) async fn ack(&mut self, channel_id: u8, sequence: u16) {
-        let mut ack = [0u8; 21];
-        ack[0] = PacketProperty::Ack as u8;
-        ack[1..3].copy_from_slice(&(sequence & !127).to_le_bytes());
-        ack[3] = channel_id;
-        ack[4 + (sequence as usize % 128) / 8] |= 1 << (sequence % 8);
+        if DeliveryMethod::from_channel_id(channel_id) == DeliveryMethod::ReliableSequenced {
+            self.send_datagram(&build_reliable_sequenced_ack(0, channel_id, sequence))
+                .await;
+            return;
+        }
+        let mut bits = [0; ACK_BITMAP_SIZE];
+        let bit = sequence as usize % DEFAULT_WINDOW_SIZE;
+        bits[bit / 8] |= 1 << (bit % 8);
+        let ack = build_ack_packet(0, channel_id, sequence - bit as u16, &bits);
         self.send_datagram(&ack).await;
     }
 
@@ -359,55 +369,74 @@ impl Client {
 pub(crate) type Frame = (u8, Option<(u8, u16)>, Vec<u8>, Option<(u16, u16, u16)>);
 
 pub(crate) fn unpack(packet: &[u8], frames: &mut Vec<Frame>) {
-    match PacketProperty::from_byte(packet[0]) {
+    unpack_with_controls(packet, frames, &mut Vec::new()).expect("well-formed loopback packet");
+}
+
+/// This diagnostic reader also accepts nested control packets produced by
+/// legacy test captures. Live transport restricts compact raw tags to ACK and
+/// Channeled packets. Decode data and control traffic in one traversal.
+pub(crate) fn unpack_with_controls<'a>(
+    packet: &'a [u8],
+    frames: &mut Vec<Frame>,
+    controls: &mut Vec<&'a [u8]>,
+) -> anyhow::Result<()> {
+    let Some(&first) = packet.first() else {
+        return Ok(());
+    };
+    match PacketProperty::from_byte(first) {
         Some(PacketProperty::Channeled) => {
-            let sequence = u16::from_le_bytes([packet[1], packet[2]]);
-            let fragment = if packet[0] & 128 != 0 {
-                Some((
-                    u16::from_le_bytes([packet[4], packet[5]]),
-                    u16::from_le_bytes([packet[6], packet[7]]),
-                    u16::from_le_bytes([packet[8], packet[9]]),
-                ))
+            let header = parse_packet(packet).context("short channeled packet")?;
+            let channel = header.channel_id.context("missing channel")?;
+            let mut reader = NetReader::new(header.payload);
+            let fragment = if first & 128 != 0 {
+                Some((reader.get_u16()?, reader.get_u16()?, reader.get_u16()?))
             } else {
                 None
             };
-            let offset = if fragment.is_some() { 10 } else { 4 };
             frames.push((
-                packet[3] / 4,
-                Some((packet[3], sequence)),
-                packet[offset..].to_vec(),
+                channel / 4,
+                Some((channel, header.sequence.context("missing sequence")?)),
+                reader.get_bytes(reader.remaining())?.to_vec(),
                 fragment,
             ));
         }
         Some(PacketProperty::Unreliable) => {
-            frames.push((packet[1], None, packet[2..].to_vec(), None))
+            anyhow::ensure!(packet.len() >= 2, "missing unreliable channel");
+            frames.push((packet[1], None, packet[2..].to_vec(), None));
         }
+        Some(
+            PacketProperty::Ack
+            | PacketProperty::Ping
+            | PacketProperty::Pong
+            | PacketProperty::Disconnect,
+        ) => controls.push(packet),
         Some(PacketProperty::Merged) => {
-            let mut reader = NetReader::new(&packet[1..]);
-            while reader.remaining() != 0 {
-                let size = reader.get_u16().unwrap() as usize;
-                unpack(reader.get_bytes(size).unwrap(), frames);
+            let mut entries = &packet[1..];
+            while !entries.is_empty() {
+                let entry = next_merged_entry(&mut entries).context("truncated merged entry")?;
+                unpack_with_controls(entry, frames, controls)?;
             }
         }
         Some(PacketProperty::CompactMerged) => {
             let mut reader = NetReader::new(&packet[1..]);
             while reader.remaining() != 0 {
-                let tag = reader.get_u8().unwrap();
-                let size = if tag & 128 != 0 {
-                    reader.get_u16().unwrap() as usize
+                let tag = reader.get_u8()?;
+                let size = if tag & COMPACT_LONG_LENGTH_FLAG != 0 {
+                    reader.get_u16()? as usize
                 } else {
-                    reader.get_u8().unwrap() as usize
+                    reader.get_u8()? as usize
                 };
-                let payload = reader.get_bytes(size).unwrap();
-                if tag & 64 != 0 {
-                    unpack(payload, frames);
+                let payload = reader.get_bytes(size)?;
+                if tag & COMPACT_RAW_PACKET_FLAG != 0 {
+                    unpack_with_controls(payload, frames, controls)?;
                 } else {
-                    frames.push((tag & 63, None, payload.to_vec(), None));
+                    frames.push((tag & COMPACT_CHANNEL_MASK, None, payload.to_vec(), None));
                 }
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 pub(crate) fn admin_mode(payload: &[u8], mode: AdminRequestMode) -> bool {

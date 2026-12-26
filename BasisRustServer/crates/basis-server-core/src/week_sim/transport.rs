@@ -1,6 +1,6 @@
 //! Continuously drained loopback peers for the accelerated lifecycle simulation.
 use super::traffic::AvatarReceiver;
-use crate::test_support::{unpack, Client, Frame};
+use crate::test_support::{unpack_with_controls, Client, Frame};
 use crate::ServerState;
 use basis_protocol::{
     channels,
@@ -11,7 +11,12 @@ use basis_protocol::{
     },
 };
 use basis_transport::{
-    dotnet_utc_ticks, relative_sequence, DeliveryMethod, PacketProperty, PeerSession, MAX_SEQUENCE,
+    relative_sequence,
+    wire::{
+        build_ack_packet, build_ping_packet, build_pong_packet, build_reliable_sequenced_ack,
+        parse_ack_header, parse_packet, reliable_window_capacity, AckBitmapFilter, ACK_BITMAP_SIZE,
+    },
+    DeliveryMethod, PacketProperty, PeerSession, DEFAULT_WINDOW_SIZE as WINDOW, MAX_SEQUENCE,
 };
 use parking_lot::Mutex;
 use std::{
@@ -21,7 +26,6 @@ use std::{
 };
 use tokio::{net::UdpSocket, sync::oneshot, task::JoinHandle};
 
-const WINDOW: usize = 128;
 const MAX_FRAGMENTS: usize = 32;
 const MAX_PARTS: usize = 1024;
 const MAX_REASSEMBLED_BYTES: usize = 1024 * 1024;
@@ -387,7 +391,7 @@ impl Drop for WirePeer {
 #[derive(Default)]
 struct ReceiveChannel {
     start: u16,
-    bits: [u8; 17],
+    bits: [u8; ACK_BITMAP_SIZE],
     next: u16,
     pending: HashMap<u16, Frame>,
 }
@@ -412,16 +416,11 @@ impl ReceiveChannel {
     }
 
     fn ack(&self, channel_id: u8) -> Vec<u8> {
-        let mut packet = Vec::with_capacity(21);
-        packet.push(PacketProperty::Ack as u8);
-        let sequenced =
-            DeliveryMethod::from_channel_id(channel_id) == DeliveryMethod::ReliableSequenced;
-        packet.extend_from_slice(&if sequenced { self.next } else { self.start }.to_le_bytes());
-        packet.push(channel_id);
-        if !sequenced {
-            packet.extend_from_slice(&self.bits);
+        if DeliveryMethod::from_channel_id(channel_id) == DeliveryMethod::ReliableSequenced {
+            build_reliable_sequenced_ack(0, channel_id, self.next).to_vec()
+        } else {
+            build_ack_packet(0, channel_id, self.start, &self.bits).to_vec()
         }
-        packet
     }
 }
 
@@ -447,39 +446,29 @@ impl Outbound {
     fn has_capacity(&self, channel_id: u8, next: u16) -> bool {
         self.pending.get(&channel_id).is_none_or(|queue| {
             queue.len() < WINDOW
-                && queue.front().is_none_or(|oldest| {
-                    let relative = relative_sequence(next, oldest.sequence);
-                    (0..WINDOW as i32).contains(&relative)
-                })
+                && reliable_window_capacity(next, queue.front().map(|oldest| oldest.sequence)) > 0
         })
     }
 
     fn ack(&mut self, packet: &[u8]) -> usize {
-        if packet.len() < 21 {
+        let Some(header) = parse_ack_header(packet) else {
             return 0;
-        }
-        let start = u16::from_le_bytes([packet[1], packet[2]]);
-        if start >= MAX_SEQUENCE {
-            return 0;
-        }
-        let Some(queue) = self.pending.get_mut(&packet[3]) else {
+        };
+        let Some(queue) = self.pending.get_mut(&header.channel_id) else {
             return 0;
         };
         let Some(oldest) = queue.front() else {
             return 0;
         };
-        if !(0..WINDOW as i32).contains(&relative_sequence(oldest.sequence, start)) {
+        let Some(filter) = AckBitmapFilter::new(oldest.sequence, header.window_start, header.bits)
+        else {
             return 0;
-        }
+        };
         let before = queue.len();
-        queue.retain(|pending| {
-            let relative = relative_sequence(pending.sequence, start);
-            let index = pending.sequence as usize % WINDOW;
-            !(relative < WINDOW as i32 && packet[4 + index / 8] & (1 << (index % 8)) != 0)
-        });
+        queue.retain(|pending| !filter.acknowledges(pending.sequence));
         let released = before - queue.len();
         if queue.is_empty() {
-            self.pending.remove(&packet[3]);
+            self.pending.remove(&header.channel_id);
         }
         released
     }
@@ -505,52 +494,14 @@ impl Outbound {
     }
 }
 
-/// Control packets can also be raw children of either merged framing format.
-fn collect_controls<'a>(packet: &'a [u8], controls: &mut Vec<&'a [u8]>) -> anyhow::Result<()> {
-    let Some(first) = packet.first() else {
-        return Ok(());
+fn ping_reply(packet: &[u8]) -> anyhow::Result<[u8; 11]> {
+    let Some(header) = parse_packet(packet).filter(|h| h.property == PacketProperty::Ping) else {
+        anyhow::bail!("invalid ping packet");
     };
-    match PacketProperty::from_byte(*first) {
-        Some(
-            PacketProperty::Ack
-            | PacketProperty::Ping
-            | PacketProperty::Pong
-            | PacketProperty::Disconnect,
-        ) => controls.push(packet),
-        Some(PacketProperty::Merged) => {
-            let mut reader = NetReader::new(&packet[1..]);
-            while reader.remaining() > 0 {
-                let size = reader.get_u16()? as usize;
-                collect_controls(reader.get_bytes(size)?, controls)?;
-            }
-        }
-        Some(PacketProperty::CompactMerged) => {
-            let mut reader = NetReader::new(&packet[1..]);
-            while reader.remaining() > 0 {
-                let tag = reader.get_u8()?;
-                let size = if tag & 128 != 0 {
-                    reader.get_u16()? as usize
-                } else {
-                    reader.get_u8()? as usize
-                };
-                let payload = reader.get_bytes(size)?;
-                if tag & 64 != 0 {
-                    collect_controls(payload, controls)?;
-                }
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn ping_reply(packet: &[u8]) -> anyhow::Result<Vec<u8>> {
-    anyhow::ensure!(packet.len() >= 3, "short ping packet");
-    let mut pong = NetWriter::new();
-    pong.put_u8(PacketProperty::Pong as u8 | (packet[0] & 0x60));
-    pong.put_bytes(&packet[1..3]);
-    pong.put_i64(dotnet_utc_ticks());
-    Ok(pong.into_vec())
+    Ok(build_pong_packet(
+        header.connection_number,
+        header.sequence.expect("parsed ping sequence"),
+    ))
 }
 
 async fn read_loop(
@@ -582,8 +533,7 @@ async fn read_loop(
                 // does not refresh this server's last_seen, so idle peers require this path.
                 let ping_due = !view.lock().disconnected && now.duration_since(last_client_ping) >= Duration::from_secs(1);
                 if ping_due {
-                    let [low, high] = client_ping_sequence.to_le_bytes();
-                    let ping = [PacketProperty::Ping as u8, low, high];
+                    let ping = build_ping_packet(0, client_ping_sequence);
                     if let Err(error) = socket.send(&ping).await { view.lock().error(format!("client ping: {error}")); }
                     else { view.lock().client_pings += 1; }
                     client_ping_sequence = client_ping_sequence.wrapping_add(1);
@@ -602,7 +552,8 @@ async fn read_loop(
         }
         view.lock().datagrams += 1;
         let mut controls = Vec::new();
-        if let Err(error) = collect_controls(&packet[..length], &mut controls) {
+        frames.clear();
+        if let Err(error) = unpack_with_controls(&packet[..length], &mut frames, &mut controls) {
             view.lock().error(format!("control framing: {error:#}"));
             continue;
         }
@@ -664,8 +615,6 @@ async fn read_loop(
                 _ => {}
             }
         }
-        frames.clear();
-        unpack(&packet[..length], &mut frames);
         let mut ready = Vec::new();
         let mut ack_channels = HashSet::new();
         for frame in frames.drain(..) {
@@ -872,7 +821,7 @@ fn reliable_receive_ack_wrap_and_merged_ack_extraction() {
     let mut compact = vec![PacketProperty::CompactMerged as u8, 64, merged.len() as u8];
     compact.extend_from_slice(&merged);
     let mut extracted = vec![];
-    collect_controls(&compact, &mut extracted).unwrap();
+    unpack_with_controls(&compact, &mut Vec::new(), &mut extracted).unwrap();
     assert_eq!(extracted, vec![ack.as_slice()]);
 }
 
@@ -897,7 +846,8 @@ fn nested_merged_ping_and_disconnect_controls_are_preserved() {
     compact.extend_from_slice(&merged);
     for wrapped in [&merged, &compact] {
         let mut controls = Vec::new();
-        collect_controls(wrapped, &mut controls).unwrap();
+        let mut data_frames = Vec::new();
+        unpack_with_controls(wrapped, &mut data_frames, &mut controls).unwrap();
         assert_eq!(controls, vec![ping.as_slice(), disconnect.as_slice()]);
         let pong = ping_reply(controls[0]).unwrap();
         assert_eq!(&pong[..3], &[PacketProperty::Pong as u8 | 0x40, 0x34, 0x12]);
@@ -907,11 +857,9 @@ fn nested_merged_ping_and_disconnect_controls_are_preserved() {
             NetReader::new(&controls[1][9..]).get_string().unwrap(),
             "fixture disconnect"
         );
-        let mut data_frames = Vec::new();
-        unpack(wrapped, &mut data_frames);
         assert!(
             data_frames.is_empty(),
-            "the generic data unpacker deliberately discards controls"
+            "control messages must not be delivered as data"
         );
     }
 }

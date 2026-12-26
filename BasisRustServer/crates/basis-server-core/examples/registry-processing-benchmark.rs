@@ -9,10 +9,11 @@
 //! The client retries unacknowledged ordered requests after 100 ms. Server and driver CPU
 //! share this process, so the probe reports combined scope and does not claim server-only CPU.
 
+use anyhow::Context;
 use basis_protocol::{
     application::NetworkApplication,
     channels,
-    io::{NetReader, NetWriter},
+    io::NetWriter,
     messages::{
         BasisMessageSubscribe, BasisSerialize, ClientAvatarChangeMessage, ClientMetaDataMessage,
         LocalAvatarSyncMessage, ReadyMessage,
@@ -21,7 +22,15 @@ use basis_protocol::{
 };
 use basis_server_config::ServerConfig;
 use basis_server_core::ServerState;
-use basis_transport::{DeliveryMethod, PacketProperty};
+use basis_transport::{
+    framing::{iter_compact_merged, iter_merged, CompactEntry},
+    wire::{
+        build_ack_packet, build_reliable_sequenced_ack, parse_ack_header, parse_packet,
+        reliable_window_capacity, AckBitmapFilter, AckHeader, ACK_BITMAP_SIZE,
+        LITENETLIB_FRAGMENT_HEADER_SIZE,
+    },
+    DeliveryMethod, PacketProperty, DEFAULT_WINDOW_SIZE,
+};
 use std::{
     collections::HashMap,
     env,
@@ -405,10 +414,9 @@ impl Client {
         // Keep the oldest unacknowledged request inside the 128-sequence window.
         // Application completion alone does not imply that its ACK has arrived.
         wait_until(Duration::from_secs(5), || {
-            self.pending.lock().unwrap().keys().all(|sequence| {
-                basis_transport::relative_sequence(self.reliable_sequence, *sequence)
-                    < basis_transport::DEFAULT_WINDOW_SIZE as i32
-            })
+            // The operation limit is one sequence space, so this driver never wraps.
+            let oldest = self.pending.lock().unwrap().keys().copied().min();
+            reliable_window_capacity(self.reliable_sequence, oldest) > 0
         })
         .await?;
         let mut payload = NetWriter::new();
@@ -459,12 +467,10 @@ impl Client {
                             ack_errors.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
-                        for frame in frames {
-                            if let Frame::Reliable { channel_id, sequence, .. } = frame {
-                                match ack_packet(&socket, channel_id, sequence, &mut ack_windows).await {
-                                    Ok(()) => { ack_packets_sent.fetch_add(1, Ordering::Relaxed); }
-                                    Err(_) => { ack_errors.fetch_add(1, Ordering::Relaxed); }
-                                }
+                        for ReliableFrame { channel_id, sequence, .. } in frames {
+                            match ack_packet(&socket, channel_id, sequence, &mut ack_windows).await {
+                                Ok(()) => { ack_packets_sent.fetch_add(1, Ordering::Relaxed); }
+                                Err(_) => { ack_errors.fetch_add(1, Ordering::Relaxed); }
                             }
                         }
                         for ack in acknowledgments {
@@ -519,19 +525,16 @@ impl Client {
             for ack in acknowledgments {
                 apply_ack(&self.pending, ack);
             }
-            for frame in frames {
-                if let Frame::Reliable {
-                    channel,
-                    channel_id,
-                    sequence,
-                    payload,
-                } = frame
-                {
-                    ack_packet(&self.socket, channel_id, sequence, &mut self.ack_windows).await?;
-                    self.ack_packets_sent.fetch_add(1, Ordering::Relaxed);
-                    if channel == channels::META_DATA && !payload.is_empty() {
-                        return Ok(());
-                    }
+            for ReliableFrame {
+                channel_id,
+                sequence,
+                payload,
+            } in frames
+            {
+                ack_packet(&self.socket, channel_id, sequence, &mut self.ack_windows).await?;
+                self.ack_packets_sent.fetch_add(1, Ordering::Relaxed);
+                if channel_id / 4 == channels::META_DATA && !payload.is_empty() {
+                    return Ok(());
                 }
             }
         }
@@ -544,18 +547,23 @@ async fn ack_packet(
     sequence: u16,
     ack_windows: &mut HashMap<u8, u16>,
 ) -> std::io::Result<()> {
+    if DeliveryMethod::from_channel_id(channel_id) == DeliveryMethod::ReliableSequenced {
+        socket
+            .send(&build_reliable_sequenced_ack(0, channel_id, sequence))
+            .await?;
+        return Ok(());
+    }
     let window_start = ack_windows.entry(channel_id).or_insert(0);
     if sequence < *window_start {
         return Ok(());
     }
-    if sequence - *window_start >= 128 {
-        *window_start = sequence - 127;
+    if sequence - *window_start >= DEFAULT_WINDOW_SIZE as u16 {
+        *window_start = sequence - (DEFAULT_WINDOW_SIZE as u16 - 1);
     }
-    let mut ack = vec![PacketProperty::Ack as u8];
-    ack.extend_from_slice(&window_start.to_le_bytes());
-    ack.push(channel_id);
-    ack.extend_from_slice(&[0; (basis_transport::DEFAULT_WINDOW_SIZE - 1) / 8 + 2]);
-    ack[4 + (sequence as usize % 128) / 8] |= 1 << (sequence % 8);
+    let mut bits = [0; ACK_BITMAP_SIZE];
+    let bit = sequence as usize % DEFAULT_WINDOW_SIZE;
+    bits[bit / 8] |= 1 << (bit % 8);
+    let ack = build_ack_packet(0, channel_id, *window_start, &bits);
     socket.send(&ack).await?;
     Ok(())
 }
@@ -579,77 +587,47 @@ fn ready_message(peer: usize) -> ReadyMessage {
     }
 }
 
-enum Frame {
-    Reliable {
-        channel: u8,
-        channel_id: u8,
-        sequence: u16,
-        payload: Vec<u8>,
-    },
-    Unreliable,
-}
-
-struct AckFrame {
+struct ReliableFrame<'a> {
     channel_id: u8,
-    window_start: u16,
-    bits: Vec<u8>,
+    sequence: u16,
+    payload: &'a [u8],
 }
 
-fn unpack(
-    packet: &[u8],
-    frames: &mut Vec<Frame>,
-    acknowledgments: &mut Vec<AckFrame>,
+fn unpack<'a>(
+    packet: &'a [u8],
+    frames: &mut Vec<ReliableFrame<'a>>,
+    acknowledgments: &mut Vec<AckHeader<'a>>,
 ) -> anyhow::Result<()> {
-    if packet.is_empty() {
-        anyhow::bail!("empty server datagram");
-    }
-    match PacketProperty::from_byte(packet[0]) {
-        Some(PacketProperty::Channeled) if packet.len() >= 4 => {
-            let sequence = u16::from_le_bytes([packet[1], packet[2]]);
-            let channel_id = packet[3];
-            let offset = if packet[0] & 128 != 0 { 10 } else { 4 };
-            if packet.len() < offset {
-                anyhow::bail!("short reliable frame");
-            }
-            frames.push(Frame::Reliable {
-                channel: channel_id / 4,
-                channel_id,
-                sequence,
-                payload: packet[offset..].to_vec(),
+    let header = parse_packet(packet).context("invalid server datagram")?;
+    match header.property {
+        PacketProperty::Channeled => {
+            let payload = if packet[0] & 128 != 0 {
+                header
+                    .payload
+                    .get(LITENETLIB_FRAGMENT_HEADER_SIZE..)
+                    .context("short reliable fragment")?
+            } else {
+                header.payload
+            };
+            frames.push(ReliableFrame {
+                channel_id: header.channel_id.context("missing reliable channel")?,
+                sequence: header.sequence.context("missing reliable sequence")?,
+                payload,
             });
         }
-        Some(PacketProperty::Unreliable) if packet.len() >= 2 => frames.push(Frame::Unreliable),
-        Some(PacketProperty::Ack)
-            if packet.len() == 4 + (basis_transport::DEFAULT_WINDOW_SIZE - 1) / 8 + 2 =>
-        {
-            acknowledgments.push(AckFrame {
-                channel_id: packet[3],
-                window_start: u16::from_le_bytes([packet[1], packet[2]]),
-                bits: packet[4..].to_vec(),
-            });
+        PacketProperty::Ack => {
+            acknowledgments
+                .push(parse_ack_header(packet).context("invalid server acknowledgment")?);
         }
-        Some(PacketProperty::Merged) => {
-            let mut reader = NetReader::new(&packet[1..]);
-            while reader.remaining() > 0 {
-                let size = reader.get_u16()? as usize;
-                let inner = reader.get_bytes(size)?;
+        PacketProperty::Merged => {
+            for inner in iter_merged(packet).context("invalid merged server datagram")? {
                 unpack(inner, frames, acknowledgments)?;
             }
         }
-        Some(PacketProperty::CompactMerged) => {
-            let mut reader = NetReader::new(&packet[1..]);
-            while reader.remaining() > 0 {
-                let tag = reader.get_u8()?;
-                let size = if tag & 128 != 0 {
-                    reader.get_u16()? as usize
-                } else {
-                    reader.get_u8()? as usize
-                };
-                let payload = reader.get_bytes(size)?;
-                if tag & 64 != 0 {
-                    unpack(payload, frames, acknowledgments)?;
-                } else {
-                    frames.push(Frame::Unreliable);
+        PacketProperty::CompactMerged => {
+            for entry in iter_compact_merged(packet).context("invalid compact server datagram")? {
+                if let CompactEntry::Raw(inner) = entry {
+                    unpack(inner, frames, acknowledgments)?;
                 }
             }
         }
@@ -658,21 +636,17 @@ fn unpack(
     Ok(())
 }
 
-fn apply_ack(pending: &Arc<Mutex<HashMap<u16, PendingPacket>>>, ack: AckFrame) {
+fn apply_ack(pending: &Arc<Mutex<HashMap<u16, PendingPacket>>>, ack: AckHeader<'_>) {
     if ack.channel_id
         != DeliveryMethod::channel_id(channels::REGISTRY_CONTROL, DeliveryMethod::ReliableOrdered)
     {
         return;
     }
     let mut pending = pending.lock().unwrap();
-    pending.retain(|sequence, _| {
-        let relative = basis_transport::relative_sequence(*sequence, ack.window_start);
-        let in_window = (0..128).contains(&relative);
-        let acknowledged = in_window
-            && ack
-                .bits
-                .get((*sequence as usize % 128) / 8)
-                .is_some_and(|byte| byte & (1 << (*sequence % 8)) != 0);
-        !acknowledged
-    });
+    let Some(&oldest) = pending.keys().min() else {
+        return;
+    };
+    if let Some(filter) = AckBitmapFilter::new(oldest, ack.window_start, ack.bits) {
+        pending.retain(|sequence, _| !filter.acknowledges(*sequence));
+    }
 }
