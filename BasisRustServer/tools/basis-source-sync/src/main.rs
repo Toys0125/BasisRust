@@ -14,7 +14,7 @@ use std::process::ExitCode;
     about = "Check Basis C# source drift against BasisRustServer using git as source of truth"
 )]
 struct Args {
-    /// Git repo URL for the C# source (default: https://github.com/BasisVR/Basis/)
+    /// Git repository URL for the C# source
     #[arg(long, default_value = "https://github.com/BasisVR/Basis/")]
     repo: String,
 
