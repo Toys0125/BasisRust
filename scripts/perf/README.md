@@ -50,7 +50,10 @@ the remote client and retrieves the evidence with SCP.
   selects the ordinary avatar workload. An explicit `--voice-speaker-percent 0`
   selects the matched silent control, with the same receive settings as voice.
 - With Rust diagnostics enabled, both processes share the run's `observer.id`.
-  Preserve warmup handovers and late publication after the measurement marker.
+  Keep that path separate from the client config. At startup the client only
+  clears a regular file containing a previous decimal peer ID. A departing
+  observer withdraws its ID during warmup. After the measurement marker, the
+  first published ID stays fixed for the capture.
   Revision comparisons also supply observer ID 0 so older servers emit global
   counters. File-aware servers use the elected ID even with this fallback.
   The portable driver closes `samples.csv` before its optional final health

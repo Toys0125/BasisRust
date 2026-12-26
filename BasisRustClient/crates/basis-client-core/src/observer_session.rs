@@ -3,7 +3,8 @@ use crate::client::BasisClient;
 use crate::observer::AvatarObserver;
 use crate::population::ManagedClients;
 use crate::shutdown::Shutdown;
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -15,12 +16,41 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
 use tokio::time;
 
+type OwnerKey = (usize, i64);
+
 #[derive(Debug)]
 pub(super) struct ObserverState {
     pub(super) observer: AvatarObserver,
-    pub(super) owner: Option<(usize, i64)>,
+    pub(super) owner: Option<OwnerKey>,
     ever_owned: bool,
     last_packet_at: Option<Instant>,
+    warmup_id: Option<(PathBuf, u16)>,
+}
+
+impl ObserverState {
+    fn capture_started(&self) -> bool {
+        self.observer.window_started_at.is_some()
+            || self
+                .observer
+                .start_marker_path
+                .as_deref()
+                .is_none_or(Path::exists)
+    }
+
+    fn withdraw_warmup_id(&mut self) {
+        let Some((path, id)) = &self.warmup_id else {
+            return;
+        };
+        // The server can latch the file before the publisher wakes up. Remove
+        // a departing owner's ID under the election lock during warmup only.
+        if self.capture_started() {
+            return;
+        }
+        if let Err(error) = remove_observer_id(path, Some(*id)) {
+            tracing::warn!(path = %path.display(), %error, "failed to withdraw warmup observer ID");
+        }
+        self.warmup_id = None;
+    }
 }
 
 #[derive(Debug)]
@@ -44,6 +74,7 @@ impl ObserverSession {
                 owner: None,
                 ever_owned: false,
                 last_packet_at: None,
+                warmup_id: None,
             }),
             owner_index: AtomicUsize::new(0),
             disabled: AtomicBool::new(false),
@@ -53,15 +84,20 @@ impl ObserverSession {
         }
     }
 
-    async fn elected_id(&self, clients: &Mutex<Vec<Arc<BasisClient>>>) -> Option<u16> {
-        let key = self.lock()?.owner?;
+    async fn elected_id(&self, clients: &Mutex<Vec<Arc<BasisClient>>>) -> Option<(OwnerKey, u16)> {
+        let key = {
+            let state = self.lock()?;
+            if state.warmup_id.is_some() {
+                return None;
+            }
+            state.owner?
+        };
         // A reconnect can replace a dense slot while we wait for the peer ID.
         let client = clients.lock().await.get(key.0)?.clone();
         if client.transport.connect_time != key.1 {
             return None;
         }
-        let peer = client.remote_peer_id().await?;
-        (self.lock()?.owner == Some(key)).then_some(peer)
+        Some((key, client.remote_peer_id().await?))
     }
 
     /// Follow elections during warmup. The server latches the first ID it sees
@@ -72,38 +108,34 @@ impl ObserverSession {
         path: PathBuf,
         shutdown: Shutdown,
     ) -> Result<()> {
-        let Some((marker, window)) = self.lock().map(|state| {
-            (
-                state.observer.start_marker_path.clone(),
-                state.observer.window_duration,
-            )
-        }) else {
-            return Ok(());
-        };
         let cancelled = shutdown.cancelled();
         tokio::pin!(cancelled);
-        let mut published = None;
         let mut deadline = None;
         while !shutdown.is_requested() {
             let elected = self.elected_id(&clients).await;
-            // Election can wait for the population or peer lock. Check the marker
-            // afterwards, before a disconnect can erase an ID the server latched.
-            if deadline.is_none() && marker.as_ref().is_none_or(|p| p.exists()) {
-                if published.is_some() {
+            {
+                let Some(mut state) = self.lock() else {
+                    break;
+                };
+                if deadline.is_none() && state.capture_started() {
+                    if state.warmup_id.take().is_some() {
+                        break;
+                    }
+                    deadline = Some(time::Instant::now() + state.observer.window_duration);
+                }
+                if deadline.is_some_and(|end| time::Instant::now() >= end) {
                     break;
                 }
-                deadline = Some(time::Instant::now() + window);
-            }
-            if deadline.is_some_and(|end| time::Instant::now() >= end) {
-                break;
-            }
-            if elected != published {
-                write_observer_id(&path, elected)
-                    .with_context(|| format!("publishing observer ID {}", path.display()))?;
-                published = elected;
-            }
-            if deadline.is_some() && published.is_some() {
-                break;
+                // Commit under the same lock as release and lease takeover, and
+                // discard a stale sample if the owner changed across the await.
+                if let Some((_, id)) = elected.filter(|(key, _)| state.owner == Some(*key)) {
+                    write_observer_id(&path, id)
+                        .with_context(|| format!("publishing observer ID {}", path.display()))?;
+                    if deadline.is_some() {
+                        break;
+                    }
+                    state.warmup_id = Some((path.clone(), id));
+                }
             }
             // Also retry a claim that preceded publication of the replacement
             // client in the population, and check for the external marker.
@@ -147,7 +179,7 @@ impl ObserverSession {
         !self.disabled.load(Ordering::Relaxed) && (owner == 0 || owner == index + 1 || expired)
     }
 
-    pub(super) fn claim(&self, state: &mut ObserverState, key: (usize, i64), now: Instant) -> bool {
+    pub(super) fn claim(&self, state: &mut ObserverState, key: OwnerKey, now: Instant) -> bool {
         if let Some(owner) = state.owner {
             if owner == key {
                 self.touch(state, now);
@@ -162,6 +194,7 @@ impl ObserverSession {
             }
         }
         if state.ever_owned {
+            state.withdraw_warmup_id();
             state.observer.mark_discontinuity(now);
             tracing::warn!(
                 client = key.0,
@@ -188,7 +221,7 @@ impl ObserverSession {
         );
     }
 
-    pub(super) fn note_packet(&self, key: (usize, i64), now: Instant) {
+    pub(super) fn note_packet(&self, key: OwnerKey, now: Instant) {
         if self.owner_index.load(Ordering::Acquire) != key.0 + 1 {
             return;
         }
@@ -199,12 +232,13 @@ impl ObserverSession {
         }
     }
 
-    pub(super) fn release(&self, key: (usize, i64)) {
+    pub(super) fn release(&self, key: OwnerKey) {
         if !self.could_own(key.0) {
             return;
         }
         if let Some(mut state) = self.lock() {
             if state.owner == Some(key) {
+                state.withdraw_warmup_id();
                 state.owner = None;
                 self.owner_index.store(0, Ordering::Release);
                 self.owner_changed.notify_one();
@@ -215,19 +249,41 @@ impl ObserverSession {
 
 /// Clear a previous run before connecting any peers. The server can start
 /// reading the file before the background publisher gets its first poll.
-pub(super) fn reset_observer_id(path: &Path) -> Result<()> {
-    write_observer_id(path, None)
+pub(super) fn reset_observer_id(path: &Path, config: &Path) -> Result<()> {
+    if path.try_exists()? {
+        ensure!(
+            path.canonicalize()? != config.canonicalize()?,
+            "observer ID output must be separate from the client config"
+        );
+    }
+    remove_observer_id(path, None)
         .with_context(|| format!("clearing previous observer ID {}", path.display()))
 }
 
-fn write_observer_id(path: &Path, peer: Option<u16>) -> std::io::Result<()> {
-    let Some(peer) = peer else {
-        return match std::fs::remove_file(path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        };
+fn remove_observer_id(path: &Path, expected: Option<u16>) -> Result<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
     };
-    // A sibling temporary file keeps replacement atomic even on another volume.
+    // This is an operator-supplied path. Only remove regular files matching
+    // the exact decimal format written below, never links or arbitrary input.
+    ensure!(
+        metadata.is_file() && (1..=5).contains(&metadata.len()),
+        "expected a regular observer ID file"
+    );
+    let text = fs::read_to_string(path)?;
+    let id = text.parse::<u16>().context("invalid observer ID file")?;
+    ensure!(
+        text == id.to_string() && expected.is_none_or(|old| old == id),
+        "unexpected observer ID file"
+    );
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+fn write_observer_id(path: &Path, peer: u16) -> std::io::Result<()> {
+    // Prepare the complete ID on the destination volume before publishing it.
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -235,7 +291,8 @@ fn write_observer_id(path: &Path, peer: Option<u16>) -> std::io::Result<()> {
     std::fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     write!(temp, "{peer}")?;
-    temp.persist(path)?;
+    // Do not overwrite another file created after startup or a handover.
+    temp.persist_noclobber(path)?;
     Ok(())
 }
 
@@ -346,18 +403,82 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&id).unwrap(), "42");
     }
 
+    #[tokio::test]
+    async fn warmup_handover_before_the_next_poll_cannot_latch_the_old_id() {
+        for expired in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("start");
+            let path = dir.path().join("observer.id");
+            let session = Arc::new(ObserverSession::new(AvatarObserver::new(
+                40.0,
+                1,
+                Some(marker.clone()),
+                Duration::from_secs(5),
+            )));
+            let first = crate::tests::test_client(0, "127.0.0.1:4296".parse().unwrap()).await;
+            let next = crate::tests::test_client(1, "127.0.0.1:4296".parse().unwrap()).await;
+            *first.transport.remote_peer_id.lock().await = Some(7);
+            *next.transport.remote_peer_id.lock().await = Some(11);
+            let old_key = (first.index, first.transport.connect_time);
+            let new_key = (next.index, next.transport.connect_time);
+            let clients = Arc::new(Mutex::new(vec![first, next]));
+            let now = Instant::now();
+            assert!(session.claim(&mut session.lock().unwrap(), old_key, now));
+            let task = tokio::spawn(session.clone().publish_id(
+                clients,
+                path.clone(),
+                Shutdown::new(),
+            ));
+            time::timeout(Duration::from_secs(2), async {
+                while !path.exists() {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "7");
+                // No yield between the handover and the server's first read.
+                let handover = if expired {
+                    now + ObserverSession::LEASE_TIMEOUT
+                } else {
+                    session.release(old_key);
+                    now
+                };
+                assert!(session.claim(&mut session.lock().unwrap(), new_key, handover));
+                std::fs::write(&marker, "").unwrap();
+                assert!(!path.exists() || std::fs::read_to_string(&path).unwrap() == "11");
+                task.await.unwrap().unwrap();
+            })
+            .await
+            .unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "11");
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn publication_replaces_existing_file_and_cleans_up_temporary_files() {
+    fn cleanup_does_not_follow_or_remove_a_symlink_to_a_numeric_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("other");
+        let config = dir.path().join("Config.xml");
+        let id = dir.path().join("observer.id");
+        fs::write(&target, "42").unwrap();
+        fs::write(&config, "<Configuration/>").unwrap();
+        std::os::unix::fs::symlink(&target, &id).unwrap();
+        assert!(reset_observer_id(&id, &config).is_err());
+        assert!(id.is_symlink());
+        assert_eq!(fs::read_to_string(target).unwrap(), "42");
+    }
+
+    #[test]
+    fn publication_preserves_unexpected_files_and_cleans_up_temporary_files() {
         let dir = tempfile::tempdir().unwrap();
         let id = dir.path().join("observer.id");
-        std::fs::write(&id, "65535").unwrap();
-        write_observer_id(&id, Some(0)).unwrap();
-        assert_eq!(std::fs::read_to_string(&id).unwrap(), "0");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-        write_observer_id(&id, None).unwrap();
-        write_observer_id(&id, None).unwrap();
-        std::fs::create_dir(&id).unwrap();
-        assert!(write_observer_id(&id, Some(42)).is_err());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        write_observer_id(&id, 0).unwrap();
+        assert_eq!(fs::read_to_string(&id).unwrap(), "0");
+        assert!(remove_observer_id(&id, Some(42)).is_err());
+        remove_observer_id(&id, Some(0)).unwrap();
+        remove_observer_id(&id, None).unwrap();
+        fs::write(&id, "another writer").unwrap();
+        assert!(write_observer_id(&id, 42).is_err());
+        assert_eq!(fs::read_to_string(&id).unwrap(), "another writer");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

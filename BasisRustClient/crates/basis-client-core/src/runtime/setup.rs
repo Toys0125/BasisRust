@@ -32,7 +32,7 @@ impl ClientRun {
         configure_sessions(&mut config, &args);
         config.image_benchmark = image_options.map(ImageBenchmarkSession::new).transpose()?;
         if let (Some(_), Some(path)) = (&config.observer_session, &settings.observer_file) {
-            reset_observer_id(path)?;
+            reset_observer_id(path, &args.config)?;
         }
 
         Ok(Self {
@@ -267,6 +267,31 @@ mod tests {
             };
             ClientRun::prepare(args, settings, Shutdown::new(), None).unwrap();
             assert_eq!(id.exists(), !observing);
+        }
+    }
+
+    #[test]
+    fn observer_output_cannot_remove_the_config_or_an_unrelated_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("Config.xml");
+        Config::load_or_create(&config, false).unwrap();
+        let original = std::fs::read(&config).unwrap();
+        let other = dir.path().join("notes");
+        std::fs::write(&other, b"notes").unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        for path in [config.clone(), nested.join("../Config.xml"), other.clone()] {
+            let mut settings = EnvSettings::read(|_| None, 1);
+            settings.observer_file = Some(path);
+            let args = ClientOptions {
+                config: config.clone(),
+                observe_avatar_csv: Some(dir.path().join("avatar.csv")),
+                ..ClientOptions::default()
+            };
+            let result = ClientRun::prepare(args, settings, Shutdown::new(), None);
+            assert_eq!(std::fs::read(&config).unwrap(), original);
+            assert_eq!(std::fs::read(&other).unwrap(), b"notes");
+            assert!(result.is_err());
         }
     }
 
