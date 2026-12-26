@@ -14,6 +14,9 @@ inputs:
   minimum-clients:
     description: Lowest fallback population
     default: '100'
+  source-directory:
+    description: Checkout containing the source and its PGO driver
+    default: '.'
   release-package:
     description: Optional fresh directory for the standard platform package
     default: ''
@@ -49,21 +52,29 @@ runs:
 
     - name: Train and qualify target-native PGO server
       shell: bash
+      working-directory: ${{ inputs.source-directory }}
       env:
         PGO_OUTPUT: ${{ inputs.output }}
         PGO_TARGET: ${{ inputs.target }}
         PGO_CLIENTS: ${{ inputs.clients }}
         PGO_MINIMUM_CLIENTS: ${{ inputs.minimum-clients }}
-        RELEASE_PACKAGE: ${{ inputs.release-package }}
       run: |
-        package_args=()
-        if [[ -n "$RELEASE_PACKAGE" ]]; then
-          package_args=(--release-package "$RELEASE_PACKAGE")
-        fi
         python -B scripts/perf/server_pgo.py \
           --output "$PGO_OUTPUT" --target "$PGO_TARGET" \
-          --clients "$PGO_CLIENTS" --minimum-clients "$PGO_MINIMUM_CLIENTS" \
-          "${package_args[@]}"
+          --clients "$PGO_CLIENTS" --minimum-clients "$PGO_MINIMUM_CLIENTS"
+
+    - name: Stage the qualified platform package
+      if: inputs.release-package != ''
+      shell: bash
+      env:
+        PGO_OUTPUT: ${{ inputs.output }}
+        PGO_TARGET: ${{ inputs.target }}
+        SOURCE_DIRECTORY: ${{ inputs.source-directory }}
+        RELEASE_PACKAGE: ${{ inputs.release-package }}
+      run: |
+        python -B scripts/perf/stage_release.py \
+          --output "$PGO_OUTPUT" --target "$PGO_TARGET" \
+          --checkout "$SOURCE_DIRECTORY" --package "$RELEASE_PACKAGE"
 
     - name: Retain qualification summary, including failures
       if: always()

@@ -1,5 +1,6 @@
 """Test fail-closed promotion, fresh profiles and bounded fallback boundaries."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -8,7 +9,7 @@ from unittest.mock import patch
 
 from server_pgo import (COMMON_FLAGS, ROOT, TARGETS, Pipeline, build_environment, executable_name,
                         generation_flags, native_target, parse_options, populations, require_valid,
-                        server_flags, write_checksums, write_packaged_config)
+                        server_flags, stage_release_package, write_checksums, write_packaged_config)
 
 
 class PromotionTests(unittest.TestCase):
@@ -41,7 +42,6 @@ class PromotionTests(unittest.TestCase):
             args = parse_options(['--output', '/tmp/pgo-options-test', *extra])
             self.assertEqual((args.clients, args.minimum_clients), (300, 100))
             self.assertEqual(args.avatar_motion, 'random-walk')
-            self.assertIsNone(args.release_package)
         custom = parse_options(['--output', '/tmp/pgo-options-test', '--smoke',
                                 '--clients', '150', '--minimum-clients', '100'])
         self.assertEqual((custom.clients, custom.minimum_clients), (150, 100))
@@ -53,9 +53,6 @@ class PromotionTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 parse_options(['--output', '/tmp/pgo-options-test', '--smoke',
                                '--clients', '100', '--minimum-clients', '99'])
-            with self.assertRaises(SystemExit):
-                parse_options(['--output', '/tmp/pgo-options-test', '--smoke',
-                               '--release-package', 'package'])
 
     def test_profiles_cannot_cross_native_targets(self):
         hosts = ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu',
@@ -93,15 +90,24 @@ class PromotionTests(unittest.TestCase):
                 pipeline.root = root; pipeline.source = root / 'source'; pipeline.target = target
                 pipeline.host_target = target.replace('-musl', '-gnu')
                 package = root / 'standard release'
-                pipeline.options = parse_options(['--output', str(root), '--release-package', str(package)])
+                pipeline.options = parse_options(['--output', str(root)])
                 pipeline.verify_source = lambda: None
                 binary = {'path': str(server), 'sha256': sha256(server)}
                 pipeline.client = {'path': str(client), 'sha256': sha256(client)}
                 good = [{'valid': True, 'checks': {'quality': True}}]
-                pipeline.manifest = {'selected_clients': 100, 'validated_binary': binary,
-                                     'attempts': [{'clients': 100, 'qualified': True,
-                                                   'training': good, 'evaluation': good}]}
+                checkout = root / 'old release checkout'
+                checkout.mkdir()
+                (checkout / 'README.md').write_bytes(b'Readme from the requested tag')
+                pipeline.manifest = {
+                    'source': {'revision': 'old-tag-sha', 'source_files': {
+                        str(p.relative_to(pipeline.source)): sha256(p)
+                        for p in pipeline.source.rglob('Config.xml')}},
+                    'builds': {'client': pipeline.client}, 'target': target, 'smoke_only': False,
+                    'selected_clients': 100, 'validated_binary': binary,
+                    'attempts': [{'clients': 100, 'qualified': True, 'training': good, 'evaluation': good}],
+                }
                 pipeline.package(binary)
+                pipeline.save()
                 release = root / 'release'
                 self.assertEqual((release / executable_name('basis-server-console', target)).read_bytes(), server.read_bytes())
                 self.assertEqual((release / executable_name('basis-rust-client', pipeline.host_target)).read_bytes(), client.read_bytes())
@@ -114,14 +120,45 @@ class PromotionTests(unittest.TestCase):
                                       'Config.xml', 'PGO-VALIDATION.md', 'SHA256SUMS'})
                     self.assertEqual(archive.extractfile('Config.xml').read(), sample)
                 self.assertEqual((source / 'Config.xml').read_bytes(), sample)
-                self.assert_platform_package(package, target)
-                with self.assertRaises(FileExistsError):
-                    pipeline.stage_release_package(release, package)
+                with patch('server_pgo.subprocess.check_output', return_value='old-tag-sha') as git:
+                    stage_release_package(root, checkout, target, package)
+                    git.assert_called_once_with(['git', 'rev-parse', 'HEAD'], cwd=checkout, text=True)
+                    self.assert_platform_package(package, target)
+                    with self.assertRaises(FileExistsError):
+                        stage_release_package(root, checkout, target, package)
+                    fresh = root / 'rejected'
+                    git.return_value = 'wrong-sha'
+                    with self.assertRaisesRegex(ValueError, 'checkout'):
+                        stage_release_package(root, checkout, target, fresh)
+                    git.return_value = 'old-tag-sha'
+                    for path in [source / 'Config.xml', release / 'PGO-VALIDATION.md',
+                                 release / executable_name('basis-server-console', target)]:
+                        original = path.read_bytes()
+                        path.write_bytes(b'damaged')
+                        with self.assertRaisesRegex(ValueError, 'changed'):
+                            stage_release_package(root, checkout, target, fresh)
+                        path.write_bytes(original)
+                    self.assertFalse(fresh.exists())
+
+    def test_staging_rejects_smoke_and_incomplete_qualification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runs = [{'valid': True, 'checks': {'quality': True}}]
+            attempt = {'clients': 100, 'qualified': True, 'training': runs, 'evaluation': runs}
+            manifest = {'smoke_only': False, 'selected_clients': 100, 'validated_binary': {'sha256': 'x'},
+                        'attempts': [attempt]}
+            for change in [{'smoke_only': True}, {'error': 'failed'}, {'selected_clients': 300},
+                           {'attempts': [{**attempt, 'training': []}]},
+                           {'attempts': [{**attempt, 'evaluation': [{'valid': False}]}]}]:
+                (root / 'manifest.json').write_text(json.dumps({**manifest, **change}))
+                with self.assertRaisesRegex(ValueError, 'qualified non-smoke'):
+                    stage_release_package(root, ROOT, TARGETS[0], root / 'package')
+                self.assertFalse((root / 'package').exists())
 
     def assert_platform_package(self, package, target):
         suffix = '.exe' if 'windows' in target else ''
         files = {
-            'README.md': (ROOT / 'README.md').read_bytes(),
+            'README.md': b'Readme from the requested tag',
             'server/PGO-VALIDATION.md': b'Valid test report',
             'server/basis-server-console' + suffix: b'validated PGO',
             'server/Config.xml': b'<Configuration>\n  <SetPort>4296</SetPort>\n</Configuration>\n',

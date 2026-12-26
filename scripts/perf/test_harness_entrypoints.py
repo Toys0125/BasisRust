@@ -32,6 +32,7 @@ COMMANDS = (
     "run-windows-native-profile.py",
     "run-windows-voice-workload.py",
     "server_pgo.py",
+    "stage_release.py",
     "summarize-persistence-benchmark.py",
     "summarize_windows_avatar.py",
     "tune-avatar-settings.py",

@@ -73,16 +73,27 @@ jobs:
             archive: BasisRust-macos-arm64.tar.gz
 
     steps:
-      - name: Check out source
+      # Retry builds can target a tag older than our composite action. Load the
+      # workflow's tooling separately and let the tag train its own binaries.
+      - name: Check out workflow and packaging tools
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref && github.workflow_sha || github.sha }}
+          persist-credentials: false
+
+      - name: Check out requested release source
+        if: inputs.ref != ''
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          path: release-source
           persist-credentials: false
 
       - uses: ./.github/actions/run-server-pgo
         with:
           target: ${{ matrix.target }}
           output: ${{ runner.temp }}/server-pgo-${{ matrix.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          source-directory: ${{ inputs.ref && 'release-source' || '.' }}
           release-package: package
           summary-name: pgo-validation-${{ matrix.id }}
           failure-logs-name: pgo-failure-logs-${{ matrix.id }}

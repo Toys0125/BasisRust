@@ -478,12 +478,7 @@ class Pipeline:
         (self.root / 'PGO-VALIDATION.md').write_text('\n'.join(lines) + '\n')
 
     def package(self, binary):
-        selected = self.manifest.get('selected_clients')
-        qualified = next((a for a in self.manifest['attempts'] if a['clients'] == selected), None)
-        if (self.options.smoke or not qualified or not qualified.get('qualified')
-                or not require_valid(qualified.get('training', []))
-                or not require_valid(qualified.get('evaluation', []))
-                or self.manifest.get('validated_binary') != binary):
+        if self.options.smoke or qualified_server(self.manifest) != binary:
             raise ValueError('Only a fully qualified non-smoke attempt may be packaged')
         self.verify_source()
         check_artifacts({'server': binary})
@@ -506,24 +501,54 @@ class Pipeline:
         with tarfile.open(dist / ('BasisRust-server-' + self.target + '-pgo.tar.gz'), 'w:gz') as archive:
             for path in sorted(staging.iterdir()):
                 archive.add(path, arcname=path.name)
-        if self.options.release_package is not None:
-            self.stage_release_package(release, self.options.release_package)
 
-    def stage_release_package(self, release, package):
-        """Stage the standard platform archive from the qualified exports."""
-        package.mkdir(parents=True)  # Never include an earlier build's files.
-        shutil.copy2(ROOT / 'README.md', package)
-        server = package / 'server'
-        server.mkdir()
-        shutil.copy2(release / executable_name('basis-server-console', self.target), server)
-        shutil.copy2(release / 'PGO-VALIDATION.md', server)
-        write_packaged_config(self.source / 'BasisRustServer/Config.xml', server / 'Config.xml')
-        if not self.target.endswith('-musl'):
-            client = package / 'client'
-            client.mkdir()
-            shutil.copy2(release / executable_name('basis-rust-client', self.host_target), client)
-            write_packaged_config(self.source / 'BasisRustClient/Config.xml', client / 'Config.xml')
-        write_checksums(package)
+
+def qualified_server(manifest):
+    """Return the validated server only after the selected attempt passed every gate."""
+    selected = manifest.get('selected_clients')
+    attempt = next((a for a in manifest['attempts'] if a['clients'] == selected), None)
+    if (manifest.get('smoke_only') is not False or manifest.get('error')
+            or not selected or not attempt or attempt.get('qualified') is not True
+            or not require_valid(attempt.get('training', []))
+            or not require_valid(attempt.get('evaluation', []))
+            or not manifest.get('validated_binary')):
+        raise ValueError('Only a fully qualified non-smoke attempt may be packaged')
+    return manifest['validated_binary']
+
+
+def stage_release_package(output, checkout, target, package):
+    """Use the workflow's packager with the requested revision's qualified exports."""
+    manifest = json.loads((output / 'manifest.json').read_text(encoding='utf-8'))
+    binary = qualified_server(manifest)
+    revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=checkout, text=True).strip()
+    if manifest['source']['revision'] != revision or manifest['target'] != target:
+        raise ValueError('Qualified release does not match the checkout and target')
+
+    source = output / 'source'
+    release = output / 'release'
+    if sha256(release / 'PGO-VALIDATION.md') != sha256(output / 'PGO-VALIDATION.md'):
+        raise ValueError('Qualified release report changed')
+    artifacts = [('server', 'BasisRustServer', 'basis-server-console', binary)]
+    if not target.endswith('-musl'):
+        artifacts.append(('client', 'BasisRustClient', 'basis-rust-client', manifest['builds']['client']))
+    files = []
+    for name, workspace, executable, record in artifacts:
+        path = release / executable_name(executable, target)
+        config = source / workspace / 'Config.xml'
+        if (sha256(path) != record['sha256']
+                or sha256(config) != manifest['source']['source_files'][str(config.relative_to(source))]):
+            raise ValueError(f'Qualified {name} binary or configuration changed')
+        files.append((name, path, config))
+
+    package.mkdir(parents=True)  # Never include an earlier build's files.
+    shutil.copy2(checkout / 'README.md', package)
+    for name, path, config in files:
+        directory = package / name
+        directory.mkdir()
+        shutil.copy2(path, directory)
+        write_packaged_config(config, directory / 'Config.xml')
+    shutil.copy2(release / 'PGO-VALIDATION.md', package / 'server')
+    write_checksums(package)
 
 
 def parse_options(argv=None):
@@ -540,10 +565,7 @@ def parse_options(argv=None):
     parser.add_argument('--evaluation-rounds', type=int, default=4)
     parser.add_argument('--server-cpus')
     parser.add_argument('--client-cpus')
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--smoke', action='store_true', help='Short end-to-end CI check with the selected population and fallback; never packages a distributable')
-    mode.add_argument('--release-package', type=Path,
-                      help='Also stage the standard platform archive in a fresh directory after qualification')
+    parser.add_argument('--smoke', action='store_true', help='Short end-to-end CI check with the selected population and fallback; never packages a distributable')
     args = parser.parse_args(argv)
     if platform.system() not in ('Linux', 'Windows', 'Darwin'):
         parser.error('PGO qualification requires a supported native Linux, Windows or macOS runner')
