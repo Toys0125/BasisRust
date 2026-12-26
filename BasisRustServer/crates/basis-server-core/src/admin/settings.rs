@@ -215,7 +215,12 @@ impl Edit {
         Ok(Outcome::Broadcast(field))
     }
 
-    fn commit(self, state: &ServerState, body: &[u8]) -> Result<Outcome> {
+    fn commit(
+        self,
+        state: &ServerState,
+        body: &[u8],
+        sync_parent: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> Result<Outcome> {
         // An upgradable read leaves the current settings available to readers
         // during file I/O and excludes competing writers, including the console.
         let current = state.config.upgradable_read();
@@ -225,7 +230,15 @@ impl Edit {
             return Ok(outcome);
         }
         if next.has_file_support {
-            next.save(&state.config_path)?;
+            next.save_with_directory_sync(&state.config_path, |parent| {
+                // The rename has committed. Keep readers and broadcasts in sync
+                // with the visible file even when a crash could undo the rename.
+                if let Err(error) = sync_parent(parent) {
+                    warn!(path = %state.config_path.display(), %error,
+                        "Config replaced, but directory sync failed. Crash durability is uncertain");
+                }
+                Ok(())
+            })?;
         }
         let mut current = RwLockUpgradableReadGuard::upgrade(current);
         if matches!(self, Self::Restriction) {
@@ -243,7 +256,10 @@ impl Edit {
         body: Bytes,
     ) -> Result<()> {
         let _serial = state.admin_runtime.persistent_edits.lock().await;
-        let outcome = run_edit(state, body, move |state, body| self.commit(state, body)).await?;
+        let outcome = run_edit(state, body, move |state, body| {
+            self.commit(state, body, basis_atomic_file::sync_directory)
+        })
+        .await?;
         let field = match outcome {
             Outcome::InvalidRestriction(value) => {
                 return send_admin_text(
@@ -314,4 +330,32 @@ async fn disconnect_headless_peers(state: &ServerState) {
             );
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn directory_sync_failure_still_publishes_the_committed_edit() {
+    use crate::test_support::{connected_peer, ready_message, test_server};
+
+    let (state, _shutdown, dir) = test_server(true).await;
+    state
+        .authenticated_peers
+        .insert(1, connected_peer(1, ready_message("admin", "Admin")));
+    let mut visible_at_sync = None;
+    let outcome = Edit::Restriction
+        .commit(&state, &[3], |parent| {
+            assert_eq!(parent, state.config_path.parent().unwrap());
+            let saved = ServerConfig::load_or_create(&state.config_path).unwrap();
+            visible_at_sync = Some(saved.basis_user_restriction_mode);
+            Err(std::io::Error::other("injected directory sync failure"))
+        })
+        .unwrap();
+
+    assert!(matches!(outcome, Outcome::Broadcast(Setting::Locks)));
+    let saved = visible_at_sync.expect("directory sync must be attempted");
+    assert_eq!(saved, BasisUserRestrictionMode::RejoinOnly);
+    assert_eq!(state.config.read().basis_user_restriction_mode, saved);
+    assert!(state.admin_runtime.can_rejoin("admin"));
+    state.shutdown().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }

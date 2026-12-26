@@ -370,13 +370,30 @@ impl ServerConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        self.save_with_directory_sync(path, basis_atomic_file::sync_directory)
+    }
+
+    /// Run the directory sync only after the replacement is visible. Live edits
+    /// can report uncertain crash durability while publishing the new settings.
+    pub fn save_with_directory_sync(
+        &self,
+        path: &Path,
+        sync_parent: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> Result<()> {
+        use std::io::Write;
+
         let mut xml = String::new();
         let mut serializer = quick_xml::se::Serializer::new(&mut xml);
         serializer.indent(' ', 2);
         self.serialize(serializer)?;
         xml.push('\n');
 
-        basis_atomic_file::write(path, Symlinks::Follow, xml.as_bytes())
+        basis_atomic_file::write_with(
+            path,
+            Symlinks::Follow,
+            |file| file.write_all(xml.as_bytes()),
+            sync_parent,
+        )
     }
 
     pub fn process_environment_overrides(&mut self) -> Result<()> {

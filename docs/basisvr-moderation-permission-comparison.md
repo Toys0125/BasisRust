@@ -58,11 +58,11 @@ Startup fails before overwriting invalid stores. Permission saves preserve
 seed history and use atomic replacement; automatic writes are debounced and
 flushed during shutdown. Backup exports retain pending primary saves. Both
 permission and moderation files are synced before atomic replacement, and Unix
-parent directories are synced after rename. A moderation directory-sync failure
-after replacement logs a durability warning and still updates live restrictions
-to match the committed file. Moderation writes complete before
-replacing live state. Malformed server-name/MOTD requests preserve live and saved
-settings. `HasFileSupport=false` initializes these stores in memory and suppresses
+parent directories are synced after rename. If directory sync fails after a
+moderation or admin settings file is replaced, the server logs a durability
+warning and updates live state to match the committed file. Moderation writes
+complete before replacing live state. Malformed server-name/MOTD requests
+preserve live and saved settings. `HasFileSupport=false` initializes these stores in memory and suppresses
 their disk reads/writes and automatic admin config writes. The console still
 reads its selected configuration; explicit `/config save` remains available.
 Changing `HasFileSupport` requires restart.
