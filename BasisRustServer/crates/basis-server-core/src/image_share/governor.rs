@@ -111,10 +111,8 @@ impl<T: Clone + SameReplayTarget> ImageBandwidthGovernor<T> {
         if config.image_share_egress_megabits_per_second <= 0 || bytes == 0 {
             return true;
         }
-        let headroom = f64::from(config.image_share_egress_enforcement_percent.max(100)) / 100.0;
-        let limit = RateLimit::bandwidth(
-            f64::from(config.image_share_egress_megabits_per_second) * headroom,
-        );
+        let limit = RateLimit::bandwidth(f64::from(config.image_share_egress_megabits_per_second))
+            .with_headroom(config.image_share_egress_enforcement_percent);
         let mut egress = self.egress.lock();
         let bucket = egress
             .entry(sender)
@@ -323,6 +321,18 @@ mod tests {
         assert!(!governor.try_consume_egress(1, 50, &config, now + Duration::from_secs(2)));
         assert!(governor.try_consume_egress(1, 50, &config, now + Duration::from_secs(3)));
         assert_eq!(governor.dropped(), (2, 100));
+    }
+
+    #[test]
+    fn fractional_headroom_does_not_leave_credit_after_an_exact_burst() {
+        let governor = ImageBandwidthGovernor::<()>::default();
+        let now = Instant::now();
+        let mut config = config();
+        config.image_share_egress_megabits_per_second = 3;
+        config.image_share_egress_enforcement_percent = 101;
+        // 375,000 bytes/s * 1.01 * two seconds.
+        assert!(governor.try_consume_egress(1, 757_500, &config, now));
+        assert!(!governor.try_consume_egress(1, 1, &config, now));
     }
 
     #[test]

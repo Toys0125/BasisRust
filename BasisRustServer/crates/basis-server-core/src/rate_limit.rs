@@ -18,6 +18,14 @@ impl RateLimit {
         Self::new(bytes_per_second, bytes_per_second * 2.0)
     }
 
+    /// Apply the enforcement factor after converting to bytes. Scaling the
+    /// megabit input first can leave fractional credit after an exact burst,
+    /// which would admit another whole packet.
+    pub(crate) fn with_headroom(self, percent: i32) -> Self {
+        let factor = f64::from(percent.max(100)) / 100.0;
+        Self::new(self.per_second * factor, self.burst * factor)
+    }
+
     pub(crate) fn enabled(self) -> bool {
         self.per_second > 0.0
     }
