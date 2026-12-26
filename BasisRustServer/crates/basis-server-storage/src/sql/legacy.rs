@@ -1,6 +1,6 @@
 //! Read-only import of BasisVR C# BSTR v1 files into persistent SQLite only.
 //! Format reference: BasisVR/Basis acfca6b1, BasisStorageRecord.Serialize/TryParse.
-use super::prepared::PreparedSql;
+use super::prepared::{LegacySql, PreparedSql};
 use crate::player::PlayerRecord;
 use anyhow::{ensure, Context, Result};
 use basis_protocol::storage::{valid_name, MAX_BYTES_PER_PLAYER, MAX_NAME_BYTES};
@@ -117,7 +117,9 @@ fn decode(blob: &[u8], owner_key: &str) -> Result<PlayerRecord> {
     Ok(record)
 }
 
-fn candidates(root: &Path) -> Result<Vec<(String, PathBuf)>> {
+type Candidate = (String, PathBuf);
+
+fn candidates(root: &Path) -> Result<Vec<Candidate>> {
     let mut result = Vec::new();
     let folders = match fs::read_dir(root) {
         Ok(folders) => folders,
@@ -172,36 +174,100 @@ fn read_record(path: &Path, key: &str) -> Result<PlayerRecord> {
     decode(&blob, key).with_context(|| format!("invalid legacy save {}", path.display()))
 }
 
+/// Skip already processed files without taking SQLite's writer lock or opening
+/// their contents. Both lists are ordered by lowercase ASCII owner hash. Seek
+/// from the next candidate and read at most one page of ledger keys at a time.
+async fn pending_files(
+    pool: &SqlitePool,
+    sql: &LegacySql,
+    files: Vec<Candidate>,
+) -> Result<Vec<Candidate>> {
+    let mut conn = pool.acquire().await?;
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=$1 COLLATE NOCASE)",
+    )
+    .bind(&sql.ledger)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !exists {
+        return Ok(files);
+    }
+
+    let mut files = files.into_iter().peekable();
+    let mut pending = Vec::new();
+    while let Some((first, _)) = files.peek() {
+        let known: Vec<String> = sqlx::query_scalar(sql.known_keys.clone())
+            .bind(first)
+            .fetch_all(&mut *conn)
+            .await?;
+        if known.is_empty() {
+            pending.extend(files);
+            break;
+        }
+        for seen in known {
+            // A missing hash sorts before the next known one. Retain those
+            // gaps for import and discard only an exact ledger match.
+            while let Some(file) = files.next_if(|(key, _)| key <= &seen) {
+                if file.0 != seen {
+                    pending.push(file);
+                }
+            }
+        }
+    }
+    Ok(pending)
+}
+
 pub(super) async fn import(
     pool: &SqlitePool,
     sql: &PreparedSql,
     root: PathBuf,
 ) -> Result<LegacyImportReport> {
     let files = tokio::task::spawn_blocking(move || candidates(&root)).await??;
-    let mut report = LegacyImportReport::default();
     if files.is_empty() {
-        return Ok(report);
+        return Ok(LegacyImportReport::default());
     }
     let legacy = sql.legacy();
+    let count = files.len();
+    let pending = pending_files(pool, &legacy, files).await?;
+    let report = LegacyImportReport {
+        previously_imported: (count - pending.len()) as u64,
+        ..Default::default()
+    };
+    if pending.is_empty() {
+        return Ok(report);
+    }
+
+    import_pending(pool, legacy, pending, report).await
+}
+
+async fn import_pending(
+    pool: &SqlitePool,
+    legacy: LegacySql,
+    pending: Vec<Candidate>,
+    mut report: LegacyImportReport,
+) -> Result<LegacyImportReport> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(legacy.create_ledger).execute(&mut *tx).await?;
-    for (key, path) in files {
-        let seen: i64 = sqlx::query_scalar(legacy.seen.clone())
+    for (key, path) in pending {
+        // Another importer can win between the read-only scan and BEGIN.
+        // Claim inside the same transaction as the payload, including empty
+        // or preserved accounts. A later failure rolls every claim back.
+        let claimed = sqlx::query(legacy.claim.clone())
             .bind(&key)
-            .fetch_one(&mut *tx)
-            .await?;
-        if seen != 0 {
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if claimed == 0 {
             report.previously_imported += 1;
             continue;
         }
-        let read_key = key.clone();
-        let record = tokio::task::spawn_blocking(move || read_record(&path, &read_key)).await??;
+        let record = tokio::task::spawn_blocking(move || read_record(&path, &key)).await??;
         if record.scopes.is_empty() {
             report.empty += 1;
         } else {
             let inserted = sqlx::query(legacy.insert.clone())
                 .bind(&record.owner)
-                .bind(serde_json::to_vec(&record)?)
+                .bind(record.payload()?)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
@@ -211,11 +277,6 @@ pub(super) async fn import(
                 report.preserved += 1;
             }
         }
-        // Mark both imported and preserved accounts. Never resurrect a later wipe.
-        sqlx::query(legacy.mark.clone())
-            .bind(key)
-            .execute(&mut *tx)
-            .await?;
     }
     tx.commit().await?;
     Ok(report)
@@ -224,8 +285,13 @@ pub(super) async fn import(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{admin::StorageAdminAction, player::PlayerStorage, sql::SqlPlayerStorage};
+    use crate::{
+        admin::StorageAdminAction,
+        player::PlayerStorage,
+        sql::{SqlPlayerStorage, Store},
+    };
     use basis_protocol::storage::{StorageOp, StorageRequest, StorageStatus};
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     const GOLDEN: &[u8] = include_bytes!("../../tests/fixtures/basisvr-v1.bsr");
     const OWNER: &str = "did:key:legacy-fixture";
     fn key(owner: &str) -> String {
@@ -285,6 +351,118 @@ mod tests {
             resign(&mut bad);
             assert!(decode(&bad, &key(OWNER)).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn all_known_files_are_skipped_on_a_read_only_connection_with_a_writer_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("known.db");
+        let source = install(dir.path(), OWNER, GOLDEN);
+        let (storage, _) = SqlPlayerStorage::connect("", Some(&db), "basis_storage")
+            .await
+            .unwrap();
+        assert_eq!(storage.legacy_import_report().imported, 1);
+        let Store::Sqlite(store) = &storage.state.store else {
+            unreachable!()
+        };
+
+        // The ledger is authoritative even if the old source later goes bad.
+        fs::write(&source, b"unreadable old record").unwrap();
+        let reader = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&db)
+                    .read_only(true)
+                    .busy_timeout(std::time::Duration::ZERO),
+            )
+            .await
+            .unwrap();
+        let writer = store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let report = import(&reader, &store.sql, dir.path().join("players"))
+            .await
+            .unwrap();
+        assert_eq!(report.previously_imported, 1);
+        assert_eq!((report.empty, report.preserved, report.imported), (0, 0, 0));
+        writer.rollback().await.unwrap();
+        reader.close().await;
+    }
+
+    #[tokio::test]
+    async fn ledger_prefilter_retains_gaps_and_tails_across_page_boundaries() {
+        let (storage, _) = SqlPlayerStorage::connect("", None, "basis_storage")
+            .await
+            .unwrap();
+        let Store::Sqlite(store) = &storage.state.store else {
+            unreachable!()
+        };
+        let sql = store.sql.legacy();
+        let mut tx = store.pool.begin().await.unwrap();
+        sqlx::query(sql.create_ledger.clone())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let mut files = Vec::new();
+        let mut expected = Vec::new();
+        for index in 0..405 {
+            let key = format!("{index:064x}");
+            let known = index < 400 && index % 5 != 0;
+            if known {
+                sqlx::query(sql.claim.clone())
+                    .bind(&key)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            // Some ledger keys have no file and some files have no ledger key.
+            if index % 3 != 1 {
+                let candidate = (key, PathBuf::from(format!("{index}.bsr")));
+                if !known {
+                    expected.push(candidate.clone());
+                }
+                files.push(candidate);
+            }
+        }
+        tx.commit().await.unwrap();
+        assert_eq!(
+            pending_files(&store.pool, &sql, files).await.unwrap(),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_import_scan_cannot_resurrect_a_concurrently_imported_and_wiped_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("racing.db");
+        let (first, _) = SqlPlayerStorage::connect("", Some(&db), "basis_storage")
+            .await
+            .unwrap();
+        let Store::Sqlite(store) = &first.state.store else {
+            unreachable!()
+        };
+        let source = install(dir.path(), OWNER, GOLDEN);
+        let sql = store.sql.legacy();
+        let files = candidates(&dir.path().join("players")).unwrap();
+        let pending = pending_files(&store.pool, &sql, files).await.unwrap();
+        assert_eq!(pending.len(), 1);
+
+        // A second connection finishes the migration, then an operator wipes it
+        // before the first importer obtains its write reservation.
+        let (second, _) = SqlPlayerStorage::connect("", Some(&db), "basis_storage")
+            .await
+            .unwrap();
+        assert_eq!(second.legacy_import_report().imported, 1);
+        second
+            .admin(StorageAdminAction::Wipe(OWNER.into()))
+            .await
+            .unwrap();
+        fs::write(source, b"must not be read again").unwrap();
+        let report = import_pending(&store.pool, sql, pending, LegacyImportReport::default())
+            .await
+            .unwrap();
+        assert_eq!(report.previously_imported, 1);
+        assert_eq!(report.imported, 0);
+        assert_eq!(super::super::tests::sqlite_usage(&first).await, (0, 0, 0));
     }
 
     #[tokio::test]

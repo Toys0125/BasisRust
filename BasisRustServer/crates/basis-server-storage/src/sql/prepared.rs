@@ -59,9 +59,10 @@ pub(super) struct SchemaSql {
 
 pub(super) struct LegacySql {
     pub(super) create_ledger: SqlStr,
-    pub(super) seen: SqlStr,
+    pub(super) ledger: String,
+    pub(super) known_keys: SqlStr,
     pub(super) insert: SqlStr,
-    pub(super) mark: SqlStr,
+    pub(super) claim: SqlStr,
 }
 
 impl PreparedSql {
@@ -186,11 +187,17 @@ impl PreparedSql {
             create_ledger: statement(format!(
                 "CREATE TABLE IF NOT EXISTS {ledger} (owner_key TEXT PRIMARY KEY NOT NULL)"
             )),
-            seen: statement(format!("SELECT COUNT(*) FROM {ledger} WHERE owner_key=$1")),
+            known_keys: statement(format!(
+                "SELECT owner_key FROM {ledger} WHERE owner_key COLLATE BINARY >= $1 \
+                 ORDER BY owner_key COLLATE BINARY LIMIT 128"
+            )),
             insert: statement(format!(
                 "INSERT INTO {table} (owner,payload) VALUES ($1,$2) ON CONFLICT(owner) DO NOTHING"
             )),
-            mark: statement(format!("INSERT INTO {ledger} (owner_key) VALUES ($1)")),
+            claim: statement(format!(
+                "INSERT INTO {ledger} (owner_key) VALUES ($1) ON CONFLICT(owner_key) DO NOTHING"
+            )),
+            ledger,
         }
     }
 }
