@@ -479,6 +479,12 @@ impl Statistics {
     }
 }
 
+#[derive(Default)]
+struct ServerWorkers {
+    leave_broadcast: Option<tokio::task::JoinHandle<()>>,
+    background: Vec<tokio::task::JoinHandle<()>>,
+}
+
 #[derive(Clone)]
 pub struct ServerState {
     pub config: Arc<RwLock<ServerConfig>>,
@@ -524,7 +530,7 @@ pub struct ServerState {
     retiring_peer_ids: Arc<DashMap<PeerId, ()>>,
     shutdown: Arc<AtomicBool>,
     tick_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
-    workers: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    workers: Arc<Mutex<ServerWorkers>>,
     disconnect_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     identity_timer_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     realtime_threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
@@ -758,7 +764,7 @@ impl ServerState {
             retiring_peer_ids: Arc::new(DashMap::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
             tick_thread: Arc::new(Mutex::new(None)),
-            workers: Arc::new(Mutex::new(Vec::new())),
+            workers: Arc::default(),
             disconnect_tasks: Arc::new(Mutex::new(Vec::new())),
             identity_timer_tasks: Arc::new(Mutex::new(Vec::new())),
             realtime_threads: Arc::new(Mutex::new(Vec::new())),
@@ -796,8 +802,8 @@ impl ServerState {
             }
         }
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        state.workers.lock().extend([
-            departures::spawn_leave_broadcast_loop(state.clone()),
+        let leave_broadcast = departures::spawn_leave_broadcast_loop(state.clone());
+        let background = vec![
             spawn_image_replay_loop(state.clone()),
             spawn_content_expiry_loop(state.clone()),
             admin_runtime::spawn_permission_updates(state.clone()),
@@ -810,10 +816,12 @@ impl ServerState {
                 shutdown_rx,
             )),
             spawn_database_snapshot_loop(state.database.clone(), state.shutdown.clone()),
-            // Keep lifecycle maintenance after the existing worker entries: some
-            // lifecycle tests intentionally control worker index zero.
             spawn_p2p_lifecycle_loop(state.clone()),
-        ]);
+        ];
+        *state.workers.lock() = ServerWorkers {
+            leave_broadcast: Some(leave_broadcast),
+            background,
+        };
         if config.api_enabled && !config.api_key.is_empty() {
             if let Err(error) = rest_api::start_rest_api_server(state.clone()).await {
                 let _ = state.shutdown().await;
@@ -1070,9 +1078,12 @@ impl ServerState {
         if let Err(err) = &initial_save {
             error!("initial shutdown persistence failed: {err:#}");
         }
-        let workers = std::mem::take(&mut *self.workers.lock());
+        let ServerWorkers {
+            leave_broadcast,
+            background,
+        } = std::mem::take(&mut *self.workers.lock());
         let mut worker_result = Ok(());
-        for worker in workers {
+        for worker in leave_broadcast.into_iter().chain(background) {
             if let Err(err) = worker.await {
                 warn!("server worker failed to join: {err}");
                 worker_result = Err(anyhow::anyhow!("server worker failed to join: {err}"));
@@ -7332,14 +7343,18 @@ mod tests {
         let (ready_tx, ready_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
         let database = server.database.clone();
-        server.workers.lock().push(tokio::spawn(async move {
-            ready_tx.send(()).unwrap();
-            release_rx.await.unwrap();
-            database.add_or_update(basis_server_storage::BasisData {
-                name: "final".into(),
-                json_payload: serde_json::json!(2),
-            });
-        }));
+        server
+            .workers
+            .lock()
+            .background
+            .push(tokio::spawn(async move {
+                ready_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                database.add_or_update(basis_server_storage::BasisData {
+                    name: "final".into(),
+                    json_payload: serde_json::json!(2),
+                });
+            }));
         ready_rx.await.unwrap();
         let mut shutdown = Box::pin(server.shutdown());
         // Poll shutdown until it is waiting on the deliberately blocked worker.
@@ -7359,7 +7374,8 @@ mod tests {
             .unwrap();
         saved.load().unwrap();
         assert!(saved.get("final").is_some());
-        assert!(server.workers.lock().is_empty());
+        assert!(server.workers.lock().leave_broadcast.is_none());
+        assert!(server.workers.lock().background.is_empty());
         assert!(server.tick_thread.lock().is_none());
         std::fs::remove_file(path).unwrap();
     }

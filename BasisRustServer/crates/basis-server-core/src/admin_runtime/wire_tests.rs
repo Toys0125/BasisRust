@@ -542,20 +542,27 @@ async fn wait_for_peer_id_recycle(state: &ServerState, peer: PeerId) {
     .expect("peer ID retirement marker must drain");
 }
 
+async fn stop_leave_worker(state: &ServerState) {
+    let worker = state
+        .workers
+        .lock()
+        .leave_broadcast
+        .take()
+        .expect("running leave broadcaster");
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+}
+
 async fn replace_leave_worker(state: &ServerState) {
-    let old_worker = state.workers.lock().remove(0);
-    old_worker.abort();
-    assert!(old_worker.await.unwrap_err().is_cancelled());
-    let new_worker = crate::departures::spawn_leave_broadcast_loop(state.clone());
-    state.workers.lock().insert(0, new_worker);
+    stop_leave_worker(state).await;
+    let worker = crate::departures::spawn_leave_broadcast_loop(state.clone());
+    state.workers.lock().leave_broadcast = Some(worker);
 }
 
 #[tokio::test]
 async fn departure_join_fence_completes_during_sustained_ack_traffic() {
     let (state, shutdown, _) = test_server(false).await;
-    let worker = state.workers.lock().remove(0);
-    worker.abort();
-    let _ = worker.await;
+    stop_leave_worker(&state).await;
 
     let receiver = Client::connect(&state, "fence-recipient").await;
     let mut leaver = Client::connect(&state, "fence-leaver").await;
@@ -663,9 +670,7 @@ async fn leave_barriers_disconnect_non_acknowledging_peers_without_parking_ingre
     // Exercise both the earlier-cleanup barrier and the leave-ACK barrier.
     for pending_cleanup in [true, false] {
         let (state, shutdown, _) = test_server(false).await;
-        let worker = state.workers.lock().remove(0);
-        worker.abort();
-        let _ = worker.await;
+        stop_leave_worker(&state).await;
         let mut stalled = Client::connect(&state, "non-acking-survivor").await;
         let mut leaver = Client::connect(&state, "barrier-leaver").await;
         let (stalled_peer, stalled_session) = session_for_uuid(&state, "non-acking-survivor");

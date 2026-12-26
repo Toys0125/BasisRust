@@ -109,7 +109,7 @@ pub async fn start_rest_api_server(state: ServerState) -> Result<SocketAddr> {
         delayed.abort_all();
         while delayed.join_next().await.is_some() {}
     });
-    state.workers.lock().push(worker);
+    state.workers.lock().background.push(worker);
     info!("REST API listening on http://{local_addr}/api/");
     Ok(local_addr)
 }
