@@ -2,7 +2,7 @@ use super::*;
 use crate::avatar_sync::{
     filter_fixed_mtu_oversized_sends, reduction_policy,
     tests::{receiver_build_test_config, receiver_build_test_peers_from_ids, register_test_peers},
-    AvatarBundleCache, AvatarSyncSystem, OutboundAvatarBatch, OutboundAvatarSend,
+    AvatarBundleCache, AvatarSyncConfig, AvatarSyncSystem, OutboundAvatarBatch, OutboundAvatarSend,
     ReceiverBuildScratch,
 };
 use basis_protocol::channels;
@@ -235,4 +235,15 @@ fn sender_tracking_fast_seen_stays_synced_across_resets_growth_and_reclaim() {
     assert_eq!(senders.get(&2).unwrap().last_seen_generation, 77);
     senders.shrink_to_fit();
     assert!(senders.fast_seen_up_to(2, 77));
+}
+
+#[test]
+fn interval_byte_matches_csharp_formula() {
+    let config = AvatarSyncConfig {
+        default_interval_ms: 50,
+        ..receiver_build_test_config()
+    };
+    let decision = reduction_policy(&config).decide(100.0);
+    assert_eq!(decision.interval_byte, 25);
+    assert_eq!(decision.interval_ms, 75);
 }
