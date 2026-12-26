@@ -97,6 +97,10 @@ impl Hasher for PeerIdHasher {
 
 type PeerIdMap<V> = HashMap<PeerId, V, BuildHasherDefault<PeerIdHasher>>;
 
+type PeerFrame = (PeerId, Arc<PlayerAvatarState>);
+type TrackingRow = Arc<parking_lot::Mutex<ReceiverTrackingState>>;
+type ReceiverGroup<'a> = (basis_transport::PeerSession, OutboundAvatarBatch<'a>);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PreSerializedQuality {
     channel_small: u8,
@@ -546,6 +550,33 @@ struct ReceiverTracking {
 }
 
 impl ReceiverTracking {
+    #[inline]
+    fn due_lateness(
+        &self,
+        generation: u64,
+        now_ms: u64,
+        minimum_interval_ms: u64,
+        bypass: bool,
+    ) -> Option<u8> {
+        if generation <= self.last_seen_generation {
+            return None;
+        }
+        if bypass || self.last_seen_generation == 0 {
+            return Some(0);
+        }
+        let interval = self.cached_interval_ms.max(minimum_interval_ms);
+        let elapsed = now_ms.saturating_sub(self.last_sent_ms);
+        let late = elapsed
+            .saturating_add(u64::from(self.late_ms))
+            .checked_sub(interval)?;
+        // Carry visit rounding error, but discard idle debt and never catch up in bursts.
+        Some(if late >= interval {
+            0
+        } else {
+            late.min(interval / 2).min(u64::from(u8::MAX)) as u8
+        })
+    }
+
     fn new(incarnation: u64, decision: ReductionDecision) -> Self {
         Self {
             incarnation,
@@ -600,6 +631,35 @@ struct SenderTracking {
 }
 
 impl SenderTracking {
+    #[inline]
+    fn prepare_sender(
+        &mut self,
+        id: PeerId,
+        population: usize,
+        incarnation: u64,
+        refresh: bool,
+        decide: impl Fn() -> ReductionDecision,
+    ) -> SenderEntry<'_> {
+        let mut inserted = false;
+        let mut entry = self.get_or_insert_with(id, population, || {
+            inserted = true;
+            ReceiverTracking::new(incarnation, decide())
+        });
+        if entry.tracking.incarnation != incarnation {
+            entry.reset_incarnation(incarnation, decide());
+        } else if refresh && !inserted {
+            let decision = decide();
+            let row = &mut *entry.tracking;
+            if row.cached_interval_ms != decision.interval_ms {
+                row.late_ms = 0;
+            }
+            row.cached_quality_index = decision.quality;
+            row.cached_interval_byte = decision.interval_byte;
+            row.cached_interval_ms = decision.interval_ms;
+        }
+        entry
+    }
+
     #[inline]
     fn fast_seen_up_to(&self, id: PeerId, generation: u64) -> bool {
         self.last_seen_dense
@@ -736,6 +796,37 @@ struct ReceiverTrackingState {
     last_reduction_policy: Option<ReductionPolicy>,
 }
 
+impl ReceiverTrackingState {
+    fn refresh_due(
+        &mut self,
+        id: PeerId,
+        peer_count: usize,
+        policy: ReductionPolicy,
+        gpu_epoch: Option<u64>,
+        now_ms: u64,
+    ) -> bool {
+        if self.last_reduction_policy == Some(policy)
+            && self.last_gpu_epoch == gpu_epoch
+            && self
+                .last_distance_update_ms
+                .is_some_and(|last| now_ms.saturating_sub(last) < DISTANCE_UPDATE_INTERVAL_MS)
+        {
+            return false;
+        }
+        // Each receiver has its own deadline. Spread initial refreshes in
+        // large rooms to avoid a synchronized O(N²) spike every 500 ms.
+        let stamped_ms = if self.last_distance_update_ms.is_none() && peer_count >= 64 {
+            now_ms.saturating_sub((u64::from(id).wrapping_mul(17)) % DISTANCE_UPDATE_INTERVAL_MS)
+        } else {
+            now_ms
+        };
+        self.last_distance_update_ms = Some(stamped_ms);
+        self.last_gpu_epoch = gpu_epoch;
+        self.last_reduction_policy = Some(policy);
+        true
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ReceiverCycle {
     roster: Vec<(PeerId, u64)>,
@@ -747,7 +838,7 @@ struct ReceiverCycle {
 struct ReceiverSlicePlan {
     receiver_cycle: usize,
     tick_period_ms: u64,
-    receivers: Vec<(PeerId, Arc<PlayerAvatarState>)>,
+    receivers: Vec<PeerFrame>,
     effective_tick_interval_ms: u64,
     bypass_empty: bool,
 }
@@ -815,9 +906,26 @@ struct CohortPlan {
     entries: Vec<PacketToken>,
     wire_budget: usize,
     ratio: f32,
+    commit: ReceiverCommit,
+}
+
+impl CohortPlan {
+    fn senders<'a>(&'a self, peers: &'a [PeerFrame]) -> impl Iterator<Item = (PeerId, u64)> + 'a {
+        self.entries
+            .iter()
+            .zip(peers)
+            .filter_map(|(token, (id, state))| token.present().then_some((*id, state.incarnation)))
+    }
+}
+
+/// Information captured before encoding. A membership race cancels the
+/// whole batch and retries live senders, unlike a partially successful flush.
+#[derive(Debug)]
+struct ReceiverCommit {
     membership_generation: u64,
     incarnation: u64,
-    row: Arc<parking_lot::Mutex<ReceiverTrackingState>>,
+    row: TrackingRow,
+    previous_ratio: Option<f32>,
 }
 
 // Token identity is local to one sender in one immutable tick snapshot. The
@@ -978,6 +1086,16 @@ struct SenderTemplates<'a> {
 }
 
 impl<'a> SenderTemplates<'a> {
+    fn for_peers(peers: &[PeerFrame]) -> Vec<Self> {
+        peers
+            .iter()
+            .map(|(id, _)| Self {
+                sender_id: *id,
+                ..Default::default()
+            })
+            .collect()
+    }
+
     #[inline]
     fn select(
         &self,
@@ -1030,10 +1148,400 @@ struct ReceiverBuildScratch<'a> {
     cohort_epoch: u32,
 }
 
+impl ReceiverBuildScratch<'_> {
+    fn begin_cohort(&mut self, peer_count: usize) {
+        if self.cohort_seen_sender.len() < peer_count {
+            self.cohort_seen_sender.resize(peer_count, 0);
+        }
+        self.cohort_epoch = self.cohort_epoch.wrapping_add(1);
+        if self.cohort_epoch == 0 {
+            self.cohort_seen_sender.fill(0);
+            self.cohort_epoch = 1;
+        }
+        self.cohort_active_indices.clear();
+    }
+}
+
 struct LiveSenderSnapshot<'a> {
-    peer_states: &'a [(PeerId, Arc<PlayerAvatarState>)],
+    peer_states: &'a [PeerFrame],
     live_senders: Vec<bool>,
     membership_generation: u64,
+}
+
+#[inline]
+fn bundle_wire_budget(mtu: usize) -> usize {
+    let available = mtu.saturating_sub(AVATAR_BUNDLE_MTU_HEADROOM_BYTES);
+    if mtu > AVATAR_BUNDLE_UNCONFIRMED_MTU_BYTES {
+        available
+    } else {
+        available.min(AVATAR_BUNDLE_WIRE_BUDGET_BYTES)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReceiverTarget<'a> {
+    id: PeerId,
+    incarnation: u64,
+    position: [f32; 3],
+    wire_budget: usize,
+    distance_row: Option<DistanceRow<'a>>,
+}
+
+/// Only frame bytes escape into the flush. The tick's lookup tables and
+/// configuration can be borrowed for a shorter time than the frame snapshot.
+struct ReceiverBuildCtx<'tick, 'frames> {
+    system: &'tick AvatarSyncSystem,
+    peers: &'frames [PeerFrame],
+    sender_generations: Option<&'tick [u64]>,
+    config: &'tick AvatarSyncConfig,
+    policy: ReductionPolicy,
+    now_ms: u64,
+    receiver_cycle: usize,
+    effective_tick_interval_ms: u64,
+    offloaded_pairs: Option<&'tick DashMap<u64, ()>>,
+    bypass_empty: bool,
+    cache: &'tick AvatarBundleCache,
+    live_snapshot: Option<&'tick LiveSenderSnapshot<'tick>>,
+    templates: Option<&'tick [SenderTemplates<'frames>]>,
+}
+
+struct PairSend<'a> {
+    packet: SelectedPacket<'a>,
+    quality: u8,
+    interval: u8,
+    delta: bool,
+}
+
+impl<'frames> ReceiverBuildCtx<'_, 'frames> {
+    fn finish_group_member(
+        &self,
+        (session, mut batch): ReceiverGroup<'frames>,
+        fixed_limit: Option<usize>,
+        out: &mut Vec<ReceiverGroup<'frames>>,
+    ) {
+        if let Some(plan) = batch.plan.take() {
+            if !self.system.commit_or_rollback_receiver_batch(
+                batch.receiver,
+                &plan.commit,
+                Some(plan.ratio),
+                plan.senders(self.peers),
+            ) {
+                return;
+            }
+        }
+        if let Some(max_payload) = fixed_limit {
+            filter_fixed_mtu_oversized_sends(self.system, &mut batch, max_payload);
+        }
+        out.push((session, batch));
+    }
+
+    fn attach_row(&self, target: ReceiverTarget<'_>) -> Option<TrackingRow> {
+        let live = self.system.live_players.read();
+        if live.get(&target.id) != Some(&target.incarnation) {
+            return None;
+        }
+        if let Some(existing) = self.system.tracking.get(&target.id) {
+            Some(Arc::clone(existing.value()))
+        } else {
+            Some(Arc::clone(
+                self.system.tracking.entry(target.id).or_default().value(),
+            ))
+        }
+    }
+
+    fn live_senders<'a>(
+        &'a self,
+        target: ReceiverTarget<'_>,
+        scratch: &'a mut Vec<bool>,
+    ) -> Option<(u64, &'a [bool])> {
+        let live = self.system.live_players.read();
+        if live.get(&target.id) != Some(&target.incarnation) {
+            return None;
+        }
+        let generation = self.system.membership_generation.load(Ordering::Relaxed);
+        if let Some(snapshot) = self.live_snapshot.filter(|snapshot| {
+            snapshot.membership_generation == generation
+                && std::ptr::eq(snapshot.peer_states, self.peers)
+        }) {
+            return Some((generation, &snapshot.live_senders));
+        }
+        scratch.clear();
+        scratch.extend(
+            self.peers
+                .iter()
+                .map(|(id, state)| live.get(id) == Some(&state.incarnation)),
+        );
+        Some((generation, scratch))
+    }
+
+    #[inline]
+    fn choose_frame(
+        &self,
+        index: usize,
+        quality: BitQuality,
+        mode: FrameMode,
+    ) -> FrameChoice<SelectedPacket<'frames>> {
+        let select = || {
+            select_sender_frame(
+                &self.peers[index].1,
+                quality,
+                mode,
+                &self.system.payload_pool,
+                &self.system.profiler,
+                |has_extras| {
+                    *self.cache.prefer_full[quality as usize][usize::from(has_extras)].get_or_init(
+                        || {
+                            prefer_full_poses(
+                                self.peers,
+                                self.config,
+                                self.now_ms,
+                                quality,
+                                has_extras,
+                                &self.system.payload_pool,
+                                &self.system.profiler,
+                                &self.cache.codec,
+                            )
+                        },
+                    )
+                },
+            )
+        };
+        if let Some(templates) = self.templates {
+            templates[index]
+                .select(quality, mode, select)
+                .map(SelectedPacket::Cohort)
+        } else {
+            select().map(|(_, packet)| SelectedPacket::Direct(packet))
+        }
+    }
+
+    #[inline]
+    fn prepare_send(
+        &self,
+        target: ReceiverTarget<'_>,
+        index: usize,
+        senders: &mut SenderTracking,
+        refresh: bool,
+    ) -> Option<PairSend<'frames>> {
+        let (id, sender) = &self.peers[index];
+        if self
+            .offloaded_pairs
+            .is_some_and(|pairs| pairs.contains_key(&pack_pair(target.id, *id)))
+        {
+            return None;
+        }
+        let bypass = !self.bypass_empty && self.system.bypass_reduction_ids.contains_key(id);
+        let mut entry =
+            senders.prepare_sender(*id, self.peers.len(), sender.incarnation, refresh, || {
+                target
+                    .distance_row
+                    .and_then(|row| row.get(index))
+                    .unwrap_or_else(|| {
+                        self.policy
+                            .decide(distance_sq_position(target.position, sender.position))
+                    })
+            });
+        let tracking = &*entry.tracking;
+        let late_ms = tracking.due_lateness(
+            sender.generation,
+            self.now_ms,
+            self.config.default_interval_ms.max(1),
+            bypass,
+        )?;
+        let quality = if bypass {
+            BitQuality::High as u8
+        } else {
+            tracking.cached_quality_index
+        };
+        let mode = if !self.config.enable_delta_compression || bypass {
+            FrameMode::Current
+        } else if !sender.current_is_keyframe()
+            && tracking.baseline_keyframe_generation == sender.keyframe_generation
+            && tracking.baseline_quality == quality
+        {
+            FrameMode::Delta
+        } else {
+            FrameMode::Keyframe
+        };
+        let choice = self.choose_frame(index, bit_quality_from_index(quality), mode);
+        if choice.valid_current {
+            entry.record_send(sender.generation, self.now_ms, late_ms);
+        }
+        let packet = choice.packet?;
+        let tracking = entry.tracking;
+        if let Some(baseline) = choice.baseline_after {
+            tracking.baseline_keyframe_generation = baseline;
+            tracking.baseline_quality = quality;
+        }
+        let interval = if bypass {
+            0
+        } else {
+            advertised_interval_byte(
+                tracking.cached_interval_byte,
+                tracking.cached_interval_ms,
+                self.receiver_cycle,
+                self.effective_tick_interval_ms,
+                self.config.default_interval_ms,
+            )
+        };
+        Some(PairSend {
+            packet,
+            quality,
+            interval,
+            delta: choice.delta,
+        })
+    }
+
+    fn build(
+        &self,
+        target: ReceiverTarget<'_>,
+        scratch: &mut ReceiverBuildScratch<'frames>,
+    ) -> Option<OutboundAvatarBatch<'frames>> {
+        let row = self.attach_row(target)?;
+        // Never wait on a receiver or encode while holding the admission lock.
+        // Recheck membership after locking the row to detect concurrent ID reuse.
+        let mut tracking = row.lock();
+        let (membership_generation, live) = self.live_senders(target, &mut scratch.live_senders)?;
+        let count = self.peers.len();
+        let refresh = tracking.refresh_due(
+            target.id,
+            count,
+            self.policy,
+            target.distance_row.map(|row| row.epoch),
+            self.now_ms,
+        );
+        let capacity = count.saturating_sub(1);
+        let diagnostic_active = self
+            .system
+            .diagnostics
+            .as_ref()
+            .is_some_and(|diagnostics| diagnostics.observer_id.get() == Some(&target.id));
+        let mut diagnostic_items = Vec::with_capacity(if diagnostic_active { capacity } else { 0 });
+        let compress = self.config.enable_bundle_compression;
+        let mut sends = Vec::with_capacity(if compress { 0 } else { capacity });
+        let mut cohort_entries = self.templates.map(|_| vec![PacketToken::default(); count]);
+        let bundle = &mut scratch.bundle;
+        bundle.clear();
+        if compress && bundle.capacity() < capacity {
+            bundle.reserve_exact(capacity);
+        }
+        scratch.sent_senders.clear();
+        let mut logical_sends = 0;
+        let previous_ratio = if compress {
+            self.system
+                .bundle_ratios
+                .get(&target.id)
+                .map(|ratio| *ratio)
+        } else {
+            None
+        };
+        let mut ratio = previous_ratio.unwrap_or(AVATAR_BUNDLE_INITIAL_RATIO);
+        let track_active = self.templates.is_some()
+            && scratch.cohort_epoch != 0
+            && scratch.cohort_seen_sender.len() >= count;
+
+        for (index, (id, sender)) in self.peers.iter().enumerate() {
+            // Consult the compact generation array before touching a sender's
+            // full state. This is the common path between distance refreshes.
+            if !refresh {
+                let generation = self
+                    .sender_generations
+                    .map_or_else(|| sender.generation, |g| g[index]);
+                if tracking.senders.fast_seen_up_to(*id, generation) {
+                    continue;
+                }
+            }
+            if *id == target.id || !live[index] {
+                continue;
+            }
+            let Some(send) = self.prepare_send(target, index, &mut tracking.senders, refresh)
+            else {
+                continue;
+            };
+            logical_sends += 1;
+            if diagnostic_active {
+                diagnostic_items.push((*id, send.quality, send.delta));
+            }
+            match send.packet {
+                SelectedPacket::Cohort(template) => {
+                    let entries = cohort_entries.as_mut().expect("cohort template table");
+                    entries[index] = PacketToken::new(template, send.interval);
+                    if track_active && scratch.cohort_seen_sender[index] != scratch.cohort_epoch {
+                        scratch.cohort_seen_sender[index] = scratch.cohort_epoch;
+                        scratch.cohort_active_indices.push(index);
+                    }
+                }
+                SelectedPacket::Direct(packet) => {
+                    scratch.sent_senders.push((*id, sender.incarnation));
+                    if compress {
+                        // The immutable sender snapshot owns these bytes through flush.
+                        bundle.push(BundleAvatarSend {
+                            sender_id: *id,
+                            original_channel: packet.channel,
+                            payload: packet.bytes,
+                            interval_offset: packet.offset,
+                            interval_byte: send.interval,
+                        });
+                    } else {
+                        sends.push(OutboundAvatarSend::Borrowed {
+                            sender_id: Some(*id),
+                            channel: packet.channel,
+                            payload: packet.bytes,
+                            patch: Some((packet.offset, send.interval)),
+                        });
+                    }
+                }
+            }
+        }
+        drop(tracking);
+        let commit = ReceiverCommit {
+            membership_generation,
+            incarnation: target.incarnation,
+            row,
+            previous_ratio,
+        };
+        if let Some(entries) = cohort_entries {
+            return (logical_sends > 0).then_some(OutboundAvatarBatch {
+                receiver: target.id,
+                sends,
+                diagnostic_items,
+                logical_sends,
+                plan: Some(CohortPlan {
+                    entries,
+                    wire_budget: target.wire_budget,
+                    ratio,
+                    commit,
+                }),
+            });
+        }
+        if compress {
+            emit_greedy_avatar_bundles(
+                &mut sends,
+                bundle,
+                &mut ratio,
+                &self.system.profiler,
+                self.config,
+                self.cache,
+                target.wire_budget,
+            );
+        }
+        bundle.clear();
+        if !self.system.commit_or_rollback_receiver_batch(
+            target.id,
+            &commit,
+            compress.then_some(ratio),
+            scratch.sent_senders.iter().copied(),
+        ) {
+            return None;
+        }
+        (!sends.is_empty()).then_some(OutboundAvatarBatch {
+            receiver: target.id,
+            sends,
+            diagnostic_items,
+            logical_sends,
+            plan: None,
+        })
+    }
 }
 
 const MAX_BUNDLE_CACHE_ENTRIES_PER_TICK: usize = 4096;
@@ -1194,7 +1702,7 @@ impl BundleCacheCell {
 
 const RECEIVER_COHORT_SIZE: usize = 16;
 
-fn peers_are_colocated(peers: &[(PeerId, Arc<PlayerAvatarState>)], high_distance_sq: f32) -> bool {
+fn peers_are_colocated(peers: &[PeerFrame], high_distance_sq: f32) -> bool {
     let mut low = [f32::INFINITY; 3];
     let mut high = [f32::NEG_INFINITY; 3];
     for (_, state) in peers.iter() {
@@ -1474,7 +1982,7 @@ impl AvatarSyncDiagnostics {
         &self,
         counters: &AvatarSyncCounters,
         states: &DashMap<PeerId, Arc<PlayerAvatarState>>,
-        tracking: &DashMap<PeerId, Arc<parking_lot::Mutex<ReceiverTrackingState>>>,
+        tracking: &DashMap<PeerId, TrackingRow>,
     ) {
         let now = Instant::now();
         let mut window = self.state.lock();
@@ -1941,7 +2449,7 @@ pub struct AvatarSyncInner {
     membership_generation: AtomicU64,
     states: DashMap<PeerId, Arc<PlayerAvatarState>>,
     pending: DashMap<PeerId, PendingPoses>,
-    tracking: DashMap<PeerId, Arc<parking_lot::Mutex<ReceiverTrackingState>>>,
+    tracking: DashMap<PeerId, TrackingRow>,
     bundle_ratios: DashMap<PeerId, f32>,
     generation: AtomicU64,
     monotonic_origin: Instant,
@@ -2158,7 +2666,7 @@ impl AvatarSyncSystem {
         self.monotonic_origin.elapsed().as_millis() as u64
     }
 
-    fn tracking_rows(&self) -> Vec<Arc<parking_lot::Mutex<ReceiverTrackingState>>> {
+    fn tracking_rows(&self) -> Vec<TrackingRow> {
         self.tracking
             .iter()
             .map(|row| Arc::clone(row.value()))
@@ -2448,134 +2956,72 @@ impl AvatarSyncSystem {
             large_room,
             ..AvatarBundleCache::default()
         };
-        // Avoid cloning states for receiver_states: par_iter over slice directly.
-        // build_sends_for_receiver only needs position from receiver state.
-        let offloaded_pairs = (!runtime_config.offloaded_pairs.is_empty())
-            .then_some(runtime_config.offloaded_pairs.as_ref());
-        let bypass_empty = receiver_plan.bypass_empty;
-        let templates = use_cohorts.then(|| {
-            peer_states
-                .iter()
-                .map(|(sender_id, _)| SenderTemplates {
-                    sender_id: *sender_id,
-                    ..Default::default()
-                })
-                .collect::<Vec<_>>()
-        });
+        let templates = use_cohorts.then(|| SenderTemplates::for_peers(&peer_states));
         let sender_generations: Vec<u64> = peer_states
             .iter()
             .map(|(_, state)| state.generation)
             .collect();
-        let fixed_unreliable_limit = transport.fixed_unreliable_payload_limit();
+        let ctx = ReceiverBuildCtx {
+            system: self,
+            peers: &peer_states,
+            sender_generations: Some(&sender_generations),
+            config,
+            policy: reduction_policy(config),
+            now_ms,
+            receiver_cycle: receiver_plan.receiver_cycle,
+            effective_tick_interval_ms: receiver_plan.effective_tick_interval_ms,
+            offloaded_pairs: (!runtime_config.offloaded_pairs.is_empty())
+                .then_some(runtime_config.offloaded_pairs.as_ref()),
+            bypass_empty: receiver_plan.bypass_empty,
+            cache: &bundle_cache,
+            live_snapshot: Some(&live_sender_snapshot),
+            templates: templates.as_deref(),
+        };
         let group_size = if use_cohorts {
             RECEIVER_COHORT_SIZE
         } else {
             RECEIVER_BUILD_MIN_BATCH
         };
         let jobs = workers.min(receiver_plan.receivers.len().div_ceil(group_size));
+        let fixed_unreliable_limit = transport.fixed_unreliable_payload_limit();
         let receiver_groups = build_receiver_groups(
             &receiver_plan.receivers,
             group_size,
             jobs,
             |scratch: &mut ReceiverBuildScratch<'_>, receivers, out| {
-                if !use_cohorts {
-                    for (receiver_id, receiver_state) in receivers {
-                        let Some(session) = transport.peer_session(*receiver_id) else {
-                            continue;
-                        };
-                        let mtu = session.mtu();
-                        let Some(mut batch) = self.build_sends_for_receiver_with_incarnation(
-                            *receiver_id,
-                            receiver_state.incarnation,
-                            receiver_state.position,
-                            if mtu > AVATAR_BUNDLE_UNCONFIRMED_MTU_BYTES {
-                                mtu - AVATAR_BUNDLE_MTU_HEADROOM_BYTES
-                            } else {
-                                AVATAR_BUNDLE_WIRE_BUDGET_BYTES
-                                    .min(mtu.saturating_sub(AVATAR_BUNDLE_MTU_HEADROOM_BYTES))
-                            },
-                            &peer_states,
-                            Some(&sender_generations),
-                            distance_bucket.as_ref().and_then(|bucket| {
-                                bucket.row(
-                                    &DistancePeer {
-                                        id: *receiver_id,
-                                        incarnation: receiver_state.incarnation,
-                                        position: [0.0; 4],
-                                    },
-                                    &gpu_sender_indices,
-                                )
-                            }),
-                            config,
-                            now_ms,
-                            receiver_plan.receiver_cycle,
-                            receiver_plan.effective_tick_interval_ms,
-                            offloaded_pairs,
-                            bypass_empty,
-                            &bundle_cache,
-                            scratch,
-                            Some(&live_sender_snapshot),
-                            None,
-                        ) else {
-                            continue;
-                        };
-                        if let Some(max_payload) = fixed_unreliable_limit {
-                            filter_fixed_mtu_oversized_sends(self, &mut batch, max_payload);
-                        }
-                        out.push((session, batch));
-                    }
+                if use_cohorts {
+                    scratch.begin_cohort(peer_states.len());
+                }
+                // Direct and cohort builds use the same session, MTU and GPU
+                // snapshot. Only cohorts defer packetization and validation.
+                let build = |(id, state): &PeerFrame| {
+                    let session = transport.peer_session(*id)?;
+                    let target = ReceiverTarget {
+                        id: *id,
+                        incarnation: state.incarnation,
+                        position: state.position,
+                        wire_budget: bundle_wire_budget(session.mtu()),
+                        distance_row: distance_bucket.as_ref().and_then(|bucket| {
+                            bucket.row(
+                                &DistancePeer {
+                                    id: *id,
+                                    incarnation: state.incarnation,
+                                    position: [0.0; 4],
+                                },
+                                &gpu_sender_indices,
+                            )
+                        }),
+                    };
+                    let batch = ctx.build(target, scratch)?;
+                    Some((session, batch))
+                };
+                let finish = |group| ctx.finish_group_member(group, fixed_unreliable_limit, out);
+                let batches = receivers.iter().filter_map(build);
+                let Some(templates) = ctx.templates else {
+                    batches.for_each(finish);
                     return;
-                }
-                if scratch.cohort_seen_sender.len() < peer_states.len() {
-                    scratch.cohort_seen_sender.resize(peer_states.len(), 0);
-                }
-                scratch.cohort_epoch = scratch.cohort_epoch.wrapping_add(1);
-                if scratch.cohort_epoch == 0 {
-                    scratch.cohort_seen_sender.fill(0);
-                    scratch.cohort_epoch = 1;
-                }
-                scratch.cohort_active_indices.clear();
-                let (sessions, mut rows): (Vec<_>, Vec<_>) = receivers
-                    .iter()
-                    .filter_map(|(receiver_id, receiver_state)| {
-                        let session = transport.peer_session(*receiver_id)?;
-                        let mtu = session.mtu();
-                        let batch = self.build_sends_for_receiver_with_incarnation(
-                            *receiver_id,
-                            receiver_state.incarnation,
-                            receiver_state.position,
-                            if mtu > AVATAR_BUNDLE_UNCONFIRMED_MTU_BYTES {
-                                mtu - AVATAR_BUNDLE_MTU_HEADROOM_BYTES
-                            } else {
-                                AVATAR_BUNDLE_WIRE_BUDGET_BYTES
-                                    .min(mtu.saturating_sub(AVATAR_BUNDLE_MTU_HEADROOM_BYTES))
-                            },
-                            &peer_states,
-                            Some(&sender_generations),
-                            distance_bucket.as_ref().and_then(|bucket| {
-                                bucket.row(
-                                    &DistancePeer {
-                                        id: *receiver_id,
-                                        incarnation: receiver_state.incarnation,
-                                        position: [0.0; 4],
-                                    },
-                                    &gpu_sender_indices,
-                                )
-                            }),
-                            config,
-                            now_ms,
-                            receiver_plan.receiver_cycle,
-                            receiver_plan.effective_tick_interval_ms,
-                            offloaded_pairs,
-                            bypass_empty,
-                            &bundle_cache,
-                            scratch,
-                            Some(&live_sender_snapshot),
-                            templates.as_deref(),
-                        )?;
-                        Some((session, batch))
-                    })
-                    .unzip();
+                };
+                let (sessions, mut rows): (Vec<_>, Vec<_>) = batches.unzip();
                 if !rows.is_empty() {
                     scratch.cohort_active_indices.sort_unstable();
                     packetize_cohort(
@@ -2584,22 +3030,12 @@ impl AvatarSyncSystem {
                         &self.profiler,
                         config,
                         &bundle_cache,
-                        templates.as_ref().unwrap(),
+                        templates,
                         &mut scratch.cohort_common,
                         &mut scratch.cohort_packets,
                     );
                 }
-                for (session, mut batch) in sessions.into_iter().zip(rows) {
-                    if let Some(plan) = batch.plan.take() {
-                        if !self.finish_cohort_plan(batch.receiver, &plan, &peer_states) {
-                            continue;
-                        }
-                    }
-                    if let Some(max_payload) = fixed_unreliable_limit {
-                        filter_fixed_mtu_oversized_sends(self, &mut batch, max_payload);
-                    }
-                    out.push((session, batch));
-                }
+                sessions.into_iter().zip(rows).for_each(finish);
             },
         );
         let build_elapsed = build_start.elapsed();
@@ -2769,10 +3205,7 @@ impl AvatarSyncSystem {
         self.payload_pool.put(update.payload);
     }
 
-    fn live_sender_snapshot<'a>(
-        &self,
-        peer_states: &'a [(PeerId, Arc<PlayerAvatarState>)],
-    ) -> LiveSenderSnapshot<'a> {
+    fn live_sender_snapshot<'a>(&self, peer_states: &'a [PeerFrame]) -> LiveSenderSnapshot<'a> {
         let live = self.live_players.read();
         LiveSenderSnapshot {
             peer_states,
@@ -2784,443 +3217,40 @@ impl AvatarSyncSystem {
         }
     }
 
-    fn finish_cohort_plan(
+    fn commit_or_rollback_receiver_batch(
         &self,
         receiver: PeerId,
-        plan: &CohortPlan,
-        peers: &[(PeerId, Arc<PlayerAvatarState>)],
+        commit: &ReceiverCommit,
+        ratio: Option<f32>,
+        mut sent: impl Iterator<Item = (PeerId, u64)>,
     ) -> bool {
         let live = self.live_players.read();
-        if live.get(&receiver) != Some(&plan.incarnation) {
+        if live.get(&receiver) != Some(&commit.incarnation) {
             return false;
         }
-        if self.membership_generation.load(Ordering::Relaxed) != plan.membership_generation
-            && plan.entries.iter().zip(peers).any(|(item, (id, sender))| {
-                item.present() && live.get(id) != Some(&sender.incarnation)
-            })
+        // Both generation reads are under the admission lock. Only a changed
+        // generation requires revalidating the senders actually in this batch.
+        if self.membership_generation.load(Ordering::Relaxed) != commit.membership_generation
+            && sent.any(|(id, incarnation)| live.get(&id) != Some(&incarnation))
         {
             drop(live);
-            plan.row.lock().senders.reset_all_baselines();
-            return false;
-        }
-        self.bundle_ratios.insert(receiver, plan.ratio);
-        true
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[cfg(test)]
-    fn build_sends_for_receiver<'a>(
-        &self,
-        receiver_id: PeerId,
-        receiver_position: [f32; 3],
-        bundle_wire_budget: usize,
-        peer_states: &'a [(PeerId, Arc<PlayerAvatarState>)],
-        distance_row: Option<DistanceRow<'_>>,
-        config: &AvatarSyncConfig,
-        now_ms: u64,
-        receiver_cycle: usize,
-        effective_tick_interval_ms: u64,
-        offloaded_empty: bool,
-        bypass_empty: bool,
-        bundle_cache: &AvatarBundleCache,
-        scratch: &mut ReceiverBuildScratch<'a>,
-        live_sender_snapshot: Option<&LiveSenderSnapshot<'_>>,
-    ) -> Option<OutboundAvatarBatch<'a>> {
-        let receiver_incarnation = peer_states
-            .iter()
-            .find(|(id, _)| *id == receiver_id)?
-            .1
-            .incarnation;
-        let runtime = Arc::clone(&self.config.read());
-        self.build_sends_for_receiver_with_incarnation(
-            receiver_id,
-            receiver_incarnation,
-            receiver_position,
-            bundle_wire_budget,
-            peer_states,
-            None,
-            distance_row,
-            config,
-            now_ms,
-            receiver_cycle,
-            effective_tick_interval_ms,
-            (!offloaded_empty).then_some(&runtime.offloaded_pairs),
-            bypass_empty,
-            bundle_cache,
-            scratch,
-            live_sender_snapshot,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_sends_for_receiver_with_incarnation<'a>(
-        &self,
-        receiver_id: PeerId,
-        receiver_incarnation: u64,
-        receiver_position: [f32; 3],
-        bundle_wire_budget: usize,
-        peer_states: &'a [(PeerId, Arc<PlayerAvatarState>)],
-        sender_generations: Option<&[u64]>,
-        distance_row: Option<DistanceRow<'_>>,
-        config: &AvatarSyncConfig,
-        now_ms: u64,
-        receiver_cycle: usize,
-        effective_tick_interval_ms: u64,
-        offloaded_pairs: Option<&DashMap<u64, ()>>,
-        bypass_empty: bool,
-        bundle_cache: &AvatarBundleCache,
-        scratch: &mut ReceiverBuildScratch<'a>,
-        live_sender_snapshot: Option<&LiveSenderSnapshot<'_>>,
-        templates: Option<&[SenderTemplates<'a>]>,
-    ) -> Option<OutboundAvatarBatch<'a>> {
-        let row = {
-            let live = self.live_players.read();
-            if live.get(&receiver_id) != Some(&receiver_incarnation) {
-                return None;
-            }
-            if let Some(existing) = self.tracking.get(&receiver_id) {
-                Arc::clone(existing.value())
-            } else {
-                Arc::clone(self.tracking.entry(receiver_id).or_default().value())
-            }
-        };
-        // Never hold the admission lock while waiting on a receiver or encoding.
-        let mut receiver_tracking = row.lock();
-        let (membership_generation, live_senders) = {
-            let live = self.live_players.read();
-            if live.get(&receiver_id) != Some(&receiver_incarnation) {
-                return None;
-            }
-            let generation = self.membership_generation.load(Ordering::Relaxed);
-            if let Some(snapshot) = live_sender_snapshot.filter(|snapshot| {
-                snapshot.membership_generation == generation
-                    && std::ptr::eq(snapshot.peer_states, peer_states)
-            }) {
-                (generation, snapshot.live_senders.as_slice())
-            } else {
-                scratch.live_senders.clear();
-                scratch.live_senders.extend(
-                    peer_states
-                        .iter()
-                        .map(|(id, state)| live.get(id) == Some(&state.incarnation)),
-                );
-                (generation, scratch.live_senders.as_slice())
-            }
-        };
-        // Sender teardown waits on this row outside the admission lock. Its
-        // incarnation check preserves replacements admitted during old teardown.
-        let peer_count = peer_states.len();
-        let initial_send_capacity = peer_count.saturating_sub(1);
-        let diagnostic_active = self
-            .diagnostics
-            .as_ref()
-            .is_some_and(|diagnostics| diagnostics.observer_id.get() == Some(&receiver_id));
-        let mut diagnostic_items = Vec::new();
-        if diagnostic_active {
-            diagnostic_items.reserve(initial_send_capacity);
-        }
-        let mut direct = if config.enable_bundle_compression {
-            Vec::new()
-        } else {
-            Vec::with_capacity(initial_send_capacity)
-        };
-        let mut cohort_entries = templates.map(|_| vec![PacketToken::default(); peer_count]);
-        let bundle = &mut scratch.bundle;
-        bundle.clear();
-        if config.enable_bundle_compression && bundle.capacity() < initial_send_capacity {
-            // Keep the existing sender-count capacity policy, but reserve it once per Rayon
-            // folder instead of allocating a new vector for every receiver in that folder.
-            bundle.reserve_exact(initial_send_capacity);
-        }
-        // Refresh on this receiver's first eligible build, rather than consuming a
-        // global due flag in whichever slice happens to run at the time. A receiver
-        // cycle longer than the refresh interval therefore refreshes every visit.
-        let gpu_epoch = distance_row.map(|row| row.epoch);
-        let policy = reduction_policy(config);
-        let first_distance_update = receiver_tracking.last_distance_update_ms.is_none();
-        let update_distances = receiver_tracking.last_reduction_policy != Some(policy)
-            || gpu_epoch != receiver_tracking.last_gpu_epoch
-            || receiver_tracking
-                .last_distance_update_ms
-                .is_none_or(|last| now_ms.saturating_sub(last) >= DISTANCE_UPDATE_INTERVAL_MS);
-        if update_distances {
-            // In large rooms, stagger initial distance-refresh deadlines across receivers
-            // so all peers do not recompute O(N^2) distances on the same 500 ms spike tick.
-            let stamped_ms = if first_distance_update && peer_count >= 64 {
-                now_ms.saturating_sub(
-                    (u64::from(receiver_id).wrapping_mul(17)) % DISTANCE_UPDATE_INTERVAL_MS,
-                )
-            } else {
-                now_ms
-            };
-            receiver_tracking.last_distance_update_ms = Some(stamped_ms);
-            receiver_tracking.last_gpu_epoch = gpu_epoch;
-            receiver_tracking.last_reduction_policy = Some(policy);
-        }
-        scratch.sent_senders.clear();
-        let mut logical_sends = 0u64;
-        let (had_bundle_ratio, initial_bundle_ratio) = if config.enable_bundle_compression {
-            match self.bundle_ratios.get(&receiver_id) {
-                Some(ratio) => (true, *ratio),
-                None => (false, AVATAR_BUNDLE_INITIAL_RATIO),
-            }
-        } else {
-            (false, AVATAR_BUNDLE_INITIAL_RATIO)
-        };
-        let mut bundle_ratio = initial_bundle_ratio;
-        let minimum_interval_ms = config.default_interval_ms.max(1);
-        let track_cohort_active = templates.is_some()
-            && scratch.cohort_epoch != 0
-            && scratch.cohort_seen_sender.len() >= peer_count;
-        for peer_index in 0..peer_count {
-            let sender_id = peer_states[peer_index].0;
-            if !update_distances {
-                let sender_gen = sender_generations
-                    .map_or_else(|| peer_states[peer_index].1.generation, |g| g[peer_index]);
-                if receiver_tracking
-                    .senders
-                    .fast_seen_up_to(sender_id, sender_gen)
-                {
-                    continue;
-                }
-            }
-            let sender_state = &peer_states[peer_index].1;
-            if sender_id == receiver_id || !live_senders[peer_index] {
-                continue;
-            }
-            if offloaded_pairs
-                .is_some_and(|pairs| pairs.contains_key(&pack_pair(receiver_id, sender_id)))
-            {
-                continue;
-            }
-            let bypass_reduction =
-                !bypass_empty && self.bypass_reduction_ids.contains_key(&sender_id);
-            let pair_decision = || {
-                distance_row
-                    .and_then(|row| row.get(peer_index))
-                    .unwrap_or_else(|| {
-                        policy.decide(distance_sq_position(
-                            receiver_position,
-                            sender_state.position,
-                        ))
-                    })
-            };
-            let mut entry =
-                receiver_tracking
-                    .senders
-                    .get_or_insert_with(sender_id, peer_count, || {
-                        ReceiverTracking::new(sender_state.incarnation, pair_decision())
-                    });
-            if entry.tracking.incarnation != sender_state.incarnation {
-                entry.reset_incarnation(sender_state.incarnation, pair_decision());
-            }
-            let tracking = &mut *entry.tracking;
-            if update_distances {
-                let decision = pair_decision();
-                if tracking.cached_interval_ms != decision.interval_ms {
-                    tracking.late_ms = 0;
-                }
-                tracking.cached_quality_index = decision.quality;
-                tracking.cached_interval_byte = decision.interval_byte;
-                tracking.cached_interval_ms = decision.interval_ms;
-            }
-            let quality_index = if bypass_reduction {
-                BitQuality::High as u8
-            } else {
-                tracking.cached_quality_index
-            };
-            if sender_state.generation <= tracking.last_seen_generation {
-                continue;
-            }
-            let late_ms = if bypass_reduction || tracking.last_seen_generation == 0 {
-                0
-            } else {
-                let interval = tracking.cached_interval_ms.max(minimum_interval_ms);
-                let elapsed = now_ms.saturating_sub(tracking.last_sent_ms);
-                let Some(late) = elapsed
-                    .saturating_add(u64::from(tracking.late_ms))
-                    .checked_sub(interval)
-                else {
-                    continue;
-                };
-                // Avoid adding a whole visit of rounding error to every send.
-                // Discard debt after an idle interval and never catch up in bursts.
-                if late >= interval {
-                    0
-                } else {
-                    late.min(interval / 2).min(u64::from(u8::MAX)) as u8
-                }
-            };
-            let quality = bit_quality_from_index(quality_index);
-            let mode = if !config.enable_delta_compression || bypass_reduction {
-                FrameMode::Current
-            } else if !sender_state.current_is_keyframe()
-                && tracking.baseline_keyframe_generation == sender_state.keyframe_generation
-                && tracking.baseline_quality == quality_index
-            {
-                FrameMode::Delta
-            } else {
-                FrameMode::Keyframe
-            };
-            let select = || {
-                select_sender_frame(
-                    sender_state,
-                    quality,
-                    mode,
-                    &self.payload_pool,
-                    &self.profiler,
-                    |has_extras| {
-                        *bundle_cache.prefer_full[quality_index as usize][usize::from(has_extras)]
-                            .get_or_init(|| {
-                                prefer_full_poses(
-                                    peer_states,
-                                    config,
-                                    now_ms,
-                                    quality,
-                                    has_extras,
-                                    &self.payload_pool,
-                                    &self.profiler,
-                                    &bundle_cache.codec,
-                                )
-                            })
-                    },
-                )
-            };
-            let choice = if let Some(templates) = templates {
-                templates[peer_index]
-                    .select(quality, mode, select)
-                    .map(SelectedPacket::Cohort)
-            } else {
-                select().map(|(_, packet)| SelectedPacket::Direct(packet))
-            };
-            if choice.valid_current {
-                entry.record_send(sender_state.generation, now_ms, late_ms);
-            }
-            let Some(packet) = choice.packet else {
-                continue;
-            };
-            let tracking = entry.tracking;
-            if let Some(baseline) = choice.baseline_after {
-                tracking.baseline_keyframe_generation = baseline;
-                tracking.baseline_quality = quality_index;
-            }
-            let interval = if bypass_reduction {
-                0
-            } else {
-                advertised_interval_byte(
-                    tracking.cached_interval_byte,
-                    tracking.cached_interval_ms,
-                    receiver_cycle,
-                    effective_tick_interval_ms,
-                    config.default_interval_ms,
-                )
-            };
-            logical_sends += 1;
-            if diagnostic_active {
-                diagnostic_items.push((sender_id, quality_index, choice.delta));
-            }
-            match packet {
-                SelectedPacket::Cohort(template) => {
-                    let entries = cohort_entries.as_mut().expect("cohort template table");
-                    entries[peer_index] = PacketToken::new(template, interval);
-                    if track_cohort_active
-                        && scratch.cohort_seen_sender[peer_index] != scratch.cohort_epoch
-                    {
-                        scratch.cohort_seen_sender[peer_index] = scratch.cohort_epoch;
-                        scratch.cohort_active_indices.push(peer_index);
-                    }
-                }
-                SelectedPacket::Direct(packet) => {
-                    scratch
-                        .sent_senders
-                        .push((sender_id, sender_state.incarnation));
-                    if config.enable_bundle_compression {
-                        // The immutable sender snapshot owns these bytes through flush.
-                        bundle.push(BundleAvatarSend {
-                            sender_id,
-                            original_channel: packet.channel,
-                            payload: packet.bytes,
-                            interval_offset: packet.offset,
-                            interval_byte: interval,
-                        });
-                    } else {
-                        direct.push(OutboundAvatarSend::Borrowed {
-                            sender_id: Some(sender_id),
-                            channel: packet.channel,
-                            payload: packet.bytes,
-                            patch: Some((packet.offset, interval)),
-                        });
-                    }
-                }
-            }
-        }
-
-        drop(receiver_tracking);
-        if let Some(entries) = cohort_entries {
-            return (logical_sends > 0).then_some(OutboundAvatarBatch {
-                receiver: receiver_id,
-                sends: direct,
-                diagnostic_items,
-                logical_sends: logical_sends as usize,
-                plan: Some(CohortPlan {
-                    entries,
-                    wire_budget: bundle_wire_budget,
-                    ratio: bundle_ratio,
-                    membership_generation,
-                    incarnation: receiver_incarnation,
-                    row,
-                }),
-            });
-        }
-        if config.enable_bundle_compression {
-            emit_greedy_avatar_bundles(
-                &mut direct,
-                bundle,
-                &mut bundle_ratio,
-                &self.profiler,
-                config,
-                bundle_cache,
-                bundle_wire_budget,
-            );
-        }
-        bundle.clear();
-        let live = self.live_players.read();
-        if live.get(&receiver_id) != Some(&receiver_incarnation) {
-            return None;
-        }
-        // Both generation reads are under the admission lock. An unchanged
-        // generation proves every snapshotted sender still has its incarnation.
-        if self.membership_generation.load(Ordering::Relaxed) != membership_generation
-            && scratch
-                .sent_senders
-                .iter()
-                .any(|(id, incarnation)| live.get(id) != Some(incarnation))
-        {
-            drop(live);
-            // Encoding raced a sender departure/reuse. Do not emit its old
-            // frame, and retry still-live frames on the next receiver visit.
             // Never wait on a receiver while holding the admission gate.
-            row.lock().senders.reset_all_baselines();
-            return None;
+            commit.row.lock().senders.reset_all_baselines();
+            return false;
         }
-        if config.enable_bundle_compression
-            && (!had_bundle_ratio || (bundle_ratio - initial_bundle_ratio).abs() > 0.005)
-        {
-            self.bundle_ratios.insert(receiver_id, bundle_ratio);
+        if let Some(ratio) = ratio.filter(|ratio| {
+            commit
+                .previous_ratio
+                .is_none_or(|old| (ratio - old).abs() > 0.005)
+        }) {
+            self.bundle_ratios.insert(receiver, ratio);
         }
-        (!direct.is_empty()).then_some(OutboundAvatarBatch {
-            receiver: receiver_id,
-            sends: direct,
-            diagnostic_items,
-            logical_sends: logical_sends as usize,
-            plan: None,
-        })
+        true
     }
 
     fn advance_slice_state(
         &self,
-        peer_states: &[(PeerId, Arc<PlayerAvatarState>)],
+        peer_states: &[PeerFrame],
         config: &AvatarSyncConfig,
     ) -> ReceiverSlicePlan {
         let bypass_empty = self.bypass_reduction_ids.is_empty();
@@ -3619,7 +3649,7 @@ fn build_receiver_groups<T: Sync, S: Default, R: Send>(
 
 fn flush_receiver_groups_parallel<'a>(
     transport: TransportHandle,
-    receiver_groups: Vec<(basis_transport::PeerSession, OutboundAvatarBatch<'a>)>,
+    receiver_groups: Vec<ReceiverGroup<'a>>,
     system: &AvatarSyncSystem,
     flush_lanes: usize,
     #[cfg(target_os = "linux")] sendmmsg: bool,
@@ -3644,7 +3674,7 @@ fn flush_receiver_groups_parallel<'a>(
         } else {
             receiver_groups.len().div_ceil(flush_lanes)
         };
-        let send_chunk = |chunk: &[(basis_transport::PeerSession, OutboundAvatarBatch<'a>)]| {
+        let send_chunk = |chunk: &[ReceiverGroup<'a>]| {
             let mut observer = diagnostics.and_then(|d| {
                 let id = *d.observer_id.get()?;
                 chunk.iter().find(|(_, batch)| batch.receiver == id)
@@ -3684,11 +3714,7 @@ fn flush_receiver_groups_parallel<'a>(
             .map(send_chunk)
             .reduce(|| Ok(()), Result::and);
     }
-    let flush_batch = |(session, batch): &(
-        basis_transport::PeerSession,
-        OutboundAvatarBatch<'a>,
-    )|
-     -> Result<()> {
+    let flush_batch = |(session, batch): &ReceiverGroup<'a>| -> Result<()> {
         if let Some(diagnostics) = diagnostics {
             diagnostics.record_batch(batch.receiver, &batch.diagnostic_items, false);
         }
@@ -3742,7 +3768,7 @@ fn try_for_each_receiver_flush<T: Sync>(
 // uncompressed delta is shorter. Estimate both encodings on the same sender frames.
 #[allow(clippy::too_many_arguments)]
 fn prefer_full_poses(
-    peers: &[(PeerId, Arc<PlayerAvatarState>)],
+    peers: &[PeerFrame],
     config: &AvatarSyncConfig,
     now_ms: u64,
     quality: BitQuality,
@@ -5050,58 +5076,57 @@ mod tests {
                 large_room: true,
                 ..Default::default()
             };
-            let templates: Vec<_> = (0..peers.len())
-                .map(|_| SenderTemplates::default())
-                .collect();
+            let templates = SenderTemplates::for_peers(&peers);
             let position = if step == 3 {
                 [20.0, 0.0, 0.0]
             } else {
                 [0.0; 3]
             };
-            let expected = reference
-                .build_sends_for_receiver_with_incarnation(
-                    1,
-                    1,
-                    position,
-                    1024,
+            let expected = ReceiverBuildCtx {
+                receiver_cycle: 2,
+                effective_tick_interval_ms: 4,
+                offloaded_pairs: Some(&offloaded_pairs),
+                bypass_empty: false,
+                templates: None,
+                ..reference.test_build_ctx(
                     &peers,
-                    None,
-                    None,
                     &config,
-                    u64::from(step) * 1000,
-                    2,
-                    4,
-                    Some(&offloaded_pairs),
-                    false,
                     &reference_cache,
-                    &mut ReceiverBuildScratch::default(),
-                    None,
-                    None,
-                )
-                .into_iter()
-                .collect::<Vec<_>>();
-            let mut actual = cohort
-                .build_sends_for_receiver_with_incarnation(
-                    1,
-                    1,
-                    position,
-                    1024,
-                    &peers,
-                    None,
-                    None,
-                    &config,
                     u64::from(step) * 1000,
-                    2,
-                    4,
-                    Some(&offloaded_pairs),
-                    false,
-                    &cohort_cache,
-                    &mut ReceiverBuildScratch::default(),
-                    None,
-                    Some(&templates),
                 )
-                .into_iter()
-                .collect::<Vec<_>>();
+            }
+            .build(
+                ReceiverTarget {
+                    id: 1,
+                    incarnation: 1,
+                    position,
+                    wire_budget: 1024,
+                    distance_row: None,
+                },
+                &mut ReceiverBuildScratch::default(),
+            )
+            .into_iter()
+            .collect::<Vec<_>>();
+            let mut actual = ReceiverBuildCtx {
+                receiver_cycle: 2,
+                effective_tick_interval_ms: 4,
+                offloaded_pairs: Some(&offloaded_pairs),
+                bypass_empty: false,
+                templates: Some(&templates),
+                ..cohort.test_build_ctx(&peers, &config, &cohort_cache, u64::from(step) * 1000)
+            }
+            .build(
+                ReceiverTarget {
+                    id: 1,
+                    incarnation: 1,
+                    position,
+                    wire_budget: 1024,
+                    distance_row: None,
+                },
+                &mut ReceiverBuildScratch::default(),
+            )
+            .into_iter()
+            .collect::<Vec<_>>();
             let mut common = Vec::new();
             let mut packets = Vec::new();
             packetize_cohort(
@@ -5115,7 +5140,13 @@ mod tests {
                 &mut packets,
             );
             for row in &mut actual {
-                assert!(cohort.finish_cohort_plan(row.receiver, &row.plan.take().unwrap(), &peers));
+                let plan = row.plan.take().unwrap();
+                assert!(cohort.commit_or_rollback_receiver_batch(
+                    row.receiver,
+                    &plan.commit,
+                    Some(plan.ratio),
+                    plan.senders(&peers)
+                ));
             }
             let expected = decode_rows(&expected);
             assert!(!expected.is_empty());
@@ -5304,9 +5335,12 @@ mod tests {
                         entries,
                         ratio: 0.6,
                         wire_budget: if r == 0 { 18 } else { 1024 },
-                        membership_generation: 0,
-                        incarnation: 0,
-                        row: Default::default(),
+                        commit: ReceiverCommit {
+                            membership_generation: 0,
+                            incarnation: 0,
+                            row: Default::default(),
+                            previous_ratio: None,
+                        },
                     }),
                 }
             })
@@ -5407,6 +5441,54 @@ mod tests {
         }
     }
 
+    impl AvatarSyncSystem {
+        fn test_build_ctx<'tick, 'frames>(
+            &'tick self,
+            peers: &'frames [PeerFrame],
+            config: &'tick AvatarSyncConfig,
+            cache: &'tick AvatarBundleCache,
+            now_ms: u64,
+        ) -> ReceiverBuildCtx<'tick, 'frames> {
+            ReceiverBuildCtx {
+                system: self,
+                peers,
+                config,
+                cache,
+                policy: reduction_policy(config),
+                now_ms,
+                receiver_cycle: 1,
+                effective_tick_interval_ms: AVATAR_TICK_INTERVAL_MS,
+                offloaded_pairs: None,
+                bypass_empty: true,
+                sender_generations: None,
+                live_snapshot: None,
+                templates: None,
+            }
+        }
+    }
+
+    impl<'frames> ReceiverBuildCtx<'_, 'frames> {
+        fn test_build(
+            &self,
+            id: PeerId,
+            position: [f32; 3],
+            distance_row: Option<DistanceRow<'_>>,
+            scratch: &mut ReceiverBuildScratch<'frames>,
+        ) -> Option<OutboundAvatarBatch<'frames>> {
+            let state = &self.peers.iter().find(|(peer_id, _)| *peer_id == id)?.1;
+            self.build(
+                ReceiverTarget {
+                    id,
+                    position,
+                    incarnation: state.incarnation,
+                    wire_budget: AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
+                    distance_row,
+                },
+                scratch,
+            )
+        }
+    }
+
     pub(super) fn receiver_build_test_config() -> AvatarSyncConfig {
         AvatarSyncConfig {
             max_degree_of_parallelism: 0,
@@ -5441,7 +5523,7 @@ mod tests {
         }
     }
 
-    fn register_test_peers(system: &AvatarSyncSystem, peers: &[(PeerId, Arc<PlayerAvatarState>)]) {
+    fn register_test_peers(system: &AvatarSyncSystem, peers: &[PeerFrame]) {
         let mut live = system.live_players.write();
         system.membership_generation.fetch_add(1, Ordering::Relaxed);
         for (id, state) in peers {
@@ -5454,26 +5536,138 @@ mod tests {
 
     fn membership_test_batch(
         system: &AvatarSyncSystem,
-        peers: &[(PeerId, Arc<PlayerAvatarState>)],
+        peers: &[PeerFrame],
         live_snapshot: Option<&LiveSenderSnapshot<'_>>,
     ) -> Option<AvatarBatchSnapshot> {
-        let batch = system.build_sends_for_receiver(
-            1,
-            [0.0; 3],
-            AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
-            peers,
-            None,
-            &receiver_build_test_config(),
-            1_000,
-            1,
-            AVATAR_TICK_INTERVAL_MS,
-            true,
-            true,
-            &AvatarBundleCache::default(),
-            &mut ReceiverBuildScratch::default(),
+        let batch = ReceiverBuildCtx {
             live_snapshot,
-        );
+            ..system.test_build_ctx(
+                peers,
+                &receiver_build_test_config(),
+                &AvatarBundleCache::default(),
+                1_000,
+            )
+        }
+        .test_build(1, [0.0; 3], None, &mut ReceiverBuildScratch::default());
         snapshot_avatar_batch(batch.as_ref())
+    }
+
+    #[test]
+    fn cohort_commit_revalidates_sent_incarnations_and_retries_cancelled_batches() {
+        for departing in [1, 2, 4] {
+            let config = receiver_build_test_config();
+            let system = AvatarSyncSystem::new(config.clone());
+            let peers = receiver_build_test_peers_from_ids([1, 2, 3, 4], &[]);
+            register_test_peers(&system, &peers);
+            let templates = SenderTemplates::for_peers(&peers);
+            let cache = AvatarBundleCache {
+                large_room: true,
+                ..Default::default()
+            };
+            let pairs = DashMap::new();
+            pairs.insert(pack_pair(1, 4), ());
+            let ctx = ReceiverBuildCtx {
+                templates: Some(&templates),
+                offloaded_pairs: Some(&pairs),
+                ..system.test_build_ctx(&peers, &config, &cache, 1000)
+            };
+            let mut scratch = ReceiverBuildScratch::default();
+            scratch.begin_cohort(peers.len());
+            let mut row = ctx.test_build(1, [0.0; 3], None, &mut scratch).unwrap();
+            assert_eq!(scratch.cohort_active_indices, [1, 2]);
+            packetize_cohort(
+                std::slice::from_mut(&mut row),
+                &scratch.cohort_active_indices,
+                &system.profiler,
+                &config,
+                &cache,
+                &templates,
+                &mut scratch.cohort_common,
+                &mut scratch.cohort_packets,
+            );
+            assert_eq!(row.sends.len(), 2);
+            let plan = row.plan.take().unwrap();
+            system.remove_player(departing);
+            system.register_player(departing);
+            // A changed membership generation alone must not discard a batch:
+            // sender 4 is offloaded, hence absent from the encoded packets.
+            let committed = system.commit_or_rollback_receiver_batch(
+                1,
+                &plan.commit,
+                Some(plan.ratio),
+                plan.senders(&peers),
+            );
+            assert_eq!(committed, departing == 4);
+            assert_eq!(system.bundle_ratios.contains_key(&1), committed);
+            if departing == 1 {
+                assert!(!system.tracking.contains_key(&1));
+            } else {
+                scratch.begin_cohort(peers.len());
+                let retry = ctx.test_build(1, [0.0; 3], None, &mut scratch);
+                if committed {
+                    assert!(retry.is_none());
+                } else {
+                    // Sender 3 has not changed since the failed batch.
+                    assert_eq!(retry.unwrap().logical_sends, 1);
+                    assert_eq!(scratch.cohort_active_indices, [2]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bundle_ratio_is_seeded_once_and_only_significant_drift_is_written() {
+        let system = AvatarSyncSystem::new(receiver_build_test_config());
+        let peers = receiver_build_test_peers_from_ids([1], &[]);
+        register_test_peers(&system, &peers);
+        let mut commit = ReceiverCommit {
+            membership_generation: system.membership_generation.load(Ordering::Relaxed),
+            incarnation: 1,
+            row: TrackingRow::default(),
+            previous_ratio: None,
+        };
+        let update = |commit: &ReceiverCommit, ratio| {
+            assert!(system.commit_or_rollback_receiver_batch(1, commit, ratio, std::iter::empty()));
+        };
+        update(&commit, None);
+        assert!(!system.bundle_ratios.contains_key(&1));
+        update(&commit, Some(0.60));
+        assert_eq!(*system.bundle_ratios.get(&1).unwrap(), 0.60);
+        commit.previous_ratio = Some(0.60);
+        update(&commit, Some(0.604));
+        assert_eq!(*system.bundle_ratios.get(&1).unwrap(), 0.60);
+        update(&commit, Some(0.594));
+        assert_eq!(*system.bundle_ratios.get(&1).unwrap(), 0.594);
+    }
+
+    #[test]
+    fn distance_refresh_staggers_first_visit_and_reacts_to_policy_and_gpu_epochs() {
+        let policy = reduction_policy(&receiver_build_test_config());
+        for count in [63, 64] {
+            let mut row = ReceiverTrackingState::default();
+            let first = 1000;
+            assert!(row.refresh_due(2, count, policy, None, first));
+            let deadline = first + DISTANCE_UPDATE_INTERVAL_MS - if count >= 64 { 34 } else { 0 };
+            assert!(!row.refresh_due(2, count, policy, None, deadline - 1));
+            assert!(row.refresh_due(2, count, policy, None, deadline));
+            // Subsequent visits use exactly one refresh interval.
+            let early = deadline + DISTANCE_UPDATE_INTERVAL_MS - 1;
+            assert!(!row.refresh_due(2, count, policy, None, early));
+            assert!(row.refresh_due(2, count, policy, Some(1), early));
+            assert!(row.refresh_due(2, count, policy, Some(2), early));
+            let mut config = receiver_build_test_config();
+            config.default_interval_ms += 1;
+            assert!(row.refresh_due(2, count, reduction_policy(&config), Some(2), early));
+        }
+    }
+
+    #[test]
+    fn wire_budget_respects_unconfirmed_ceiling_and_confirmed_mtu_headroom() {
+        assert_eq!(bundle_wire_budget(30), 0);
+        assert_eq!(bundle_wire_budget(900), 865);
+        assert_eq!(bundle_wire_budget(1200), AVATAR_BUNDLE_WIRE_BUDGET_BYTES);
+        assert_eq!(bundle_wire_budget(1201), 1166);
+        assert_eq!(bundle_wire_budget(1500), 1465);
     }
 
     #[test]
@@ -5690,22 +5884,8 @@ mod tests {
             let mut scratch = ReceiverBuildScratch::default();
             let cache = AvatarBundleCache::default();
             system
-                .build_sends_for_receiver(
-                    receiver,
-                    [0.0; 3],
-                    AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
-                    &peers,
-                    None,
-                    &config,
-                    1000,
-                    1,
-                    AVATAR_TICK_INTERVAL_MS,
-                    true,
-                    true,
-                    &cache,
-                    &mut scratch,
-                    None,
-                )
+                .test_build_ctx(&peers, &config, &cache, 1000)
+                .test_build(receiver, [0.0; 3], None, &mut scratch)
                 .is_some()
         };
         assert!(build(1));
@@ -5777,24 +5957,17 @@ mod tests {
         let builder_system = system.clone();
         let builder = std::thread::spawn(move || {
             let live_sender_snapshot = builder_system.live_sender_snapshot(&peers);
-            let sent = builder_system
-                .build_sends_for_receiver(
-                    1,
-                    [0.0; 3],
-                    AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
+            let sent = ReceiverBuildCtx {
+                live_snapshot: Some(&live_sender_snapshot),
+                ..builder_system.test_build_ctx(
                     &peers,
-                    None,
                     &config,
-                    1000,
-                    1,
-                    AVATAR_TICK_INTERVAL_MS,
-                    true,
-                    true,
                     &AvatarBundleCache::default(),
-                    &mut ReceiverBuildScratch::default(),
-                    Some(&live_sender_snapshot),
+                    1000,
                 )
-                .is_some();
+            }
+            .test_build(1, [0.0; 3], None, &mut ReceiverBuildScratch::default())
+            .is_some();
             (sent, peers, config)
         });
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -5857,22 +6030,8 @@ mod tests {
             // Sender 3 has not changed. It must be retried after cancelling the
             // raced batch instead of being suppressed by an unsent baseline.
             assert!(system
-                .build_sends_for_receiver(
-                    1,
-                    [0.0; 3],
-                    AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
-                    &peers,
-                    None,
-                    &config,
-                    1001,
-                    1,
-                    AVATAR_TICK_INTERVAL_MS,
-                    true,
-                    true,
-                    &AvatarBundleCache::default(),
-                    &mut ReceiverBuildScratch::default(),
-                    None,
-                )
+                .test_build_ctx(&peers, &config, &AvatarBundleCache::default(), 1001)
+                .test_build(1, [0.0; 3], None, &mut ReceiverBuildScratch::default())
                 .is_some());
         }
     }
@@ -5929,22 +6088,9 @@ mod tests {
         let system = AvatarSyncSystem::new(config.clone());
         let peers = receiver_build_test_peers_from_ids([1, 2], &[]);
         register_test_peers(&system, &peers);
-        let _ = system.build_sends_for_receiver(
-            1,
-            [0.0; 3],
-            AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
-            &peers,
-            None,
-            &config,
-            1000,
-            1,
-            AVATAR_TICK_INTERVAL_MS,
-            true,
-            true,
-            &AvatarBundleCache::default(),
-            &mut ReceiverBuildScratch::default(),
-            None,
-        );
+        let _ = system
+            .test_build_ctx(&peers, &config, &AvatarBundleCache::default(), 1000)
+            .test_build(1, [0.0; 3], None, &mut ReceiverBuildScratch::default());
         let row = Arc::clone(system.tracking.get(&1).unwrap().value());
         let mut held = row.lock();
         let disconnect_system = system.clone();
@@ -6007,22 +6153,9 @@ mod tests {
             .collect::<Vec<_>>();
         let cache = AvatarBundleCache::default();
         let mut scratch = ReceiverBuildScratch::default();
-        let _ = system.build_sends_for_receiver(
-            1,
-            [0.0; 3],
-            AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
-            &peers,
-            None,
-            &config,
-            1000,
-            1,
-            AVATAR_TICK_INTERVAL_MS,
-            true,
-            true,
-            &cache,
-            &mut scratch,
-            None,
-        );
+        let _ = system
+            .test_build_ctx(&peers, &config, &cache, 1000)
+            .test_build(1, [0.0; 3], None, &mut scratch);
         system.remove_player(2);
         let frame = Arc::clone(system.states.get(&3).unwrap().value());
         let baseline = system
@@ -6087,25 +6220,12 @@ mod tests {
             Arc::make_mut(state).position = [0.0; 3];
         }
         Arc::make_mut(&mut peers[2].1).position[0] = 5.0;
-        let build = |receiver, peers: &[(PeerId, Arc<PlayerAvatarState>)], now_ms| {
+        let build = |receiver, peers: &[PeerFrame], now_ms| {
             let mut scratch = ReceiverBuildScratch::default();
             let cache = AvatarBundleCache::default();
-            system.build_sends_for_receiver(
-                receiver,
-                [0.0; 3],
-                AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
-                peers,
-                None,
-                &config,
-                now_ms,
-                1,
-                AVATAR_TICK_INTERVAL_MS,
-                true,
-                true,
-                &cache,
-                &mut scratch,
-                None,
-            );
+            system
+                .test_build_ctx(peers, &config, &cache, now_ms)
+                .test_build(receiver, [0.0; 3], None, &mut scratch);
         };
         let assert_cached = |receiver, distance: f32, quality| {
             let row = Arc::clone(system.tracking.get(&receiver).unwrap().value());
@@ -6188,24 +6308,13 @@ mod tests {
                 for (receiver_id, receiver) in &plan.receivers {
                     assert!(!visited[*receiver_id as usize]);
                     visited[*receiver_id as usize] = true;
-                    let batch = system
-                        .build_sends_for_receiver(
-                            *receiver_id,
-                            receiver.position,
-                            AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
-                            &peers,
-                            None,
-                            &config,
-                            now_ms,
-                            plan.receiver_cycle,
-                            plan.effective_tick_interval_ms,
-                            true,
-                            true,
-                            &cache,
-                            &mut scratch,
-                            None,
-                        )
-                        .unwrap();
+                    let batch = ReceiverBuildCtx {
+                        receiver_cycle: plan.receiver_cycle,
+                        effective_tick_interval_ms: plan.effective_tick_interval_ms,
+                        ..system.test_build_ctx(&peers, &config, &cache, now_ms)
+                    }
+                    .test_build(*receiver_id, receiver.position, None, &mut scratch)
+                    .unwrap();
                     assert_eq!(batch.sends.len(), peers.len() - 1);
                     if *receiver_id != sender_id {
                         // Direct sends preserve the peer snapshot's order. The moving
@@ -6275,7 +6384,7 @@ mod tests {
             reduction_policy(&config),
         );
         let build = |bucket: Option<&DistanceBucket>,
-                     peers: &[(PeerId, Arc<PlayerAvatarState>)],
+                     peers: &[PeerFrame],
                      roster: &[DistancePeer],
                      now_ms| {
             let indices = bucket
@@ -6283,22 +6392,9 @@ mod tests {
                 .unwrap_or_default();
             let row = bucket.and_then(|bucket| bucket.row(&roster[0], &indices));
             let mut scratch = ReceiverBuildScratch::default();
-            system.build_sends_for_receiver(
-                1,
-                [0.0; 3],
-                AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
-                peers,
-                row,
-                &config,
-                now_ms,
-                1,
-                AVATAR_TICK_INTERVAL_MS,
-                true,
-                true,
-                &AvatarBundleCache::default(),
-                &mut scratch,
-                None,
-            );
+            system
+                .test_build_ctx(peers, &config, &AvatarBundleCache::default(), now_ms)
+                .test_build(1, [0.0; 3], row, &mut scratch);
         };
         build(Some(&first), &peers, &roster, 0);
         assert_eq!(
@@ -6378,22 +6474,9 @@ mod tests {
         {
             config.high_distance_sq = high;
             system.update_config(config.clone());
-            system.build_sends_for_receiver(
-                1,
-                [0.0; 3],
-                AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
-                &peers,
-                None,
-                &config,
-                now_ms,
-                1,
-                AVATAR_TICK_INTERVAL_MS,
-                true,
-                true,
-                &AvatarBundleCache::default(),
-                &mut ReceiverBuildScratch::default(),
-                None,
-            );
+            system
+                .test_build_ctx(&peers, &config, &AvatarBundleCache::default(), now_ms)
+                .test_build(1, [0.0; 3], None, &mut ReceiverBuildScratch::default());
             assert_eq!(
                 system
                     .tracking
@@ -6477,16 +6560,14 @@ mod tests {
         })
     }
 
-    fn receiver_build_test_peers(
-        changed: &[(PeerId, u64)],
-    ) -> Vec<(PeerId, Arc<PlayerAvatarState>)> {
+    fn receiver_build_test_peers(changed: &[(PeerId, u64)]) -> Vec<PeerFrame> {
         receiver_build_test_peers_from_ids((1..=8).map(|id| id as PeerId).chain([300]), changed)
     }
 
     fn receiver_build_test_peers_from_ids(
         peer_ids: impl IntoIterator<Item = PeerId>,
         changed: &[(PeerId, u64)],
-    ) -> Vec<(PeerId, Arc<PlayerAvatarState>)> {
+    ) -> Vec<PeerFrame> {
         peer_ids
             .into_iter()
             .map(|peer_id| {
@@ -6550,7 +6631,7 @@ mod tests {
         reused_system: &AvatarSyncSystem,
         scratch: &mut ReceiverBuildScratch<'a>,
         config: &AvatarSyncConfig,
-        peers: &'a [(PeerId, Arc<PlayerAvatarState>)],
+        peers: &'a [PeerFrame],
         receiver: PeerId,
         now_ms: u64,
     ) -> (Option<AvatarBatchSnapshot>, Option<OutboundAvatarBatch<'a>>) {
@@ -6564,22 +6645,12 @@ mod tests {
         let build = |system: &AvatarSyncSystem,
                      scratch: &mut ReceiverBuildScratch<'a>,
                      live_snapshot: Option<&LiveSenderSnapshot<'a>>| {
-            system.build_sends_for_receiver(
-                receiver,
-                receiver_position,
-                AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
-                peers,
-                None,
-                config,
-                now_ms,
-                8,
-                4,
-                true,
-                true,
-                &bundle_cache,
-                scratch,
+            ReceiverBuildCtx {
+                receiver_cycle: 8,
                 live_snapshot,
-            )
+                ..system.test_build_ctx(peers, config, &bundle_cache, now_ms)
+            }
+            .test_build(receiver, receiver_position, None, scratch)
         };
         let mut fresh_scratch = ReceiverBuildScratch::default();
         let fresh = build(fresh_system, &mut fresh_scratch, None);
@@ -7104,21 +7175,21 @@ mod tests {
                     assert_eq!(plan.receiver_cycle, min);
                     assert_eq!(plan.effective_tick_interval_ms, 12);
                     if plan.receivers.iter().any(|(id, _)| *id == 1) {
-                        let batch = system.build_sends_for_receiver(
+                        let batch = ReceiverBuildCtx {
+                            receiver_cycle: plan.receiver_cycle,
+                            effective_tick_interval_ms: plan.effective_tick_interval_ms,
+                            ..system.test_build_ctx(
+                                &peers,
+                                &config,
+                                &AvatarBundleCache::default(),
+                                t + 1000,
+                            )
+                        }
+                        .test_build(
                             1,
                             [0.; 3],
-                            AVATAR_BUNDLE_WIRE_BUDGET_BYTES,
-                            &peers,
                             None,
-                            &config,
-                            t + 1000,
-                            plan.receiver_cycle,
-                            plan.effective_tick_interval_ms,
-                            true,
-                            true,
-                            &AvatarBundleCache::default(),
                             &mut ReceiverBuildScratch::default(),
-                            None,
                         );
                         if batch.is_some() {
                             sent.push(t);
