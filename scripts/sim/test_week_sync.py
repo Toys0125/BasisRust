@@ -118,7 +118,7 @@ class WeekSyncTests(unittest.TestCase):
 
     def test_plot_help_and_bad_data_need_no_plotting_dependencies(self):
         with self.assertRaisesRegex(ValueError, "logical hour"):
-            plot_week_sync.plot({"hourly": [{"hour": 3}]}, self.output)
+            plot_week_sync.plot({"hourly": [{"hour": 3}, {"hour": 3}]}, self.output)
         for name in ("run-week-sync.py", "plot-week-sync.py"):
             result = subprocess.run([sys.executable, "-B", "-S", str(Path(__file__).resolve().with_name(name)),
                                      "--help"], cwd=self.root, capture_output=True, text=True,

@@ -13,7 +13,7 @@ import re
 import statistics
 from datetime import datetime
 
-
+from .analysis import delta as counter_delta
 from .io import csv_rows as rows, read_jsonl
 from .observer import observer_metrics, sender_interval, sender_sends
 
@@ -23,26 +23,32 @@ def summarize(path):
     obs = observer_metrics(path / 'observer.csv')
     process = rows(path / 'process-metrics.csv')
     health = read_jsonl(path / 'health.jsonl')
+    senders = rows(path / 'observer.sender.csv')
+    if len(process) < 2 or len(health) < 2 or not senders:
+        raise ValueError('Incomplete process, health or sender samples')
     first, last = process[0], process[-1]
-    elapsed = float(last['unix_seconds']) - float(first['unix_seconds'])
+    elapsed = counter_delta(first, last, 'unix_seconds')
+    seconds = counter_delta(health[0], health[-1], 'unix_seconds')
+    observer_seconds = int(obs['window_ms']) / 1000
+    if min(elapsed, seconds, observer_seconds) <= 0:
+        raise ValueError('Process, health and observer windows must be positive')
     metrics = {'process_counter_seconds': elapsed}
     for label in ('server', 'client'):
         for kind in ('cpu', 'kernel_cpu', 'user_cpu'):
             key = label + '_' + kind + '_seconds'
-            metrics[label + '_' + kind + '_cores'] = (float(last[key]) - float(first[key])) / elapsed
+            metrics[label + '_' + kind + '_cores'] = counter_delta(first, last, key) / elapsed
         for kind in ('working_set', 'commit_charge'):
             metrics[label + '_' + kind + '_peak_mib'] = max(float(p[label + '_' + kind + '_bytes']) for p in process) / 2**20
     metrics['combined_cpu_cores'] = metrics['server_cpu_cores'] + metrics['client_cpu_cores']
     for key in ('gap_p50_ms', 'gap_p95_ms'):
         metrics[key] = float(obs[key])
-    metrics['observer_items_per_second'] = (int(obs['applied_full_items']) + int(obs['applied_delta_items'])) / (int(obs['window_ms']) / 1000)
-    seconds = health[-1]['unix_seconds'] - health[0]['unix_seconds']
+    metrics['observer_items_per_second'] = (int(obs['applied_full_items']) + int(obs['applied_delta_items'])) / observer_seconds
     metrics['health_counter_seconds'] = seconds
     for key, output in [('bytesOut', 'udp_payload_mb_per_second'), ('packetsOut', 'udp_datagrams_per_second')]:
-        delta = health[-1]['extended']['rawUdp'][key] - health[0]['extended']['rawUdp'][key]
+        delta = counter_delta(health[0]['extended']['rawUdp'], health[-1]['extended']['rawUdp'], key)
         metrics[output] = delta / seconds / (1_000_000 if key == 'bytesOut' else 1)
     for key, output in [('inboundUpdates', 'inbound_updates_per_second'), ('outboundLogicalAvatarSends', 'logical_avatar_sends_per_second')]:
-        metrics[output] = (health[-1]['extended']['avatarSync'][key] - health[0]['extended']['avatarSync'][key]) / seconds
+        metrics[output] = counter_delta(health[0]['extended']['avatarSync'], health[-1]['extended']['avatarSync'], key) / seconds
     slices = [h['extended']['avatarSync']['receiverSlices'] for h in health]
     metrics['receiver_slices_median'] = statistics.median(slices)
     metrics['receiver_slices_range'] = [min(slices), max(slices)]
@@ -67,9 +73,9 @@ def summarize(path):
             values = [sample[key] for sample in status_samples]
             metrics['status_' + key + '_median'] = statistics.median(values)
             metrics['status_' + key + '_range'] = [min(values), max(values)]
-    senders = rows(path / 'observer.sender.csv')
     checks = {
         'loopback': meta['server_ip'] == '127.0.0.1',
+        'measurement_complete': meta.get('measurement_complete', True) is True,
         'local_rust_server': meta['server_kind'] == 'rust',
         'window_started': obs.get('window_started') == 'true',
         'window_ms': int(obs['window_ms']) == 60000,
@@ -104,12 +110,17 @@ def summarize(path):
     diagnostic = path / 'server-pairs.global.csv'
     if diagnostic.exists():
         samples = rows(diagnostic)
+        if len(samples) < 2:
+            raise ValueError('Missing cumulative diagnostic samples')
         a, b = samples[0], samples[-1]
-        ticks = int(b['tick_count']) - int(a['tick_count'])
-        metrics['ticks_per_second'] = ticks / ((float(b['elapsed_ms']) - float(a['elapsed_ms'])) / 1000)
+        ticks = counter_delta(a, b, 'tick_count')
+        interval = counter_delta(a, b, 'elapsed_ms') / 1000
+        if ticks <= 0 or interval <= 0:
+            raise ValueError('No measured diagnostic ticks or elapsed time')
+        metrics['ticks_per_second'] = ticks / interval
         for key in ('tick', 'build', 'flush'):
             field = key + '_micros'
-            metrics[key + '_ms_per_tick'] = (int(b[field]) - int(a[field])) / ticks / 1000
+            metrics[key + '_ms_per_tick'] = counter_delta(a, b, field) / ticks / 1000
     return {'name': path.name, 'metrics': metrics, 'observer': obs, 'valid': all(checks.values()), 'checks': checks,
             'readiness_samples': len(process), 'minimum_sender_sends': min(sender_sends(p) for p in senders), 'metadata': meta}
 

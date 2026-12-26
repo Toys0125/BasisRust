@@ -1,5 +1,4 @@
 """Test fail-closed promotion, fresh profiles and bounded fallback boundaries."""
-import json
 import os
 from pathlib import Path
 import tempfile

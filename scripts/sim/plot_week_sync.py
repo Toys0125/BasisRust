@@ -7,9 +7,12 @@ from pathlib import Path
 def plot(result, output):
     """Load plotting libraries only when producing the charts."""
     hours = result["hourly"]
-    if not hours or any(row["hour"] != index for index, row in enumerate(hours)):
-        raise ValueError("Expected one row per logical hour starting at zero")
-    days = (len(hours) + 23) // 24
+    indices = [row["hour"] for row in hours]
+    if (not indices or any(type(hour) is not int or not 0 <= hour < 168 for hour in indices)
+            or len(set(indices)) != len(indices)):
+        raise ValueError("Expected unique logical hour indices in 0..167")
+    # Leave unobserved cells empty, even in partial historical captures.
+    days = max(indices) // 24 + 1
 
     import matplotlib
     matplotlib.use("Agg")

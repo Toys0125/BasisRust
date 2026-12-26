@@ -1,6 +1,7 @@
 """Load a capture once, then evaluate fixed controls and workload-specific gates."""
 
 from dataclasses import dataclass
+from functools import cached_property
 import json
 import math
 import pathlib
@@ -34,8 +35,11 @@ def delta(first, last, key):
 def interpolate(samples, boundary, role):
     for a, b in zip(samples, samples[1:]):
         ta, tb = a['monotonic_seconds'], b['monotonic_seconds']
+        if not math.isfinite(ta) or not math.isfinite(tb) or tb <= ta:
+            raise ValueError('CPU samples have a nonpositive monotonic interval')
         if ta <= boundary <= tb:
-            return a[role]['cpu_seconds'] + (b[role]['cpu_seconds'] - a[role]['cpu_seconds']) * (boundary - ta) / (tb - ta)
+            increment = delta(a[role], b[role], 'cpu_seconds')
+            return a[role]['cpu_seconds'] + increment * (boundary - ta) / (tb - ta)
     raise ValueError('CPU samples do not bracket the fixed measurement window')
 
 
@@ -258,18 +262,27 @@ class Capture:
             raise ValueError("Run did not complete: " + str(meta.get("error")))
         return cls(path, meta, read_jsonl(path / "samples.jsonl"))
 
+    @cached_property
+    def observer(self):
+        return observer_metrics(self.path / 'observer.csv')
+
+    @cached_property
+    def senders(self):
+        return csv_rows(self.path / 'observer.sender.csv')
+
+    @cached_property
+    def counters(self):
+        return csv_rows(self.path / 'server-pairs.global.csv')
+
 
 def summarize(path, experiment, entry):
     return summarize_capture(Capture.load(path), experiment, entry)
 
 
-def summarize_capture(capture, experiment, entry):
-    """Retain every gate and metric, including invalid/outlier runs."""
-    path, meta, samples = capture.path, capture.meta, capture.samples
-    obs = observer_metrics(path / 'observer.csv')
-    senders = csv_rows(path / 'observer.sender.csv')
-    counters = csv_rows(path / 'server-pairs.global.csv')
-    clients, window = experiment['workload']['clients'], experiment['workload']['window_seconds']
+def _capture_metrics(capture, workload, moving_mode):
+    meta, samples = capture.meta, capture.samples
+    obs, senders, counters = capture.observer, capture.senders, capture.counters
+    window = workload['window_seconds']
     if len(samples) < 2 or len(counters) < 2 or not senders:
         raise ValueError('Incomplete process/counter/sender samples')
     a, b = counters[0], counters[-1]
@@ -277,11 +290,13 @@ def summarize_capture(capture, experiment, entry):
     if seconds <= 0:
         raise ValueError('Empty cumulative counter window')
     start, end = meta['window_start_monotonic'], meta['window_end_monotonic']
-    moving_mode = experiment['workload'].get('avatar_motion') == 'random-walk'
     gap_prefix = 'all_peer_' if moving_mode else ''
+    observer_seconds = int(obs['window_ms']) / 1000
+    if observer_seconds <= 0 or not math.isfinite(window) or window <= 0:
+        raise ValueError('Invalid observer or measurement window')
     metrics = {'gap_p50_ms': float(obs[gap_prefix + 'gap_p50_ms']),
                'gap_p95_ms': float(obs[gap_prefix + 'gap_p95_ms']),
-               'observer_applied_items_per_second': (int(obs['applied_full_items']) + int(obs['applied_delta_items'])) / (int(obs['window_ms']) / 1000),
+               'observer_applied_items_per_second': (int(obs['applied_full_items']) + int(obs['applied_delta_items'])) / observer_seconds,
                'built_logical_avatar_work_per_second': delta(a, b, 'outbound_logical_avatar_sends') / seconds,
                'inbound_updates_per_second': delta(a, b, 'inbound_updates') / seconds,
                'diagnostic_counter_seconds': seconds}
@@ -301,7 +316,15 @@ def summarize_capture(capture, experiment, entry):
     metrics['sender_socket_items_per_second'] = sum(sender_sends(r) for r in senders) / window
     metrics['sender_generated_items_per_second'] = sum(int(r['generated_full']) + int(r['generated_delta']) for r in senders) / window
     metrics.update(server_udp_metrics(samples, meta['window_start_monotonic'], meta['window_end_monotonic'],
-                                      window, experiment['workload'].get('network_capacity_mbps', 1000)))
+                                      window, workload.get('network_capacity_mbps', 1000)))
+    return metrics
+
+
+def _delivery_checks(capture, experiment, metrics, moving_mode):
+    path, meta, samples = capture.path, capture.meta, capture.samples
+    clients, window = experiment['workload']['clients'], experiment['workload']['window_seconds']
+    obs, senders = capture.observer, capture.senders
+    seconds = metrics['diagnostic_counter_seconds']
     minimum = min(sender_sends(r) for r in senders)
     coverage = (int(obs['motion_observed_peers']) == clients - 1 if moving_mode else
                 int(obs['near_peers']) == int(obs['expected_near_peers']) == clients - 1)
@@ -335,6 +358,11 @@ def summarize_capture(capture, experiment, entry):
     for group, key in [('appMessages', 'protocolErrors'), ('rawUdp', 'wouldBlock'), ('reliable', 'retransmits')]:
         checks['zero_' + key] = all(s['health']['extended'][group][key] == 0 for s in samples)
     checks['zero_transport_drops'] = all(s['health']['transport']['nonReliableDroppedDatagrams'] == 0 for s in samples)
+    return checks, minimum
+
+
+def _command_provenance(path, experiment, entry):
+    checks = {}
     # Validate fixed controls separately from the optional settings dimension.
     commands = json.loads((path / 'commands.json').read_text())
     dynamic = {OBSERVER_FILE, 'BASIS_STATUS_INTERVAL_SECS', 'BASIS_AVATAR_DIAGNOSTIC_OBSERVER_ID', 'BASIS_AVATAR_DIAGNOSTIC_START_FILE',
@@ -359,9 +387,23 @@ def summarize_capture(capture, experiment, entry):
     checks['client_config_provenance'] = sha256(pathlib.Path(commands['client'][2])) == experiment['frozen']['client_config']['sha256']
     for role in ('server', 'client'):
         checks['frozen_' + role] = sha256(pathlib.Path(commands[role][0])) == experiment['frozen'][role]['sha256']
-    scene = None
     if any(key in experiment['workload'] for key in MIXED_DEFAULTS):
         checks['mixed_command_provenance'] = mixed_command_provenance(commands['client'], experiment['workload'], path)
+    return checks, identity
+
+
+def summarize_capture(capture, experiment, entry):
+    """Compose delivery, provenance, optional motion and scene gates on one snapshot."""
+    path, meta = capture.path, capture.meta
+    obs, senders = capture.observer, capture.senders
+    workload = experiment['workload']
+    clients, window = workload['clients'], workload['window_seconds']
+    moving_mode = workload.get('avatar_motion') == 'random-walk'
+    metrics = _capture_metrics(capture, workload, moving_mode)
+    checks, minimum = _delivery_checks(capture, experiment, metrics, moving_mode)
+    provenance, identity = _command_provenance(path, experiment, entry)
+    checks.update(provenance)
+    scene = None
     if moving_mode:
         motion_metrics, motion_checks = moving_avatar_metrics(obs, clients - 1, window)
         metrics.update(motion_metrics)

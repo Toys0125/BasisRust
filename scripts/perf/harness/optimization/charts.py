@@ -26,13 +26,14 @@ def plots(summary, prefix):
     image = ax.imshow(signed, aspect='auto', cmap='RdYlGn_r', norm=TwoSlopeNorm(vcenter=0, vmin=-scale, vmax=scale))
     ax.set_xticks(range(len(keys)), labels)
     ax.set_yticks(range(len(cases)), cases)
-    ax.set_title('Live workload changes · two trials per variant')
+    live_count = len(summary['trial_tags']['live'])
+    ax.set_title(f'Live workload changes · {live_count} trial{"s" if live_count != 1 else ""} per variant')
     for i, row in enumerate(matrix):
         for j, value in enumerate(row):
             label = f'{value:+.1f}%' if np.isfinite(value) else 'n/a'
             ax.text(j, i, label, ha='center', va='center')
     fig.colorbar(image, ax=ax, label='Normalized change (%)')
-    ax.set_xlabel('Green improves; red worsens. Median of per-trial values, not pooled quantiles.', fontsize=9)
+    ax.set_xlabel('Green indicates improvement and red indicates regression. Each value is a median across trials.', fontsize=9)
     for extension in ('png', 'svg'):
         fig.savefig(str(prefix) + '-benchmarks.' + extension, dpi=160)
     plt.close(fig)
@@ -47,11 +48,15 @@ def plots(summary, prefix):
                percentage(record.get('rate', {}).get('change_percent')),
                float('nan')]
         if case.startswith(('registry-', 'reliable-')):
-            values = {variant: [run[case]['counters']['task-clock'] for run in runs]
+            values = {variant: [run[case]['counters'].get('task-clock') for run in runs]
                       for variant, runs in summary['micro_runs'].items()}
             control, candidate = summary['variant_order']
-            baseline = med(values[control])
-            row[2] = (med(values[candidate]) / baseline - 1) * 100 if baseline else float('nan')
+            # Unsupported perf counters leave an empty cell. Never filter one
+            # trial out of the comparison just because it lacks task-clock.
+            if all(value is not None for group in values.values() for value in group):
+                baseline = med(values[control])
+                if baseline:
+                    row[2] = (med(values[candidate]) / baseline - 1) * 100
         matrix.append(row)
     signed = np.array(matrix) * [1, -1, 1]
     fig, ax = plt.subplots(figsize=(9, 12), constrained_layout=True)
@@ -62,13 +67,14 @@ def plots(summary, prefix):
               .replace('main_guard_scan', 'guard') for case in cases]
     ax.set_yticks(range(len(cases)), labels)
     ax.set_xticks(range(3), ['Time / p95', 'Requests/s', 'Process CPU'])
-    ax.set_title(f'All {len(cases)} low-level subcases · two trials per variant')
+    micro_count = len(summary['trial_tags']['micro'])
+    ax.set_title(f'All {len(cases)} low-level subcases · {micro_count} trial{"s" if micro_count != 1 else ""} per variant')
     for i, row in enumerate(matrix):
         for j, value in enumerate(row):
             if np.isfinite(value):
                 ax.text(j, i, f'{value:+.1f}%', ha='center', va='center', fontsize=9)
     fig.colorbar(image, ax=ax, label='Normalized change (%) · color saturates at ±20%')
-    ax.set_xlabel('Process CPU includes setup and driver. Blank = unavailable.\nGreen improves; red worsens. Unchanged-code drift is not an optimization gain.', fontsize=9, labelpad=12)
+    ax.set_xlabel('Process CPU includes setup and driver. Blank = unavailable.\nGreen indicates improvement and red indicates regression. Compare unchanged controls for drift.', fontsize=9, labelpad=12)
     for extension in ('png', 'svg'):
         fig.savefig(str(prefix) + '-micro.' + extension, dpi=160)
     plt.close(fig)

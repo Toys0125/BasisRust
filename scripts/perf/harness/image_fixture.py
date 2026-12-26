@@ -36,8 +36,8 @@ def main(argv=None):
     result = encoded[:-2] + comments + encoded[-2:]
     with Image.open(io.BytesIO(result)) as decoded:
         decoded.load()
-        assert decoded.size == (2048, 2048)
-    assert len(result) == target
+        if decoded.size != (2048, 2048) or len(result) != target:
+            raise ValueError("Generated JPEG fixture has an unexpected size")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(result)
     print(json.dumps({'file_bytes': len(result), 'jpeg_bytes': len(encoded),

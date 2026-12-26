@@ -96,7 +96,12 @@ class ServerTransmitMetricsTests(unittest.TestCase):
                         'server_environment': entry['server_settings'], 'client_environment': {}}
             (capture / 'commands.json').write_text(json.dumps(commands))
             with patch('harness.analysis.sha256', return_value='same'):
-                result = summarize(capture, experiment, entry)
+                with patch.object(pathlib.Path, 'open', autospec=True, side_effect=pathlib.Path.open) as opened:
+                    result = summarize(capture, experiment, entry)
+                    inputs = [call.args[0].name for call in opened.call_args_list]
+                    for name in ('run.json', 'samples.jsonl', 'observer.csv', 'observer.sender.csv',
+                                 'server-pairs.global.csv', 'commands.json'):
+                        self.assertEqual(inputs.count(name), 1, name)
                 # Historical fixed-ID manifests still load. Current captures must
                 # wire both processes to the same election file for this run.
                 self.assertNotIn('observer_file_provenance', result['checks'])

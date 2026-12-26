@@ -166,6 +166,13 @@ class ParsingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             delta({'count': '100'}, {'count': '60'}, 'count')
 
+    def test_cpu_interpolation_rejects_zero_time_and_counter_resets(self):
+        for timestamp, seconds, expected in [(0, 2, 'nonpositive'), (2, 0, 'reset')]:
+            samples = [{'monotonic_seconds': 0, 'server': {'cpu_seconds': 1}},
+                       {'monotonic_seconds': timestamp, 'server': {'cpu_seconds': seconds}}]
+            with self.assertRaisesRegex(ValueError, expected):
+                interpolate(samples, 1, 'server')
+
     def test_cpu_fixed_window_interpolation_requires_brackets(self):
         samples = [{'monotonic_seconds': 0, 'server': {'cpu_seconds': 1}},
                    {'monotonic_seconds': 2, 'server': {'cpu_seconds': 5}}]

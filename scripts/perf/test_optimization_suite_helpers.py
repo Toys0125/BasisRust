@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from harness import windows_summary
 from harness.optimization import runner
 from harness.optimization.runner import summarize_workload
 
@@ -81,6 +82,30 @@ class ProfileWorkloadGateTests(unittest.TestCase):
             self.assertEqual(failures, [])
             result = json.loads((output / 'avatar-1500.summary.json').read_text())
             self.assertTrue(result['valid'], result['checks'])
+
+    def test_truncated_or_reset_windows_cannot_be_ranked(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            capture = Path(temporary)
+            make_capture(capture, valid=True)
+            workload = json.loads((capture / 'workload.json').read_text())
+            workload['measurement_complete'] = False
+            (capture / 'workload.json').write_text(json.dumps(workload))
+            result = windows_summary.summarize(capture)
+            self.assertFalse(result['valid'])
+            self.assertFalse(result['checks']['measurement_complete'])
+            for mutation, message in [('missing', 'Incomplete'), ('zero', 'positive'), ('reset', 'reset')]:
+                make_capture(capture, valid=True)
+                health = capture / 'health.jsonl'
+                rows = [json.loads(row) for row in health.read_text().splitlines()]
+                if mutation == 'missing':
+                    rows.pop()
+                elif mutation == 'zero':
+                    rows[1]['unix_seconds'] = rows[0]['unix_seconds']
+                else:
+                    rows[0]['extended']['rawUdp']['bytesOut'] = 1_000_000
+                health.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+                with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, message):
+                    windows_summary.summarize(capture)
 
     def test_missing_profile_workload_fails_suite(self):
         with tempfile.TemporaryDirectory() as temporary:
