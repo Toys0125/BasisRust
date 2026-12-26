@@ -299,8 +299,6 @@ fn fragment_headers_and_variable_mtu_sizes_are_bounded() {
             fragment,
             Bytes::from(vec![1; 1200]),
             budget.try_reserve(&peer, 1200).unwrap(),
-            &budget,
-            &peer,
             &[],
         )
         .unwrap();
@@ -313,8 +311,6 @@ fn fragment_headers_and_variable_mtu_sizes_are_bounded() {
         },
         Bytes::from(vec![2; 1014]),
         budget.try_reserve(&peer, 1014).unwrap(),
-        &budget,
-        &peer,
         &[],
     );
     assert!(
@@ -336,8 +332,6 @@ fn fragment_headers_and_variable_mtu_sizes_are_bounded() {
                 },
                 Bytes::from_static(b"x"),
                 budget.try_reserve(&peer, 1).unwrap(),
-                &budget,
-                &peer,
                 &[],
             )
             .unwrap();
@@ -351,8 +345,6 @@ fn fragment_headers_and_variable_mtu_sizes_are_bounded() {
         },
         Bytes::from_static(b"x"),
         budget.try_reserve(&peer, 1).unwrap(),
-        &budget,
-        &peer,
         &[],
     );
     assert!(matches!(fifth, Err(FragmentInsertError::Limit(_, _))));
@@ -415,8 +407,6 @@ async fn ordered_fragment_capacity_pressure_is_retryable() {
                 },
                 Bytes::from_static(b"x"),
                 budget.try_reserve(&peer.receive.reorder_usage, 1).unwrap(),
-                budget,
-                &peer.receive.reorder_usage,
                 &[],
             )
             .unwrap();
@@ -455,8 +445,6 @@ async fn ordered_fragment_capacity_pressure_is_retryable() {
             },
             Bytes::from_static(b"y"),
             budget.try_reserve(&peer.receive.reorder_usage, 1).unwrap(),
-            budget,
-            &peer.receive.reorder_usage,
             &[],
         )
         .unwrap();
@@ -824,8 +812,6 @@ fn concurrent_fragment_starts_cannot_overbook_reservations_and_cleanup_releases_
                 },
                 payload,
                 budget,
-                &reorder_budget,
-                &peer_usage,
                 &[],
             )
         }));
@@ -920,4 +906,53 @@ fn oversized_reliable_payload_uses_litenetlib_fragments() {
     }
 
     assert_eq!(reassembled, payload);
+}
+
+#[test]
+fn partially_reserved_assembly_rolls_back_and_can_retry_with_the_same_payload() {
+    let budget = ReorderBudget::with_limits(ReorderBudgetLimits {
+        packets: 4,
+        bytes: 4096,
+        peer_packets: 4,
+        peer_bytes: 4096,
+    });
+    let usage = Arc::new(PeerReorderUsage::default());
+    let occupied = budget.try_reserve(&usage, 1).unwrap();
+    let part = IncomingFragment {
+        id: 8,
+        part: 0,
+        total: 3,
+    };
+    let mut incoming = IncomingFragmentState::default();
+    let token = incoming.reserve_part(0, part, 1, &budget, &usage).unwrap();
+    let initial = budget.snapshot();
+    // Payload, metadata and the first missing part fit, but the last reservation fails.
+    let result = incoming.insert(0, part, Bytes::from_static(b"x"), token, &[]);
+    let Err(FragmentInsertError::Budget(bytes, token)) = result else {
+        panic!("expected the final reservation to hit the packet limit");
+    };
+    let rolled_back = budget.snapshot();
+    assert_eq!(rolled_back.high_water_packets, 4);
+    assert_eq!(rolled_back.retained_packets, initial.retained_packets);
+    assert_eq!(rolled_back.retained_bytes, initial.retained_bytes);
+    assert_eq!(
+        usage.retained_packets.load(Ordering::Relaxed),
+        initial.retained_packets
+    );
+    assert_eq!(
+        usage.retained_bytes.load(Ordering::Relaxed),
+        initial.retained_bytes
+    );
+    assert!(incoming.assemblies.is_empty());
+    assert_eq!(incoming.reserved_bytes, 0);
+
+    drop(occupied);
+    assert!(incoming
+        .insert(0, part, bytes, token, &[])
+        .unwrap()
+        .is_none());
+    assert_eq!(budget.snapshot().retained_packets, 4);
+    drop(incoming);
+    assert_eq!(budget.snapshot().retained_bytes, 0);
+    assert_eq!(usage.retained_packets.load(Ordering::Relaxed), 0);
 }

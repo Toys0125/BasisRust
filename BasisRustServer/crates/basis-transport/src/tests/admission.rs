@@ -58,14 +58,11 @@ async fn reentrant_session_close_releases_buffered_ordered_budget_after_cursor_u
             .await
             .unwrap();
     handle.shutdown();
-    handle.reorder_budget = Arc::new(ReorderBudget {
-        usage: parking_lot::Mutex::new(ReorderBudgetUsage::default()),
-        limits: ReorderBudgetLimits {
-            packets: 1,
-            bytes: 1_024,
-            peer_packets: 1,
-            peer_bytes: 1_024,
-        },
+    handle.reorder_budget = ReorderBudget::with_limits(ReorderBudgetLimits {
+        packets: 1,
+        bytes: 1_024,
+        peer_packets: 1,
+        peer_bytes: 1_024,
     });
     let old_peer = test_peer_state(0);
     handle.peers.insert(old_peer.id, old_peer.clone());
@@ -155,14 +152,11 @@ async fn concurrent_close_wins_before_final_ordered_commit_ack_and_event() {
             .await
             .unwrap();
     handle.shutdown();
-    handle.reorder_budget = Arc::new(ReorderBudget {
-        usage: parking_lot::Mutex::new(ReorderBudgetUsage::default()),
-        limits: ReorderBudgetLimits {
-            packets: 1,
-            bytes: 1_024,
-            peer_packets: 1,
-            peer_bytes: 1_024,
-        },
+    handle.reorder_budget = ReorderBudget::with_limits(ReorderBudgetLimits {
+        packets: 1,
+        bytes: 1_024,
+        peer_packets: 1,
+        peer_bytes: 1_024,
     });
     let old_peer = test_peer_state(0);
     handle.peers.insert(old_peer.id, old_peer.clone());

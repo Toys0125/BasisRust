@@ -26,7 +26,21 @@ mod linux_udp;
 use linux_udp::send_raw_dontwait;
 mod unreliable;
 pub use unreliable::clear_current_thread_send_scratch;
+mod fragment;
 mod lifecycle;
+mod reorder_budget;
+use fragment::{
+    FragmentInsertError, IncomingFragment, IncomingFragmentState, MAX_INCOMING_FRAGMENT_PARTS,
+    MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES,
+};
+#[cfg(test)]
+use fragment::{MAX_INCOMING_FRAGMENT_ASSEMBLIES, MAX_INCOMING_FRAGMENT_BYTES_PER_PEER};
+pub use reorder_budget::ReorderBudgetSnapshot;
+use reorder_budget::{PeerReorderUsage, ReorderBudget, ReorderBudgetToken};
+#[cfg(test)]
+use reorder_budget::{
+    ReorderBudgetLimits, MAX_ORDERED_REORDER_BYTES_GLOBAL, ORDERED_REORDER_ENTRY_OVERHEAD,
+};
 mod peer;
 pub use peer::PeerSession;
 use peer::PeerState;
@@ -253,17 +267,7 @@ const MAX_QUEUED_RELIABLE_BYTES_PER_PEER: usize = 8 * 1024 * 1024;
 const MAX_PENDING_DATAGRAM_BYTES_PER_PEER: usize = 6 * 1024 * 1024;
 const MAX_PENDING_DATAGRAMS_PER_PEER: usize = MAX_PENDING_RELIABLE_PER_PEER + 256;
 const TIMEOUT_SCAN_BUDGET: u32 = 2048;
-const MAX_ORDERED_REORDER_BYTES_GLOBAL: usize = 64 * 1024 * 1024;
-const MAX_ORDERED_REORDER_PACKETS_GLOBAL: usize = 65_536;
-const MAX_ORDERED_REORDER_BYTES_PER_PEER: usize = 512 * 1024;
-const MAX_ORDERED_REORDER_PACKETS_PER_PEER: usize = 4096;
 const MAX_ORDERED_REORDER_AHEAD: usize = DEFAULT_WINDOW_SIZE - 1;
-const ORDERED_REORDER_ENTRY_OVERHEAD: usize = 128;
-const MAX_INCOMING_FRAGMENT_ASSEMBLIES: usize = 4;
-const MAX_INCOMING_FRAGMENT_BYTES_PER_PEER: usize = 128 * 1024;
-const MAX_INCOMING_FRAGMENT_PARTS: usize = 128;
-const MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES: usize =
-    MAX_INCOMING_FRAGMENT_PARTS * RELIABLE_FRAGMENT_PAYLOAD_SIZE;
 const MAX_ORDERED_DRAIN_PER_PEER_PER_PASS: usize = 256;
 #[cfg(test)]
 const MAX_MERGED_PACKET_SIZE: usize = 1200;
@@ -627,19 +631,12 @@ struct RetainedOrderedMessage {
     _budgets: Vec<ReorderBudgetToken>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct IncomingFragment {
-    id: u16,
-    part: u16,
-    total: u16,
-}
-
 fn buffered_fragment_parts(
     receive: &OrderedReceiveGuard<'_>,
     channel_id: u8,
     fragment: IncomingFragment,
-) -> Vec<bool> {
-    let mut present = vec![false; fragment.total as usize];
+) -> [bool; MAX_INCOMING_FRAGMENT_PARTS] {
+    let mut present = [false; MAX_INCOMING_FRAGMENT_PARTS];
     if let Some(state) = receive.get(&channel_id) {
         for retained in state.future.values() {
             if let Some(buffered) = retained.fragment {
@@ -650,399 +647,6 @@ fn buffered_fragment_parts(
         }
     }
     present
-}
-
-#[derive(Debug, Hash, PartialEq, Eq, Clone)]
-struct IncomingFragmentKey {
-    channel_id: u8,
-    id: u16,
-}
-
-#[derive(Debug)]
-struct IncomingFragmentAssembly {
-    total: u16,
-    parts: Vec<Option<Bytes>>,
-    received: usize,
-    bytes: usize,
-    reserved_bytes: usize,
-    fragment_size: Option<usize>,
-    _metadata_budget: ReorderBudgetToken,
-    _budgets: Vec<ReorderBudgetToken>,
-    completion_budgets: Vec<Option<ReorderBudgetToken>>,
-}
-
-#[derive(Debug, Default)]
-struct IncomingFragmentState {
-    assemblies: HashMap<IncomingFragmentKey, IncomingFragmentAssembly>,
-    /// Actual fragment payload bytes retained so far.
-    bytes: usize,
-    /// Per-assembly completion capacity reserved against the peer limit.
-    reserved_bytes: usize,
-}
-
-#[derive(Debug)]
-enum FragmentInsertError {
-    Invalid(Bytes, ReorderBudgetToken),
-    Limit(Bytes, ReorderBudgetToken),
-    Budget(Bytes, ReorderBudgetToken),
-}
-
-impl IncomingFragmentState {
-    fn take_completion_budget(
-        &mut self,
-        channel_id: u8,
-        fragment: IncomingFragment,
-    ) -> Option<ReorderBudgetToken> {
-        self.assemblies
-            .get_mut(&IncomingFragmentKey {
-                channel_id,
-                id: fragment.id,
-            })?
-            .completion_budgets
-            .get_mut(fragment.part as usize)?
-            .take()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn insert(
-        &mut self,
-        channel_id: u8,
-        fragment: IncomingFragment,
-        payload: Bytes,
-        budget: ReorderBudgetToken,
-        reorder_budget: &Arc<ReorderBudget>,
-        peer_usage: &Arc<PeerReorderUsage>,
-        already_buffered_parts: &[bool],
-    ) -> std::result::Result<Option<(Bytes, Vec<ReorderBudgetToken>)>, FragmentInsertError> {
-        if fragment.total < 2
-            || fragment.total as usize > MAX_INCOMING_FRAGMENT_PARTS
-            || fragment.part >= fragment.total
-            || payload.is_empty()
-            || payload.len()
-                > LITENETLIB_MTU_STEPS[LITENETLIB_MTU_STEPS.len() - 1]
-                    - LITENETLIB_FRAGMENTED_HEADER_SIZE
-        {
-            return Err(FragmentInsertError::Invalid(payload, budget));
-        }
-        let key = IncomingFragmentKey {
-            channel_id,
-            id: fragment.id,
-        };
-        let index = fragment.part as usize;
-        if !self.assemblies.contains_key(&key) {
-            if self.assemblies.len() >= MAX_INCOMING_FRAGMENT_ASSEMBLIES {
-                return Err(FragmentInsertError::Limit(payload, budget));
-            }
-            let final_part = fragment.part + 1 == fragment.total;
-            let minimum_message_bytes = if final_part {
-                1
-            } else {
-                (fragment.total as usize - 1)
-                    .saturating_mul(payload.len())
-                    .saturating_add(1)
-            };
-            if minimum_message_bytes > MAX_INCOMING_FRAGMENT_BYTES_PER_PEER {
-                return Err(FragmentInsertError::Invalid(payload, budget));
-            }
-            // A non-final part determines the full part size, so reserve the entire
-            // assembly up front. If the final part arrives first, temporarily reserve the
-            // peer budget until a non-final part reveals the actual chunk size.
-            let reserved_bytes = if final_part {
-                MAX_INCOMING_FRAGMENT_BYTES_PER_PEER
-            } else {
-                (fragment.total as usize)
-                    .saturating_mul(payload.len())
-                    .min(MAX_INCOMING_FRAGMENT_BYTES_PER_PEER)
-            };
-            if self
-                .reserved_bytes
-                .checked_add(reserved_bytes)
-                .is_none_or(|n| n > MAX_INCOMING_FRAGMENT_BYTES_PER_PEER)
-            {
-                return Err(FragmentInsertError::Limit(payload, budget));
-            }
-            let metadata_bytes =
-                std::mem::size_of::<Option<Bytes>>().saturating_mul(fragment.total as usize);
-            let Some(metadata_budget) = reorder_budget.try_reserve(peer_usage, metadata_bytes)
-            else {
-                return Err(FragmentInsertError::Budget(payload, budget));
-            };
-            let max_payload = LITENETLIB_MTU_STEPS[LITENETLIB_MTU_STEPS.len() - 1]
-                - LITENETLIB_FRAGMENTED_HEADER_SIZE;
-            let reserved_part_bytes = if final_part {
-                max_payload
-            } else {
-                payload.len()
-            };
-            let mut completion_budgets = std::iter::repeat_with(|| None)
-                .take(fragment.total as usize)
-                .collect::<Vec<_>>();
-            for (part_index, slot) in completion_budgets.iter_mut().enumerate() {
-                if part_index == index
-                    || already_buffered_parts
-                        .get(part_index)
-                        .copied()
-                        .unwrap_or(false)
-                {
-                    continue;
-                }
-                let Some(reservation) = reorder_budget.try_reserve(peer_usage, reserved_part_bytes)
-                else {
-                    return Err(FragmentInsertError::Budget(payload, budget));
-                };
-                *slot = Some(reservation);
-            }
-            self.assemblies.insert(
-                key.clone(),
-                IncomingFragmentAssembly {
-                    total: fragment.total,
-                    parts: vec![None; fragment.total as usize],
-                    received: 0,
-                    bytes: 0,
-                    reserved_bytes,
-                    fragment_size: None,
-                    _metadata_budget: metadata_budget,
-                    _budgets: Vec::new(),
-                    completion_budgets,
-                },
-            );
-            self.reserved_bytes += reserved_bytes;
-        }
-        let assembly = self.assemblies.get_mut(&key).unwrap();
-        if assembly.total != fragment.total {
-            return Err(FragmentInsertError::Invalid(payload, budget));
-        }
-        if let Some(existing) = &assembly.parts[index] {
-            if existing != &payload {
-                return Err(FragmentInsertError::Invalid(payload, budget));
-            }
-            return Ok(None);
-        }
-        let full_part = index + 1 != fragment.total as usize;
-        if full_part {
-            if let Some(size) = assembly.fragment_size {
-                if size != payload.len() {
-                    return Err(FragmentInsertError::Invalid(payload, budget));
-                }
-            } else {
-                if assembly.parts.iter().enumerate().any(|(i, part)| {
-                    i + 1 != fragment.total as usize
-                        && part.as_ref().is_some_and(|p| p.len() != payload.len())
-                }) || assembly
-                    .parts
-                    .last()
-                    .is_some_and(|part| part.as_ref().is_some_and(|p| p.len() > payload.len()))
-                {
-                    return Err(FragmentInsertError::Invalid(payload, budget));
-                }
-                let minimum_message_bytes = (assembly.total as usize - 1)
-                    .saturating_mul(payload.len())
-                    .saturating_add(1);
-                if minimum_message_bytes > MAX_INCOMING_FRAGMENT_BYTES_PER_PEER {
-                    return Err(FragmentInsertError::Invalid(payload, budget));
-                }
-                let reserved_bytes = (assembly.total as usize)
-                    .saturating_mul(payload.len())
-                    .min(MAX_INCOMING_FRAGMENT_BYTES_PER_PEER);
-                // A final-part-first assembly reserved the whole peer budget. Once the
-                // chunk size is known, release any excess for other channel assemblies.
-                self.reserved_bytes -= assembly.reserved_bytes - reserved_bytes;
-                assembly.reserved_bytes = reserved_bytes;
-                assembly.fragment_size = Some(payload.len());
-                for reservation in assembly.completion_budgets.iter_mut().flatten() {
-                    reservation.shrink_to_payload_bytes(payload.len());
-                }
-            }
-        } else if assembly
-            .fragment_size
-            .is_some_and(|size| payload.len() > size)
-        {
-            return Err(FragmentInsertError::Invalid(payload, budget));
-        }
-        if assembly
-            .bytes
-            .checked_add(payload.len())
-            .is_none_or(|n| n > MAX_INCOMING_FRAGMENT_BYTES_PER_PEER)
-        {
-            return Err(FragmentInsertError::Invalid(payload, budget));
-        }
-        assembly.bytes += payload.len();
-        self.bytes += payload.len();
-        assembly.received += 1;
-        assembly.parts[index] = Some(payload);
-        if let Some(mut reservation) = assembly.completion_budgets[index].take() {
-            drop(budget);
-            reservation.shrink_to_payload_bytes(assembly.parts[index].as_ref().unwrap().len());
-            assembly._budgets.push(reservation);
-        } else {
-            assembly._budgets.push(budget);
-        }
-        if assembly.received != assembly.total as usize {
-            return Ok(None);
-        }
-        let assembly = self.assemblies.remove(&key).unwrap();
-        self.bytes -= assembly.bytes;
-        self.reserved_bytes -= assembly.reserved_bytes;
-        let mut joined = Vec::with_capacity(assembly.bytes);
-        for part in &assembly.parts {
-            joined.extend_from_slice(part.as_ref().unwrap());
-        }
-        Ok(Some((Bytes::from(joined), assembly._budgets)))
-    }
-}
-
-#[derive(Debug, Default)]
-struct ReorderBudgetUsage {
-    retained_packets: usize,
-    retained_bytes: usize,
-    high_water_packets: usize,
-    high_water_bytes: usize,
-}
-
-#[derive(Debug)]
-struct ReorderBudget {
-    usage: parking_lot::Mutex<ReorderBudgetUsage>,
-    limits: ReorderBudgetLimits,
-}
-
-impl Default for ReorderBudget {
-    fn default() -> Self {
-        Self {
-            usage: parking_lot::Mutex::new(ReorderBudgetUsage::default()),
-            limits: ReorderBudgetLimits::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ReorderBudgetLimits {
-    packets: usize,
-    bytes: usize,
-    peer_packets: usize,
-    peer_bytes: usize,
-}
-
-impl Default for ReorderBudgetLimits {
-    fn default() -> Self {
-        Self {
-            packets: MAX_ORDERED_REORDER_PACKETS_GLOBAL,
-            bytes: MAX_ORDERED_REORDER_BYTES_GLOBAL,
-            peer_packets: MAX_ORDERED_REORDER_PACKETS_PER_PEER,
-            peer_bytes: MAX_ORDERED_REORDER_BYTES_PER_PEER,
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct PeerReorderUsage {
-    retained_packets: AtomicUsize,
-    retained_bytes: AtomicUsize,
-}
-
-#[derive(Debug)]
-struct ReorderBudgetToken {
-    budget: Arc<ReorderBudget>,
-    peer: Arc<PeerReorderUsage>,
-    charged_bytes: usize,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ReorderBudgetSnapshot {
-    pub retained_packets: usize,
-    pub retained_bytes: usize,
-    pub high_water_packets: usize,
-    pub high_water_bytes: usize,
-    pub max_packets: usize,
-    pub max_bytes: usize,
-    pub max_packets_per_peer: usize,
-    pub max_bytes_per_peer: usize,
-}
-
-impl ReorderBudget {
-    #[cfg(test)]
-    fn with_limits(limits: ReorderBudgetLimits) -> Arc<Self> {
-        Arc::new(Self {
-            usage: parking_lot::Mutex::new(ReorderBudgetUsage::default()),
-            limits,
-        })
-    }
-
-    fn try_reserve(
-        self: &Arc<Self>,
-        peer: &Arc<PeerReorderUsage>,
-        payload_bytes: usize,
-    ) -> Option<ReorderBudgetToken> {
-        let charged_bytes = payload_bytes.checked_add(ORDERED_REORDER_ENTRY_OVERHEAD)?;
-        let mut usage = self.usage.lock();
-        let peer_packets = peer.retained_packets.load(Ordering::Relaxed);
-        let peer_bytes = peer.retained_bytes.load(Ordering::Relaxed);
-        if usage.retained_packets >= self.limits.packets
-            || usage.retained_bytes.checked_add(charged_bytes)? > self.limits.bytes
-            || peer_packets >= self.limits.peer_packets
-            || peer_bytes.checked_add(charged_bytes)? > self.limits.peer_bytes
-        {
-            return None;
-        }
-        usage.retained_packets += 1;
-        usage.retained_bytes += charged_bytes;
-        usage.high_water_packets = usage.high_water_packets.max(usage.retained_packets);
-        usage.high_water_bytes = usage.high_water_bytes.max(usage.retained_bytes);
-        peer.retained_packets
-            .store(peer_packets + 1, Ordering::Relaxed);
-        peer.retained_bytes
-            .store(peer_bytes + charged_bytes, Ordering::Relaxed);
-        Some(ReorderBudgetToken {
-            budget: self.clone(),
-            peer: peer.clone(),
-            charged_bytes,
-        })
-    }
-
-    fn snapshot(&self) -> ReorderBudgetSnapshot {
-        let usage = self.usage.lock();
-        ReorderBudgetSnapshot {
-            retained_packets: usage.retained_packets,
-            retained_bytes: usage.retained_bytes,
-            high_water_packets: usage.high_water_packets,
-            high_water_bytes: usage.high_water_bytes,
-            max_packets: self.limits.packets,
-            max_bytes: self.limits.bytes,
-            max_packets_per_peer: self.limits.peer_packets,
-            max_bytes_per_peer: self.limits.peer_bytes,
-        }
-    }
-}
-
-impl ReorderBudgetToken {
-    fn shrink_to_payload_bytes(&mut self, payload_bytes: usize) {
-        let Some(target_bytes) = payload_bytes.checked_add(ORDERED_REORDER_ENTRY_OVERHEAD) else {
-            return;
-        };
-        if target_bytes >= self.charged_bytes {
-            return;
-        }
-        let released = self.charged_bytes - target_bytes;
-        let mut usage = self.budget.usage.lock();
-        usage.retained_bytes -= released;
-        self.peer
-            .retained_bytes
-            .fetch_sub(released, Ordering::Relaxed);
-        self.charged_bytes = target_bytes;
-    }
-}
-
-impl Drop for ReorderBudgetToken {
-    fn drop(&mut self) {
-        let mut usage = self.budget.usage.lock();
-        debug_assert!(usage.retained_packets > 0);
-        debug_assert!(usage.retained_bytes >= self.charged_bytes);
-        usage.retained_packets -= 1;
-        usage.retained_bytes -= self.charged_bytes;
-        self.peer.retained_packets.fetch_sub(1, Ordering::Relaxed);
-        self.peer
-            .retained_bytes
-            .fetch_sub(self.charged_bytes, Ordering::Relaxed);
-    }
 }
 
 impl Default for OrderedReceiveState {
@@ -2587,13 +2191,7 @@ async fn dispatch_message(
         !matches!(
             delivery,
             DeliveryMethod::ReliableOrdered | DeliveryMethod::ReliableUnordered
-        ) || fragment.total < 2
-            || fragment.total as usize > MAX_INCOMING_FRAGMENT_PARTS
-            || fragment.part >= fragment.total
-            || payload.is_empty()
-            || payload.len()
-                > LITENETLIB_MTU_STEPS[LITENETLIB_MTU_STEPS.len() - 1]
-                    - LITENETLIB_FRAGMENTED_HEADER_SIZE
+        ) || !fragment.valid_payload(payload.len())
     }) {
         let session = PeerSession {
             peer: peer.id,
@@ -2778,14 +2376,13 @@ fn admit_reliable_ordered(
                 return Ok(());
             };
             let mut incoming = peer.receive.incoming_fragments.lock();
-            let Some(budget) = incoming
-                .take_completion_budget(channel_id, fragment)
-                .or_else(|| {
-                    handle
-                        .reorder_budget
-                        .try_reserve(&peer.receive.reorder_usage, payload.len())
-                })
-            else {
+            let Some(budget) = incoming.reserve_part(
+                channel_id,
+                fragment,
+                payload.len(),
+                &handle.reorder_budget,
+                &peer.receive.reorder_usage,
+            ) else {
                 if handle.extended_statistics_enabled() {
                     handle
                         .stats
@@ -2795,15 +2392,7 @@ fn admit_reliable_ordered(
                 return Ok(());
             };
             let buffered_parts = buffered_fragment_parts(&receive, channel_id, fragment);
-            let inserted = incoming.insert(
-                channel_id,
-                fragment,
-                payload,
-                budget,
-                &handle.reorder_budget,
-                &peer.receive.reorder_usage,
-                &buffered_parts,
-            );
+            let inserted = incoming.insert(channel_id, fragment, payload, budget, &buffered_parts);
             drop(incoming);
             match inserted {
                 Err(FragmentInsertError::Invalid(_, _)) => {
@@ -3212,8 +2801,6 @@ fn drain_ordered_state<'a>(
                 fragment,
                 retained.payload,
                 budget,
-                &handle.reorder_budget,
-                &peer.receive.reorder_usage,
                 &buffered_parts,
             ) {
                 Ok(None) => {
@@ -3450,25 +3037,16 @@ fn admit_reliable_unordered(
             return Ok(());
         };
         let mut incoming = peer.receive.incoming_fragments.lock();
-        let Some(budget) = incoming
-            .take_completion_budget(channel_id, fragment)
-            .or_else(|| {
-                handle
-                    .reorder_budget
-                    .try_reserve(&peer.receive.reorder_usage, payload.len())
-            })
-        else {
-            return Ok(());
-        };
-        let inserted = incoming.insert(
+        let Some(budget) = incoming.reserve_part(
             channel_id,
             fragment,
-            payload,
-            budget,
+            payload.len(),
             &handle.reorder_budget,
             &peer.receive.reorder_usage,
-            &[],
-        );
+        ) else {
+            return Ok(());
+        };
+        let inserted = incoming.insert(channel_id, fragment, payload, budget, &[]);
         drop(incoming);
         match inserted {
             Err(FragmentInsertError::Invalid(_, _)) => {
