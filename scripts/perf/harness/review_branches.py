@@ -18,9 +18,33 @@ import time
 from .io import ROOT, sha256, write_json
 from .process import interruptible, ProcessTree
 
+HISTORICAL_BENCHMARK = "6b8e7696aba8b6fa14da4971c8dbdebd996fabd1"
+
 
 def command(args, **kwargs):
     return subprocess.run(list(map(str, args)), check=True, **kwargs)
+
+
+def property_probe(source):
+    """Extract the decoder from the same transport sources as the measured binary."""
+    for name in ("lib.rs", "wire.rs"):
+        path = source / name
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        enum = text.find("pub enum PacketProperty {")
+        if enum < 0:
+            continue
+        start = text.rfind("#[derive", 0, enum)
+        impl = text.find("impl PacketProperty {", enum)
+        # Both versions are rustfmt-formatted. Stop at the impl's unindented
+        # closing brace, regardless of which declaration follows it.
+        end = text.find("\n}", impl)
+        if start < 0 or impl < 0 or end < 0 or "fn from_byte(" not in text[impl:end]:
+            raise ValueError(f"Incomplete PacketProperty decoder in {path}")
+        return (text[start:end + 2] + '\n#[no_mangle]\n'
+                'pub extern "C" fn decode(x: u8) -> u8 { PacketProperty::from_byte(x).map_or(255, |v| v as u8) }\n')
+    raise ValueError(f"Missing PacketProperty definition in {source}/lib.rs or wire.rs")
 
 
 @interruptible()
@@ -32,8 +56,8 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--baseline", default="1e45b3b")
     parser.add_argument("--candidate", default="3606a9b")
-    parser.add_argument("--benchmark-ref", default="6b8e7696aba8b6fa14da4971c8dbdebd996fabd1",
-                        help="frozen harness ref; default is the PMC harness used by the original studies")
+    parser.add_argument("--benchmark-ref", help="frozen harness ref for both builds (default: original PMC "
+                        "harness for historical sources, candidate harness for modular sources)")
     parser.add_argument("--build-only", action="store_true", help="freeze/build both binaries and metadata without measuring")
     parser.add_argument("--blocks", type=int, default=4)
     parser.add_argument("--cpu", type=int, default=2)
@@ -73,12 +97,10 @@ def main(argv=None):
     changed = command(git + ["diff", "--name-only", revisions["baseline"], revisions["candidate"],
                              "--", "BasisRustServer"], capture_output=True, text=True).stdout.splitlines()
     allowed = {"BasisRustServer/crates/basis-transport/src/" + name
-               for name in ("lib.rs", "bench_branches.rs", "bench_pmc.rs")}
+               for name in ("lib.rs", "wire.rs", "bench_branches.rs", "bench_pmc.rs")}
     if any(name not in allowed for name in changed):
         raise ValueError("Branch microbenchmark refs differ outside overlaid transport/benchmark files; "
                          "use a full-revision benchmark instead")
-    benchmark_revision = command(git + ["rev-parse", "--verify", args.benchmark_ref + "^{commit}"],
-                                 capture_output=True, text=True).stdout.strip()
     archive = output / "source.tar"
     command(git + ["archive", revisions["candidate"], "BasisRustServer", "-o", archive])
     source = output / "source"
@@ -89,6 +111,10 @@ def main(argv=None):
         contents.extractall(source, filter="data")
     workspace = source / "BasisRustServer"
     crate = Path("BasisRustServer/crates/basis-transport/src")
+    modular = (source / crate / "wire.rs").is_file()
+    benchmark_ref = args.benchmark_ref or (revisions["candidate"] if modular else HISTORICAL_BENCHMARK)
+    benchmark_revision = command(git + ["rev-parse", "--verify", benchmark_ref + "^{commit}"],
+                                 capture_output=True, text=True).stdout.strip()
     for name in ("bench_branches.rs", "bench_pmc.rs"):
         data = command(git + ["show", f"{benchmark_revision}:{crate.as_posix()}/{name}"],
                        capture_output=True).stdout
@@ -103,10 +129,12 @@ def main(argv=None):
                     if k in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET", "CARGO_INCREMENTAL", "CARGO_BUILD_JOBS")}}
     binaries = {}
     for variant, revision in revisions.items():
-        library = command(git + ["show", f"{revision}:{crate.as_posix()}/lib.rs"], capture_output=True).stdout
-        if b"mod bench_branches;" not in library:
-            library = b"#[cfg(test)]\nmod bench_branches;\n" + library
-        (source / crate / "lib.rs").write_bytes(library)
+        for name in (("lib.rs", "wire.rs") if modular else ("lib.rs",)):
+            data = command(git + ["show", f"{revision}:{crate.as_posix()}/{name}"], capture_output=True).stdout
+            if name == "lib.rs" and b"mod bench_branches;" not in data:
+                data += b"\n#[cfg(test)]\nmod bench_branches;\n"
+            (source / crate / name).write_bytes(data)
+        probe = property_probe(source / crate)
         variant_dir = output / variant
         variant_dir.mkdir()
         with (variant_dir / "build.log").open("w") as log:
@@ -124,13 +152,8 @@ def main(argv=None):
         metadata.setdefault("binary_sha256", {})[variant] = sha256(binary)
         # Compile the exact enum/decoder separately to inspect the claimed jump
         # table change; this probe is not included in measured binaries.
-        text = library.decode()
-        enum = text[text.index("#[derive", text.index("pub enum PacketProperty") - 150):text.index("impl PacketProperty")]
-        start = text.index("impl PacketProperty")
-        end = text.index("#[derive", start)
-        probe = enum + text[start:end] + '\n#[no_mangle]\npub extern "C" fn decode(x: u8) -> u8 { PacketProperty::from_byte(x).map_or(255, |v| v as u8) }\n'
         probe_path = variant_dir / "property_probe.rs"
-        probe_path.write_text(probe)
+        probe_path.write_text(probe, encoding="utf-8")
         command(["rustc", "--crate-type=lib", "-O", "--emit=asm", probe_path, "-o", variant_dir / "property_probe.s"],
                 stdout=subprocess.DEVNULL)
         print(f"built {variant}: {metadata['binary_sha256'][variant]}", flush=True)
