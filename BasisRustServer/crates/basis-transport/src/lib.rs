@@ -471,11 +471,32 @@ struct OrderedReceiveGuard<'a> {
 }
 
 impl<'a> OrderedReceiveGuard<'a> {
-    fn lock(peer: &'a PeerState) -> Self {
-        Self {
+    fn for_current(handle: &TransportHandle, peer: &'a Arc<PeerState>) -> Option<Self> {
+        let available = || {
+            !peer
+                .read_gate
+                .ordered_callback_active
+                .load(Ordering::Acquire)
+                && !peer.read_gate.is_closed()
+                && handle.is_current_peer_state(peer.id, peer)
+        };
+        if !available() {
+            return None;
+        }
+        let guard = Self {
             peer,
             receive: Some(peer.receive.remote_ordered_sequence.lock()),
-        }
+        };
+        // A concurrent callback or retirement can win while we wait for the cursor.
+        available().then_some(guard)
+    }
+
+    fn refresh_active(&self) {
+        let has_buffered = self.values().any(|state| !state.future.is_empty());
+        self.peer
+            .receive
+            .ordered_reorder_active
+            .store(has_buffered, Ordering::Release);
     }
 
     fn route_realtime(
@@ -628,7 +649,7 @@ impl UnorderedReceiveState {
 struct RetainedOrderedMessage {
     payload: Bytes,
     fragment: Option<IncomingFragment>,
-    _budgets: Vec<ReorderBudgetToken>,
+    budgets: Vec<ReorderBudgetToken>,
 }
 
 fn buffered_fragment_parts(
@@ -2207,9 +2228,13 @@ async fn dispatch_message(
     *peer.control.last_seen.lock() = Instant::now();
     let make_event = || frame.event(peer);
     let result = match delivery {
-        DeliveryMethod::ReliableOrdered => admit_reliable_ordered(
-            handle, tx, peer.id, peer, channel_id, sequence, make_event, fragment,
-        ),
+        DeliveryMethod::ReliableOrdered => OrderedChannel {
+            handle,
+            tx,
+            peer,
+            channel_id,
+        }
+        .admit(sequence, payload, fragment),
         DeliveryMethod::ReliableUnordered => admit_reliable_unordered(
             handle, tx, peer.id, peer, channel_id, sequence, make_event, fragment,
         ),
@@ -2310,321 +2335,362 @@ fn cold_unknown_property(header: u8) {
     trace!("unknown packet property: {header}");
 }
 
-#[allow(clippy::too_many_arguments)]
-fn admit_reliable_ordered(
-    handle: &TransportHandle,
-    tx: &mpsc::Sender<ServerEvent>,
-    peer_id: PeerId,
-    peer: &Arc<PeerState>,
+/// A single peer and LiteNetLib channel. Direct receive and deferred draining
+/// share the same cursor, fragment assembly and commit path.
+struct OrderedChannel<'a> {
+    handle: &'a TransportHandle,
+    tx: &'a mpsc::Sender<ServerEvent>,
+    peer: &'a Arc<PeerState>,
     channel_id: u8,
-    sequence: u16,
-    make_event: impl FnOnce() -> ServerEvent,
-    fragment: Option<IncomingFragment>,
-) -> Result<()> {
-    if peer
-        .read_gate
-        .ordered_callback_active
-        .load(Ordering::Acquire)
-        || !handle.is_current_peer_state(peer_id, peer)
-    {
-        return Ok(());
+}
+
+impl<'a> OrderedChannel<'a> {
+    fn is_current(&self) -> bool {
+        self.handle.is_current_peer_state(self.peer.id, self.peer)
     }
-    let mut receive = OrderedReceiveGuard::lock(peer);
-    if peer
-        .read_gate
-        .ordered_callback_active
-        .load(Ordering::Acquire)
-        || peer.read_gate.is_closed()
-        || !handle.is_current_peer_state(peer_id, peer)
-    {
-        return Ok(());
+
+    fn with_open(&self, action: impl FnOnce()) -> bool {
+        self.peer
+            .read_gate
+            .with_open(|| self.is_current(), action)
+            .is_some()
     }
-    let distance = {
-        let state = receive.entry(channel_id).or_default();
-        if state.is_committed(sequence) || state.future.contains_key(&sequence) {
-            let acked = peer
-                .read_gate
-                .with_open(
-                    || handle.is_current_peer_state(peer_id, peer),
-                    || queue_ack(peer, channel_id, sequence),
-                )
-                .is_some();
-            if !acked {
-                return Ok(());
-            }
-            #[cfg(test)]
-            handle
-                .hooks
-                .ordered_duplicate_count
+
+    fn reject_budget(&self) {
+        if self.handle.extended_statistics_enabled() {
+            self.handle
+                .stats
+                .ordered_reorder_budget_rejections
                 .fetch_add(1, Ordering::Relaxed);
-            if handle.extended_statistics_enabled() {
-                handle
-                    .stats
-                    .ordered_reorder_duplicates
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            // Only committed history may be re-ACKed. An initial wrapped value of
-            // MAX_SEQUENCE - 1 is not a duplicate of the initial expected 0.
-            return Ok(());
         }
-        relative_sequence(sequence, state.expected)
-    };
-    if distance == 0 {
-        let event = make_event();
-        if let Some(fragment) = fragment {
-            let ServerEvent::Message { payload, .. } = event else {
-                return Ok(());
-            };
-            let mut incoming = peer.receive.incoming_fragments.lock();
-            let Some(budget) = incoming.reserve_part(
-                channel_id,
-                fragment,
-                payload.len(),
-                &handle.reorder_budget,
-                &peer.receive.reorder_usage,
-            ) else {
-                if handle.extended_statistics_enabled() {
-                    handle
+    }
+
+    fn admit(
+        &self,
+        sequence: u16,
+        payload: &[u8],
+        fragment: Option<IncomingFragment>,
+    ) -> Result<()> {
+        let Some(mut receive) = OrderedReceiveGuard::for_current(self.handle, self.peer) else {
+            return Ok(());
+        };
+        let state = receive.entry(self.channel_id).or_default();
+        if state.is_committed(sequence) || state.future.contains_key(&sequence) {
+            // Only re-ACK committed history or an already budgeted future entry.
+            // At initial sequence zero, MAX_SEQUENCE - 1 has never been received.
+            if self.with_open(|| queue_ack(self.peer, self.channel_id, sequence)) {
+                #[cfg(test)]
+                self.handle
+                    .hooks
+                    .ordered_duplicate_count
+                    .fetch_add(1, Ordering::Relaxed);
+                if self.handle.extended_statistics_enabled() {
+                    self.handle
                         .stats
-                        .ordered_reorder_budget_rejections
+                        .ordered_reorder_duplicates
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                return Ok(());
-            };
-            let buffered_parts = buffered_fragment_parts(&receive, channel_id, fragment);
-            let inserted = incoming.insert(channel_id, fragment, payload, budget, &buffered_parts);
-            drop(incoming);
-            match inserted {
-                Err(FragmentInsertError::Invalid(_, _)) => {
-                    return Err(TransportError::InvalidFragment(peer_id));
-                }
-                Err(FragmentInsertError::Limit(_, _)) => {
-                    // Capacity can become available when another assembly completes. Leave
-                    // this sequence uncommitted and unACKed so LiteNetLib retransmits it.
-                    return Ok(());
-                }
-                Err(FragmentInsertError::Budget(_, _)) => return Ok(()),
-                Ok(None) => {
-                    let state = receive.entry(channel_id).or_default();
-                    if peer
-                        .read_gate
-                        .with_open(
-                            || handle.is_current_peer_state(peer_id, peer),
-                            || {
-                                state.commit(sequence);
-                                queue_ack(peer, channel_id, sequence);
-                            },
-                        )
-                        .is_none()
-                    {
-                        return Ok(());
-                    }
-                    drain_ordered_state(
-                        handle,
-                        tx,
-                        peer_id,
-                        peer,
-                        channel_id,
-                        &mut receive,
-                        MAX_ORDERED_DRAIN_PER_PEER_PER_PASS,
-                    )?;
-                }
-                Ok(Some((payload, budgets))) => {
-                    let event =
-                        ordered_event_with_payload(peer_id, peer, channel_id, payload.clone());
-                    let realtime_consumed = receive.route_realtime(handle, &event, peer);
-                    if peer.read_gate.is_closed() || !handle.is_current_peer_state(peer_id, peer) {
-                        return Ok(());
-                    }
-                    let state = receive.entry(channel_id).or_default();
-                    let delivery = deliver_ordered_event_with_realtime(
-                        handle,
-                        tx,
-                        peer_id,
-                        peer,
-                        channel_id,
-                        sequence,
-                        state,
-                        event,
-                        realtime_consumed,
-                    );
-                    let delivered = match delivery {
-                        Ok(delivered) => delivered,
-                        Err(TransportError::EventChannelClosed) => {
-                            if peer
-                                .read_gate
-                                .with_open(
-                                    || handle.is_current_peer_state(peer_id, peer),
-                                    || {
-                                        state.future.insert(
-                                            sequence,
-                                            RetainedOrderedMessage {
-                                                payload,
-                                                fragment: None,
-                                                _budgets: budgets,
-                                            },
-                                        );
-                                        peer.mark_ordered_reorder_active();
-                                        queue_ack(peer, channel_id, sequence);
-                                    },
-                                )
-                                .is_some()
-                            {
-                                return Ok(());
-                            }
-                            return Ok(());
-                        }
-                        Err(err) => return Err(err),
-                    };
-                    if delivered {
-                        drain_ordered_state(
-                            handle,
-                            tx,
-                            peer_id,
-                            peer,
-                            channel_id,
-                            &mut receive,
-                            MAX_ORDERED_DRAIN_PER_PEER_PER_PASS,
-                        )?;
-                    } else if peer
-                        .read_gate
-                        .with_open(
-                            || handle.is_current_peer_state(peer_id, peer),
-                            || {
-                                state.future.insert(
-                                    sequence,
-                                    RetainedOrderedMessage {
-                                        payload,
-                                        fragment: None,
-                                        _budgets: budgets,
-                                    },
-                                );
-                                peer.mark_ordered_reorder_active();
-                                queue_ack(peer, channel_id, sequence);
-                            },
-                        )
-                        .is_some()
-                    {
-                        // The completed fragment remains retained because normal event
-                        // admission is currently full.
-                    }
-                }
             }
-            let has_buffered = receive.values().any(|state| !state.future.is_empty());
-            peer.receive
-                .ordered_reorder_active
-                .store(has_buffered, Ordering::Release);
             return Ok(());
         }
-        // The guard temporarily releases the cursor around realtime callbacks. While the
-        // callback runs, ordered admission is gated so no later sequence can overtake it.
-        let realtime_consumed = receive.route_realtime(handle, &event, peer);
-        if peer.read_gate.is_closed() || !handle.is_current_peer_state(peer_id, peer) {
-            return Ok(());
-        }
-        let state = receive.entry(channel_id).or_default();
-        if deliver_ordered_event_with_realtime(
-            handle,
-            tx,
-            peer_id,
-            peer,
-            channel_id,
-            sequence,
-            state,
-            event,
-            realtime_consumed,
-        )? {
-            drain_ordered_state(
-                handle,
-                tx,
-                peer_id,
-                peer,
-                channel_id,
+
+        let distance = relative_sequence(sequence, state.expected);
+        if distance == 0 {
+            if self.advance(
                 &mut receive,
-                MAX_ORDERED_DRAIN_PER_PEER_PER_PASS,
-            )?;
-            let has_buffered = receive.values().any(|state| !state.future.is_empty());
-            peer.receive
-                .ordered_reorder_active
-                .store(has_buffered, Ordering::Release);
-        }
-    } else if distance > 0 && distance as usize <= MAX_ORDERED_REORDER_AHEAD {
-        let state = receive.entry(channel_id).or_default();
-        if state.future.len() >= MAX_ORDERED_REORDER_AHEAD {
+                sequence,
+                Bytes::copy_from_slice(payload),
+                fragment,
+                None,
+            )? {
+                self.drain(&mut receive, MAX_ORDERED_DRAIN_PER_PEER_PER_PASS)?;
+                receive.refresh_active();
+            }
+        } else if distance > 0 && distance as usize <= MAX_ORDERED_REORDER_AHEAD {
+            self.buffer_future(state, sequence, payload, fragment);
+        } else {
             #[cfg(test)]
-            handle
+            self.handle
                 .hooks
                 .ordered_rejected_count
                 .fetch_add(1, Ordering::Relaxed);
-            if handle.extended_statistics_enabled() {
-                handle
-                    .stats
-                    .ordered_reorder_budget_rejections
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            return Ok(());
         }
-        let ServerEvent::Message { payload, .. } = make_event() else {
-            return Ok(());
+        Ok(())
+    }
+
+    fn buffer_future(
+        &self,
+        state: &mut OrderedReceiveState,
+        sequence: u16,
+        payload: &[u8],
+        fragment: Option<IncomingFragment>,
+    ) {
+        let budget = if state.future.len() < MAX_ORDERED_REORDER_AHEAD {
+            self.handle
+                .reorder_budget
+                .try_reserve(&self.peer.receive.reorder_usage, payload.len())
+        } else {
+            None
         };
-        let Some(budget) = handle
-            .reorder_budget
-            .try_reserve(&peer.receive.reorder_usage, payload.len())
-        else {
+        let Some(budget) = budget else {
             #[cfg(test)]
-            handle
+            self.handle
                 .hooks
                 .ordered_rejected_count
                 .fetch_add(1, Ordering::Relaxed);
-            if handle.extended_statistics_enabled() {
-                handle
-                    .stats
-                    .ordered_reorder_budget_rejections
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            return Ok(());
+            self.reject_budget();
+            return;
         };
-        if peer
-            .read_gate
-            .with_open(
-                || handle.is_current_peer_state(peer_id, peer),
-                || {
-                    state.future.insert(
-                        sequence,
-                        RetainedOrderedMessage {
-                            payload,
-                            fragment,
-                            _budgets: vec![budget],
-                        },
-                    );
-                    peer.mark_ordered_reorder_active();
-                    queue_ack(peer, channel_id, sequence);
-                },
-            )
-            .is_none()
+        let retained = RetainedOrderedMessage {
+            payload: Bytes::copy_from_slice(payload),
+            fragment,
+            budgets: vec![budget],
+        };
+        if self.retain_and_ack(state, sequence, retained)
+            && self.handle.extended_statistics_enabled()
         {
-            return Ok(());
-        }
-        if handle.extended_statistics_enabled() {
-            handle
+            self.handle
                 .stats
                 .ordered_reorder_buffered
                 .fetch_add(1, Ordering::Relaxed);
         }
-    } else {
-        #[cfg(test)]
-        handle
-            .hooks
-            .ordered_rejected_count
-            .fetch_add(1, Ordering::Relaxed);
     }
-    // Future packets inside the receive window are retained and ACKed only after budget
-    // admission. Old values outside committed history remain unACKed and are retried.
-    Ok(())
+
+    fn retain_and_ack(
+        &self,
+        state: &mut OrderedReceiveState,
+        sequence: u16,
+        retained: RetainedOrderedMessage,
+    ) -> bool {
+        self.with_open(|| {
+            state.future.insert(sequence, retained);
+            self.peer.mark_ordered_reorder_active();
+            queue_ack(self.peer, self.channel_id, sequence);
+        })
+    }
+
+    fn drain(&self, receive: &mut OrderedReceiveGuard<'a>, limit: usize) -> Result<usize> {
+        let mut drained = 0;
+        while drained < limit {
+            let state = receive.entry(self.channel_id).or_default();
+            let sequence = state.expected;
+            let Some(retained) = state.future.remove(&sequence) else {
+                break;
+            };
+            if !self.advance(
+                receive,
+                sequence,
+                retained.payload,
+                retained.fragment,
+                Some(retained.budgets),
+            )? {
+                break;
+            }
+            drained += 1;
+            if self.handle.extended_statistics_enabled() {
+                self.handle
+                    .stats
+                    .ordered_reorder_drained
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(drained)
+    }
+
+    /// Advance exactly one expected sequence. A direct packet can be retried by
+    /// the sender until ACK. A buffered packet was already ACKed and must retain
+    /// its budget if assembly or event admission needs to retry.
+    fn advance(
+        &self,
+        receive: &mut OrderedReceiveGuard<'a>,
+        sequence: u16,
+        payload: Bytes,
+        fragment: Option<IncomingFragment>,
+        budgets: Option<Vec<ReorderBudgetToken>>,
+    ) -> Result<bool> {
+        let buffered = budgets.is_some();
+        let (payload, budgets) = if let Some(fragment) = fragment {
+            let mut incoming = self.peer.receive.incoming_fragments.lock();
+            let budget = match budgets {
+                Some(mut tokens) => tokens.pop().expect("retained fragment owns a reservation"),
+                None => {
+                    let Some(token) = incoming.reserve_part(
+                        self.channel_id,
+                        fragment,
+                        payload.len(),
+                        &self.handle.reorder_budget,
+                        &self.peer.receive.reorder_usage,
+                    ) else {
+                        self.reject_budget();
+                        return Ok(false);
+                    };
+                    token
+                }
+            };
+            let present = buffered_fragment_parts(receive, self.channel_id, fragment);
+            let inserted = incoming.insert(self.channel_id, fragment, payload, budget, &present);
+            drop(incoming);
+            match inserted {
+                Ok(None) => {
+                    let state = receive.entry(self.channel_id).or_default();
+                    return Ok(self.with_open(|| {
+                        state.commit(sequence);
+                        if !buffered {
+                            queue_ack(self.peer, self.channel_id, sequence);
+                        }
+                    }));
+                }
+                Ok(Some((assembled, reservations))) => (assembled, Some(reservations)),
+                Err(error) => {
+                    let invalid = matches!(error, FragmentInsertError::Invalid(..));
+                    if buffered {
+                        let (FragmentInsertError::Invalid(payload, token)
+                        | FragmentInsertError::Limit(payload, token)
+                        | FragmentInsertError::Budget(payload, token)) = error;
+                        receive.entry(self.channel_id).or_default().future.insert(
+                            sequence,
+                            RetainedOrderedMessage {
+                                payload,
+                                fragment: Some(fragment),
+                                budgets: vec![token],
+                            },
+                        );
+                    }
+                    if invalid {
+                        return Err(TransportError::InvalidFragment(self.peer.id));
+                    }
+                    return Ok(false);
+                }
+            }
+        } else {
+            (payload, budgets)
+        };
+
+        // A completed assembly cannot be reconstructed from a retry of its
+        // final part alone. Keep the joined bytes and all part charges together.
+        let retry = budgets.map(|budgets| RetainedOrderedMessage {
+            payload: payload.clone(),
+            fragment: None,
+            budgets,
+        });
+        let event = ServerEvent::Message {
+            peer: self.peer.id,
+            session: PeerSession {
+                peer: self.peer.id,
+                state: self.peer.clone(),
+            },
+            channel: self.channel_id / 4,
+            delivery: DeliveryMethod::ReliableOrdered,
+            payload,
+        };
+        let consumed = receive.route_realtime(self.handle, &event, self.peer);
+        if self.peer.read_gate.is_closed() || !self.is_current() {
+            return Ok(false);
+        }
+        let state = receive.entry(self.channel_id).or_default();
+        let result = self.deliver(state, sequence, event, consumed);
+        if !matches!(result, Ok(true)) {
+            if let Some(retained) = retry {
+                if buffered {
+                    self.with_open(|| {
+                        state.future.insert(sequence, retained);
+                    });
+                } else {
+                    self.retain_and_ack(state, sequence, retained);
+                    // A closed ordered route must not evict a live session or
+                    // discard a just-completed, now retained assembly.
+                    if matches!(result, Err(TransportError::EventChannelClosed)) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn deliver(
+        &self,
+        state: &mut OrderedReceiveState,
+        sequence: u16,
+        event: ServerEvent,
+        realtime_consumed: bool,
+    ) -> Result<bool> {
+        let admission = self.handle.ordered_admission.read().clone();
+        if let Some(queues) = admission {
+            if self.peer.read_gate.is_closed() || !self.is_current() {
+                return Ok(false);
+            }
+            if realtime_consumed {
+                return Ok(self.commit(state, sequence, || {}));
+            }
+            let ServerEvent::Message { channel, .. } = &event else {
+                return Ok(false);
+            };
+            let Some(lease) = queues.budget.reserve(self.peer, *channel) else {
+                return Ok(false);
+            };
+            let sender = if *channel == queues.budget.limits.critical_channel {
+                &queues.critical
+            } else {
+                &queues.regular
+            };
+            let permit = match sender.try_reserve() {
+                Ok(permit) => permit,
+                Err(mpsc::error::TrySendError::Full(())) => return Ok(false),
+                Err(mpsc::error::TrySendError::Closed(())) => {
+                    return Err(TransportError::EventChannelClosed);
+                }
+            };
+            return Ok(self.commit(state, sequence, || {
+                permit.send(OrderedEvent {
+                    event,
+                    admission: Some(lease),
+                });
+            }));
+        }
+
+        let permit = match self.tx.try_reserve() {
+            Ok(permit) => Some(permit),
+            Err(mpsc::error::TrySendError::Full(())) => {
+                #[cfg(test)]
+                self.handle
+                    .hooks
+                    .event_full_count
+                    .fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                return Err(TransportError::EventChannelClosed);
+            }
+        };
+        if permit.is_none() && !realtime_consumed {
+            return Ok(false);
+        }
+        Ok(self.commit(state, sequence, || {
+            if let Some(permit) = permit.filter(|_| !realtime_consumed) {
+                permit.send(event);
+            }
+        }))
+    }
+
+    fn commit(
+        &self,
+        state: &mut OrderedReceiveState,
+        sequence: u16,
+        publish: impl FnOnce(),
+    ) -> bool {
+        #[cfg(test)]
+        self.peer.read_gate.wait_before_ordered_commit();
+        self.with_open(|| {
+            state.commit(sequence);
+            queue_ack(self.peer, self.channel_id, sequence);
+            publish();
+        })
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn deliver_ordered_event(
     handle: &TransportHandle,
     tx: &mpsc::Sender<ServerEvent>,
@@ -2635,348 +2701,48 @@ fn deliver_ordered_event(
     state: &mut OrderedReceiveState,
     event: ServerEvent,
 ) -> Result<bool> {
-    let realtime_consumed = handle.route_realtime(&event, peer);
-    deliver_ordered_event_with_realtime(
+    assert_eq!(peer_id, peer.id);
+    let consumed = handle.route_realtime(&event, peer);
+    OrderedChannel {
         handle,
         tx,
-        peer_id,
         peer,
         channel_id,
-        sequence,
-        state,
-        event,
-        realtime_consumed,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn deliver_ordered_event_with_realtime(
-    handle: &TransportHandle,
-    tx: &mpsc::Sender<ServerEvent>,
-    peer_id: PeerId,
-    peer: &Arc<PeerState>,
-    channel_id: u8,
-    sequence: u16,
-    state: &mut OrderedReceiveState,
-    event: ServerEvent,
-    realtime_consumed: bool,
-) -> Result<bool> {
-    let admission = handle.ordered_admission.read().clone();
-    if let Some(queues) = admission {
-        if peer.read_gate.is_closed() || !handle.is_current_peer_state(peer_id, peer) {
-            return Ok(false);
-        }
-        if realtime_consumed {
-            #[cfg(test)]
-            peer.read_gate.wait_before_ordered_commit();
-            return Ok(peer
-                .read_gate
-                .with_open(
-                    || handle.is_current_peer_state(peer_id, peer),
-                    || {
-                        state.commit(sequence);
-                        queue_ack(peer, channel_id, sequence);
-                    },
-                )
-                .is_some());
-        }
-        let channel = match &event {
-            ServerEvent::Message { channel, .. } => *channel,
-            _ => return Ok(false),
-        };
-        let Some(lease) = queues.budget.reserve(peer, channel) else {
-            return Ok(false);
-        };
-        let sender = if channel == queues.budget.limits.critical_channel {
-            &queues.critical
-        } else {
-            &queues.regular
-        };
-        let permit = match sender.try_reserve() {
-            Ok(permit) => permit,
-            Err(mpsc::error::TrySendError::Full(())) => return Ok(false),
-            Err(mpsc::error::TrySendError::Closed(())) => {
-                return Err(TransportError::EventChannelClosed);
-            }
-        };
-        #[cfg(test)]
-        peer.read_gate.wait_before_ordered_commit();
-        return Ok(peer
-            .read_gate
-            .with_open(
-                || handle.is_current_peer_state(peer_id, peer),
-                || {
-                    state.commit(sequence);
-                    queue_ack(peer, channel_id, sequence);
-                    permit.send(OrderedEvent {
-                        event,
-                        admission: Some(lease),
-                    });
-                },
-            )
-            .is_some());
     }
-    let permit = match tx.try_reserve() {
-        Ok(permit) => Some(permit),
-        Err(mpsc::error::TrySendError::Full(())) => {
-            #[cfg(test)]
-            handle
-                .hooks
-                .event_full_count
-                .fetch_add(1, Ordering::Relaxed);
-            None
-        }
-        Err(mpsc::error::TrySendError::Closed(())) => {
-            return Err(TransportError::EventChannelClosed);
-        }
-    };
-    if peer.read_gate.is_closed() || !handle.is_current_peer_state(peer_id, peer) {
-        return Ok(false);
-    }
-    if permit.is_none() && !realtime_consumed {
-        // Full queue and no realtime owner: leave cursor and ACK bitmap unchanged.
-        return Ok(false);
-    }
-    #[cfg(test)]
-    peer.read_gate.wait_before_ordered_commit();
-    Ok(peer
-        .read_gate
-        .with_open(
-            || handle.is_current_peer_state(peer_id, peer),
-            || {
-                state.commit(sequence);
-                queue_ack(peer, channel_id, sequence);
-                if let Some(permit) = permit.filter(|_| !realtime_consumed) {
-                    permit.send(event);
-                }
-            },
-        )
-        .is_some())
-}
-
-fn ordered_event_with_payload(
-    peer_id: PeerId,
-    peer: &Arc<PeerState>,
-    channel_id: u8,
-    payload: Bytes,
-) -> ServerEvent {
-    ServerEvent::Message {
-        peer: peer_id,
-        session: PeerSession {
-            peer: peer_id,
-            state: peer.clone(),
-        },
-        channel: channel_id / 4,
-        delivery: DeliveryMethod::ReliableOrdered,
-        payload,
-    }
-}
-
-fn drain_ordered_state<'a>(
-    handle: &TransportHandle,
-    tx: &mpsc::Sender<ServerEvent>,
-    peer_id: PeerId,
-    peer: &'a Arc<PeerState>,
-    channel_id: u8,
-    receive: &mut OrderedReceiveGuard<'a>,
-    max_messages: usize,
-) -> Result<usize> {
-    let mut drained = 0;
-    while drained < max_messages {
-        let (sequence, retained) = {
-            let state = receive.entry(channel_id).or_default();
-            let sequence = state.expected;
-            let Some(retained) = state.future.remove(&sequence) else {
-                break;
-            };
-            (sequence, retained)
-        };
-        let (payload, budgets) = if let Some(fragment) = retained.fragment {
-            let Some(budget) = retained._budgets.into_iter().next() else {
-                break;
-            };
-            let buffered_parts = buffered_fragment_parts(receive, channel_id, fragment);
-            match peer.receive.incoming_fragments.lock().insert(
-                channel_id,
-                fragment,
-                retained.payload,
-                budget,
-                &buffered_parts,
-            ) {
-                Ok(None) => {
-                    let state = receive.entry(channel_id).or_default();
-                    if peer
-                        .read_gate
-                        .with_open(
-                            || handle.is_current_peer_state(peer_id, peer),
-                            || state.commit(sequence),
-                        )
-                        .is_none()
-                    {
-                        break;
-                    }
-                    drained += 1;
-                    if handle.extended_statistics_enabled() {
-                        handle
-                            .stats
-                            .ordered_reorder_drained
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    continue;
-                }
-                Ok(Some(assembled)) => assembled,
-                Err(FragmentInsertError::Limit(payload, budget)) => {
-                    receive.entry(channel_id).or_default().future.insert(
-                        sequence,
-                        RetainedOrderedMessage {
-                            payload,
-                            fragment: Some(fragment),
-                            _budgets: vec![budget],
-                        },
-                    );
-                    // Preserve the expected fragment until capacity is released; a later
-                    // dispatch pass can retry it without treating resource pressure as bad
-                    // protocol data.
-                    break;
-                }
-                Err(FragmentInsertError::Invalid(payload, budget)) => {
-                    receive.entry(channel_id).or_default().future.insert(
-                        sequence,
-                        RetainedOrderedMessage {
-                            payload,
-                            fragment: Some(fragment),
-                            _budgets: vec![budget],
-                        },
-                    );
-                    return Err(TransportError::InvalidFragment(peer_id));
-                }
-                Err(FragmentInsertError::Budget(payload, budget)) => {
-                    receive.entry(channel_id).or_default().future.insert(
-                        sequence,
-                        RetainedOrderedMessage {
-                            payload,
-                            fragment: Some(fragment),
-                            _budgets: vec![budget],
-                        },
-                    );
-                    break;
-                }
-            }
-        } else {
-            (retained.payload, retained._budgets)
-        };
-        let event = ordered_event_with_payload(peer_id, peer, channel_id, payload.clone());
-        let realtime_consumed = receive.route_realtime(handle, &event, peer);
-        if peer.read_gate.is_closed() || !handle.is_current_peer_state(peer_id, peer) {
-            break;
-        }
-        let state = receive.entry(channel_id).or_default();
-        let delivery = deliver_ordered_event_with_realtime(
-            handle,
-            tx,
-            peer_id,
-            peer,
-            channel_id,
-            sequence,
-            state,
-            event,
-            realtime_consumed,
-        );
-        let delivered = match delivery {
-            Ok(delivered) => delivered,
-            Err(TransportError::EventChannelClosed) => {
-                if !peer.read_gate.is_closed() && handle.is_current_peer_state(peer_id, peer) {
-                    receive.entry(channel_id).or_default().future.insert(
-                        sequence,
-                        RetainedOrderedMessage {
-                            payload,
-                            fragment: None,
-                            _budgets: budgets,
-                        },
-                    );
-                    peer.mark_ordered_reorder_active();
-                }
-                return Err(TransportError::EventChannelClosed);
-            }
-            Err(err) => return Err(err),
-        };
-        if !delivered {
-            if !peer.read_gate.is_closed() && handle.is_current_peer_state(peer_id, peer) {
-                state.future.insert(
-                    sequence,
-                    RetainedOrderedMessage {
-                        payload,
-                        fragment: None,
-                        _budgets: budgets,
-                    },
-                );
-            }
-            break;
-        }
-        drop(budgets);
-        drained += 1;
-        if handle.extended_statistics_enabled() {
-            handle
-                .stats
-                .ordered_reorder_drained
-                .fetch_add(1, Ordering::Relaxed);
-        }
-    }
-    Ok(drained)
+    .deliver(state, sequence, event, consumed)
 }
 
 fn drain_ordered_peer(
     handle: &TransportHandle,
     tx: &mpsc::Sender<ServerEvent>,
-    peer_id: PeerId,
     peer: &Arc<PeerState>,
     max_messages: usize,
 ) -> Result<usize> {
-    if peer
-        .read_gate
-        .ordered_callback_active
-        .load(Ordering::Acquire)
-        || !peer.receive.ordered_reorder_active.load(Ordering::Acquire)
-        || !handle.is_current_peer_state(peer_id, peer)
-    {
+    if !peer.receive.ordered_reorder_active.load(Ordering::Acquire) {
         return Ok(0);
     }
-    let mut receive = OrderedReceiveGuard::lock(peer);
-    if peer
-        .read_gate
-        .ordered_callback_active
-        .load(Ordering::Acquire)
-        || peer.read_gate.is_closed()
-    {
+    let Some(mut receive) = OrderedReceiveGuard::for_current(handle, peer) else {
         return Ok(0);
-    }
-    let mut remaining = max_messages;
+    };
     let mut drained = 0;
     let channels = receive.keys().copied().collect::<Vec<_>>();
     for channel_id in channels {
-        if remaining == 0 {
+        if drained == max_messages {
             break;
         }
-        let count = match drain_ordered_state(
+        let channel = OrderedChannel {
             handle,
             tx,
-            peer_id,
             peer,
             channel_id,
-            &mut receive,
-            remaining,
-        ) {
-            Ok(count) => count,
+        };
+        match channel.drain(&mut receive, max_messages - drained) {
+            Ok(count) => drained += count,
             Err(TransportError::EventChannelClosed) => continue,
             Err(err) => return Err(err),
         };
-        drained += count;
-        remaining -= count;
     }
-    let has_buffered = receive.values().any(|state| !state.future.is_empty());
-    peer.receive
-        .ordered_reorder_active
-        .store(has_buffered, Ordering::Release);
+    receive.refresh_active();
     Ok(drained)
 }
 
@@ -3940,7 +3706,6 @@ async fn reliable_dispatch_loop(handle: TransportHandle, tx: mpsc::Sender<Server
                 match drain_ordered_peer(
                     &handle,
                     &tx,
-                    peer_id,
                     peer_state,
                     MAX_ORDERED_DRAIN_PER_PEER_PER_PASS,
                 ) {

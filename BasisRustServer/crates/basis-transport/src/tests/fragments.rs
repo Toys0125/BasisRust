@@ -27,7 +27,7 @@ async fn invalid_fragment_retires_session_and_publishes_cleanup_event() {
                 RetainedOrderedMessage {
                     payload: Bytes::from_static(b"retained"),
                     fragment: None,
-                    _budgets: vec![handle
+                    budgets: vec![handle
                         .reorder_budget
                         .try_reserve(&peer.receive.reorder_usage, 8)
                         .unwrap()],
@@ -275,6 +275,82 @@ async fn reliable_ordered_fragments_reassemble_after_udp_reordering_and_retry_fu
     handle.shutdown();
 }
 
+#[tokio::test]
+async fn completed_ordered_fragment_survives_backpressure_at_either_receive_edge() {
+    for final_part_buffered in [false, true] {
+        for closed in [false, true] {
+            let (handle, _) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
+            handle.shutdown();
+            let peer = test_peer_state(0);
+            handle.peers.insert(peer.id, peer.clone());
+            let channel_id =
+                DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableOrdered);
+            let (tx, mut rx) = mpsc::channel(1);
+            if closed {
+                rx.close();
+            } else {
+                tx.try_send(ServerEvent::PeerConnected(peer.id)).unwrap();
+            }
+            let channel = OrderedChannel {
+                handle: &handle,
+                tx: &tx,
+                peer: &peer,
+                channel_id,
+            };
+            let part = |index| {
+                Some(IncomingFragment {
+                    id: 8,
+                    part: index,
+                    total: 2,
+                })
+            };
+            if final_part_buffered {
+                channel.admit(1, b"Y", part(1)).unwrap();
+                let result = channel.admit(0, b"XX", part(0));
+                if closed {
+                    assert!(matches!(result, Err(TransportError::EventChannelClosed)));
+                } else {
+                    result.unwrap();
+                }
+            } else {
+                channel.admit(0, b"XX", part(0)).unwrap();
+                channel.admit(1, b"Y", part(1)).unwrap();
+            }
+            // An ACKed assembly must survive duplicate datagrams without allocating
+            // a second reservation or moving the cursor past its undelivered message.
+            channel.admit(1, b"Y", part(1)).unwrap();
+            assert_eq!(handle.reorder_budget_snapshot().retained_packets, 2);
+            assert!(peer.receive.ordered_reorder_active.load(Ordering::Acquire));
+            assert!(peer.receive.incoming_fragments.lock().assemblies.is_empty());
+            {
+                let receive = peer.receive.remote_ordered_sequence.lock();
+                let state = &receive[&channel_id];
+                assert_eq!(state.expected, 1);
+                assert_eq!(state.future.len(), 1);
+                assert_eq!(&state.future[&1].payload[..], b"XXY");
+                assert!(state.future[&1].fragment.is_none());
+            }
+            assert!(ack_bit(
+                &peer.receive.outgoing_acks.lock()[&channel_id].bits,
+                1
+            ));
+            let (retry, mut events) = mpsc::channel(1);
+            assert_eq!(drain_ordered_peer(&handle, &retry, &peer, 1).unwrap(), 1);
+            assert!(
+                matches!(events.try_recv(), Ok(ServerEvent::Message { payload, .. }) if &payload[..] == b"XXY")
+            );
+            assert_eq!(drain_ordered_peer(&handle, &retry, &peer, 1).unwrap(), 0);
+            assert_eq!(handle.reorder_budget_snapshot().retained_packets, 0);
+            assert!(!peer.receive.ordered_reorder_active.load(Ordering::Acquire));
+            assert_eq!(
+                peer.receive.remote_ordered_sequence.lock()[&channel_id].expected,
+                2
+            );
+            assert!(events.try_recv().is_err());
+        }
+    }
+}
+
 #[test]
 fn fragment_headers_and_variable_mtu_sizes_are_bounded() {
     let channel_id = DeliveryMethod::channel_id(channels::SCENE, DeliveryMethod::ReliableOrdered);
@@ -411,22 +487,18 @@ async fn ordered_fragment_capacity_pressure_is_retryable() {
             )
             .unwrap();
     }
-    let event = || ServerEvent::Message {
-        peer: peer.id,
-        session: PeerSession {
-            peer: peer.id,
-            state: peer.clone(),
-        },
-        channel: channels::CHAT,
-        delivery: DeliveryMethod::ReliableOrdered,
-        payload: Bytes::from_static(b"x"),
+    let ordered = OrderedChannel {
+        handle: &handle,
+        tx: &tx,
+        peer: &peer,
+        channel_id,
     };
     let fragment = Some(IncomingFragment {
         id: 99,
         part: 0,
         total: 2,
     });
-    admit_reliable_ordered(&handle, &tx, peer.id, &peer, channel_id, 0, event, fragment).unwrap();
+    ordered.admit(0, b"x", fragment).unwrap();
     assert_eq!(
         peer.receive.remote_ordered_sequence.lock()[&channel_id].expected,
         0
@@ -448,7 +520,7 @@ async fn ordered_fragment_capacity_pressure_is_retryable() {
             &[],
         )
         .unwrap();
-    admit_reliable_ordered(&handle, &tx, peer.id, &peer, channel_id, 0, event, fragment).unwrap();
+    ordered.admit(0, b"x", fragment).unwrap();
     assert_eq!(
         peer.receive.remote_ordered_sequence.lock()[&channel_id].expected,
         1

@@ -581,7 +581,7 @@ async fn exact_session_disconnect_cannot_remove_a_replacement() {
                 RetainedOrderedMessage {
                     payload: Bytes::from_static(b"retained"),
                     fragment: None,
-                    _budgets: vec![handle
+                    budgets: vec![handle
                         .reorder_budget
                         .try_reserve(&replacement.receive.reorder_usage, 8)
                         .unwrap()],

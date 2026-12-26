@@ -22,16 +22,6 @@ async fn ordered_realtime_handler_can_close_its_session_reentrantly() {
         true
     })));
 
-    let event = ServerEvent::Message {
-        peer: peer.id,
-        session: PeerSession {
-            peer: peer.id,
-            state: peer.clone(),
-        },
-        channel: channels::CHAT,
-        delivery: DeliveryMethod::ReliableOrdered,
-        payload: Bytes::from_static(b"reentrant-close"),
-    };
     let channel_id = DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableOrdered);
     tokio::time::timeout(
         Duration::from_secs(1),
@@ -40,7 +30,13 @@ async fn ordered_realtime_handler_can_close_its_session_reentrantly() {
             let tx = tx.clone();
             let peer = peer.clone();
             move || {
-                admit_reliable_ordered(&handle, &tx, peer.id, &peer, channel_id, 0, || event, None)
+                OrderedChannel {
+                    handle: &handle,
+                    tx: &tx,
+                    peer: &peer,
+                    channel_id,
+                }
+                .admit(0, b"reentrant-close", None)
             }
         }),
     )
@@ -290,7 +286,7 @@ async fn closed_ordered_receiver_preserves_live_session_and_other_routes() {
                 RetainedOrderedMessage {
                     payload: Bytes::from_static(b"retained"),
                     fragment: None,
-                    _budgets: vec![token],
+                    budgets: vec![token],
                 },
             )]),
             ..OrderedReceiveState::default()
@@ -301,7 +297,7 @@ async fn closed_ordered_receiver_preserves_live_session_and_other_routes() {
         .store(true, Ordering::Release);
     drop(ordered_rx);
 
-    drain_ordered_peer(&handle, &tx, peer.id, &peer, 8)
+    drain_ordered_peer(&handle, &tx, &peer, 8)
         .expect("closed ordered receiver is isolated to its route");
     assert!(handle.is_current_peer_state(peer.id, &peer));
     assert!(!peer.read_gate.is_closed());
@@ -808,19 +804,20 @@ async fn future_reorder_uses_reorder_budget_then_drains_after_admission_frees() 
         })
         .unwrap();
     let channel_id = DeliveryMethod::channel_id(channels::CHAT, DeliveryMethod::ReliableOrdered);
-    let event = |sequence: u16| ServerEvent::Message {
-        peer: 0,
-        session: PeerSession {
-            peer: 0,
-            state: peer.clone(),
-        },
-        channel: channels::CHAT,
-        delivery: DeliveryMethod::ReliableOrdered,
-        payload: Bytes::from(sequence.to_le_bytes().to_vec()),
+    let ordered = OrderedChannel {
+        handle: &handle,
+        tx: &tx,
+        peer: &peer,
+        channel_id,
     };
-    admit_reliable_ordered(&handle, &tx, 0, &peer, channel_id, 0, || event(0), None).unwrap();
+    let admit = |sequence: u16| {
+        ordered
+            .admit(sequence, &sequence.to_le_bytes(), None)
+            .unwrap()
+    };
+    admit(0);
     let first = regular.try_recv().unwrap();
-    admit_reliable_ordered(&handle, &tx, 0, &peer, channel_id, 2, || event(2), None).unwrap();
+    admit(2);
     assert_eq!(
         peer.receive.remote_ordered_sequence.lock()[&channel_id]
             .future
@@ -828,7 +825,7 @@ async fn future_reorder_uses_reorder_budget_then_drains_after_admission_frees() 
         1
     );
     drop(first);
-    admit_reliable_ordered(&handle, &tx, 0, &peer, channel_id, 1, || event(1), None).unwrap();
+    admit(1);
     assert_eq!(
         peer.receive.remote_ordered_sequence.lock()[&channel_id]
             .future
@@ -836,7 +833,7 @@ async fn future_reorder_uses_reorder_budget_then_drains_after_admission_frees() 
         1
     );
     drop(regular.try_recv().unwrap());
-    assert_eq!(drain_ordered_peer(&handle, &tx, 0, &peer, 8).unwrap(), 1);
+    assert_eq!(drain_ordered_peer(&handle, &tx, &peer, 8).unwrap(), 1);
     let drained = regular.try_recv().unwrap();
     assert!(
         matches!(drained.event, ServerEvent::Message { payload, .. } if payload.as_ref() == 2u16.to_le_bytes())
