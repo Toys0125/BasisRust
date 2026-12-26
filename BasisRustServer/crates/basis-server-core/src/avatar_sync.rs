@@ -2044,7 +2044,6 @@ impl BytePool {
 
 #[derive(Debug, Clone)]
 pub struct AvatarSyncSystem {
-    memory_reclaim: Arc<parking_lot::RwLock<Option<crate::memory_reclaim::MemoryReclaimEpoch>>>,
     distance_offload: Arc<parking_lot::Mutex<DistanceOffload>>,
     config: Arc<parking_lot::RwLock<AvatarRuntimeConfig>>,
     // Read guards cover admission/state commits and tracking row attachment.
@@ -2079,7 +2078,6 @@ impl AvatarSyncSystem {
         let counters = Arc::new(AvatarSyncCounters::default());
         let diagnostics = AvatarSyncDiagnostics::from_env(Arc::clone(&counters));
         Self {
-            memory_reclaim: Arc::new(parking_lot::RwLock::new(None)),
             distance_offload: Arc::new(parking_lot::Mutex::new(DistanceOffload::default())),
             config: Arc::new(parking_lot::RwLock::new(AvatarRuntimeConfig::new(config))),
             live_players: Arc::new(parking_lot::RwLock::new(PeerIdMap::default())),
@@ -2115,16 +2113,6 @@ impl AvatarSyncSystem {
                     0
                 })
                 .min(MAX_RECEIVER_FLUSH_LANES),
-        }
-    }
-
-    pub fn set_memory_reclaim_epoch(&self, epoch: crate::memory_reclaim::MemoryReclaimEpoch) {
-        *self.memory_reclaim.write() = Some(epoch);
-    }
-
-    pub(crate) fn poll_memory_reclaim(&self) {
-        if let Some(epoch) = self.memory_reclaim.read().as_ref() {
-            epoch.poll_current_thread();
         }
     }
 
@@ -2446,6 +2434,7 @@ impl AvatarSyncSystem {
         &self,
         transport: TransportHandle,
         shutdown: Arc<AtomicBool>,
+        memory_reclaim: Arc<std::sync::OnceLock<crate::memory_reclaim::MemoryReclaimEpoch>>,
         peer_snapshot: F,
     ) -> std::io::Result<thread::JoinHandle<()>>
     where
@@ -2459,7 +2448,7 @@ impl AvatarSyncSystem {
                 set_avatar_thread_priority();
                 let spin_reserve = Duration::from_micros(TICK_SPIN_RESERVE_MICROS);
                 while !shutdown.load(Ordering::Relaxed) {
-                    if let Some(epoch) = system.memory_reclaim.read().as_ref() {
+                    if let Some(epoch) = memory_reclaim.get() {
                         epoch.poll_current_thread();
                     }
                     let started = Instant::now();

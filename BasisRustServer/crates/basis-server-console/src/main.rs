@@ -843,9 +843,7 @@ async fn async_main(
     info!("Server Booting");
     let (server, shutdown_tx) =
         ServerState::start_with_config_path(config.clone(), &base_dir, &config_path).await?;
-    server
-        .avatar_sync
-        .set_memory_reclaim_epoch(memory_reclaim_epoch.clone());
+    server.set_memory_reclaim_epoch(memory_reclaim_epoch.clone())?;
     let health_result = start_health_server(HealthState {
         config: server.config.clone(),
         player_count: Arc::new({

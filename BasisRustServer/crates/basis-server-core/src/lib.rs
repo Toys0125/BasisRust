@@ -382,6 +382,7 @@ pub struct ServerStateInner {
     image_cache: Mutex<image_cache::ImageCache>,
     error_report_hashes: DashMap<String, HashSet<u64>>,
     pub avatar_sync: AvatarSyncSystem,
+    memory_reclaim: Arc<std::sync::OnceLock<memory_reclaim::MemoryReclaimEpoch>>,
     pub p2p_broker: p2p::P2pBroker,
     pub moderation: ModerationLists,
     pub global_state: Arc<RwLock<GlobalState>>,
@@ -519,6 +520,7 @@ impl ServerState {
         let tick_thread = match state.avatar_sync.spawn_tick_loop(
             state.transport.clone(),
             state.shutdown.clone(),
+            state.memory_reclaim.clone(),
             {
                 let peers = state.authenticated_peers.clone();
                 move || peers.iter().map(|entry| *entry.key()).collect()
@@ -689,6 +691,7 @@ impl ServerState {
             image_cache: Mutex::new(image_cache::ImageCache::default()),
             error_report_hashes: DashMap::new(),
             avatar_sync,
+            memory_reclaim: Default::default(),
             p2p_broker,
             moderation,
             global_state: Arc::new(RwLock::new(GlobalState::from(&config))),
@@ -724,6 +727,23 @@ impl ServerState {
         .await
         .unwrap();
         (Self(Arc::new(state)), events)
+    }
+
+    /// Install the process allocator hook once. Each owner thread checks the
+    /// epoch without taking a reader lock in the packet or tick loop.
+    pub fn set_memory_reclaim_epoch(
+        &self,
+        epoch: memory_reclaim::MemoryReclaimEpoch,
+    ) -> Result<()> {
+        self.memory_reclaim
+            .set(epoch)
+            .map_err(|_| anyhow::anyhow!("memory reclaim hook is already installed"))
+    }
+
+    fn poll_memory_reclaim(&self) {
+        if let Some(epoch) = self.memory_reclaim.get() {
+            epoch.poll_current_thread();
+        }
     }
 
     pub fn player_count(&self) -> usize {
@@ -6548,6 +6568,39 @@ pub fn migrate_legacy_resource_dirs(base_dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn server_workers_share_a_single_reclaim_hook() {
+        let (server, _events) = ServerState::manual_ingress(ServerConfig {
+            use_auth: false,
+            ..ServerConfig::default()
+        })
+        .await;
+        let worker = server.clone();
+        worker.poll_memory_reclaim();
+        let calls = Arc::new(AtomicU64::new(0));
+        let epoch = memory_reclaim::MemoryReclaimEpoch::new(Arc::new({
+            let calls = calls.clone();
+            move || {
+                calls.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+        server.set_memory_reclaim_epoch(epoch.clone()).unwrap();
+        assert!(worker
+            .set_memory_reclaim_epoch(memory_reclaim::MemoryReclaimEpoch::new(Arc::new(
+                || panic!("hook replaced")
+            )))
+            .is_err());
+        epoch.request_reclaim();
+        worker.poll_memory_reclaim();
+        server.poll_memory_reclaim();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        std::thread::spawn(move || worker.poll_memory_reclaim())
+            .join()
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        server.shutdown().await.unwrap();
+    }
 
     #[test]
     fn join_batch_framing_rejects_payloads_above_protocol_limit() {

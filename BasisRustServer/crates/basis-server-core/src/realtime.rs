@@ -255,7 +255,7 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
                 .spawn(move || {
                     let mut batch = HashMap::new();
                     while !avatar_state.shutdown.load(Ordering::Relaxed) {
-                        avatar_state.avatar_sync.poll_memory_reclaim();
+                        avatar_state.poll_memory_reclaim();
                         {
                             let mut pending = avatar_input.lock();
                             if pending.is_empty() {
@@ -425,7 +425,7 @@ fn voice_loop(state: &ServerState, inbox: &VoiceInbox, lanes: &[Arc<SendLane>]) 
     }
     let mut report = Instant::now();
     while !state.shutdown.load(Ordering::Relaxed) {
-        state.avatar_sync.poll_memory_reclaim();
+        state.poll_memory_reclaim();
         let started = Instant::now();
         let mut groups = Vec::new();
         let mut deliveries = 0u64;
@@ -599,7 +599,7 @@ fn send_loop(state: &ServerState, transport: &TransportHandle, lane: &SendLane, 
     let mut dispatch_cursor = 0usize;
     let mut buffers_used = false;
     while !state.shutdown.load(Ordering::Relaxed) {
-        state.avatar_sync.poll_memory_reclaim();
+        state.poll_memory_reclaim();
         let batches = {
             let mut pending = lane.pending.lock();
             if pending.is_empty() {
