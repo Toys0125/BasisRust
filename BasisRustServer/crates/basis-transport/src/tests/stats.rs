@@ -164,3 +164,34 @@ fn extended_reliable_counters_do_not_collect_until_enabled() {
     record_pending_reliable(&peer, 1, 1, vec![2], Some(&stats));
     assert_eq!(stats.reliable_window_fills.load(Ordering::Relaxed), 1);
 }
+
+#[tokio::test]
+async fn traffic_and_extended_statistics_toggle_and_reset_independently() {
+    let (handle, _) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
+    handle.shutdown();
+    handle.set_statistics_enabled(true);
+    handle.set_extended_statistics_enabled(true);
+    handle.record_raw_sent(2, || 13);
+    handle
+        .stats
+        .ordered_reorder_buffered
+        .fetch_add(3, Ordering::Relaxed);
+
+    handle.set_statistics_enabled(false);
+    handle.record_raw_sent(5, || {
+        panic!("disabled traffic counters must skip byte accounting")
+    });
+    let snapshot = handle.stats_snapshot();
+    assert_eq!(snapshot.raw_bytes_sent, 0);
+    assert_eq!(snapshot.ordered_reorder_buffered, 3);
+
+    handle.set_statistics_enabled(true);
+    assert_eq!(handle.stats_snapshot().raw_packets_sent, 0);
+    handle.record_raw_received(42);
+    handle.set_extended_statistics_enabled(false);
+    assert_eq!(handle.stats_snapshot().ordered_reorder_buffered, 0);
+    handle.set_extended_statistics_enabled(true);
+    let snapshot = handle.stats_snapshot();
+    assert_eq!(snapshot.raw_bytes_received, 42);
+    assert_eq!(snapshot.ordered_reorder_buffered, 0);
+}

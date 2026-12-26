@@ -33,6 +33,9 @@ use peer::PeerState;
 mod session_gate;
 pub use session_gate::PeerSessionReadLease;
 use session_gate::SessionReadGate;
+mod stats;
+use stats::TransportStats;
+pub use stats::{TransportDepthSnapshot, TransportStatsSnapshot};
 mod pre_auth;
 mod reliable_send;
 #[cfg(test)]
@@ -66,7 +69,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -362,141 +365,6 @@ pub struct LifecycleEventReceivers {
 struct LifecycleEventSenders {
     connections: mpsc::Sender<ServerEvent>,
     disconnects: mpsc::Sender<ServerEvent>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct TransportStatsSnapshot {
-    pub raw_packets_received: u64,
-    pub raw_packets_sent: u64,
-    pub raw_bytes_received: u64,
-    pub raw_bytes_sent: u64,
-    pub raw_send_would_block: u64,
-    /// Non-reliable datagrams discarded after a nonblocking send returned WouldBlock.
-    pub non_reliable_dropped_datagrams: u64,
-    pub reliable_window_fills: u64,
-    pub reliable_retransmits: u64,
-    pub reliable_dispatch_passes: u64,
-    pub reliable_peers_visited: u64,
-    pub reliable_acks_received: u64,
-    pub reliable_acks_released: u64,
-    pub reliable_acks_unknown_channel: u64,
-    pub reliable_window_stalls: u64,
-    pub ordered_reorder_buffered: u64,
-    pub ordered_reorder_drained: u64,
-    pub ordered_reorder_duplicates: u64,
-    pub ordered_reorder_budget_rejections: u64,
-    pub unordered_duplicates: u64,
-}
-
-/// Instantaneous totals over currently connected transport peers. Payload/fragment counts
-/// and datagram counts have different units and may overlap; do not sum them as a backlog.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TransportDepthSnapshot {
-    pub peers: usize,
-    pub reliable_pending: usize,
-    /// None if any peer's outgoing queue is contended during sampling.
-    pub reliable_queued: Option<usize>,
-    /// None if any peer's retained datagram queue is contended during sampling.
-    pub pending_datagrams: Option<usize>,
-}
-
-impl Default for TransportDepthSnapshot {
-    fn default() -> Self {
-        Self {
-            peers: 0,
-            reliable_pending: 0,
-            reliable_queued: Some(0),
-            pending_datagrams: Some(0),
-        }
-    }
-}
-
-#[derive(Debug)]
-struct TransportStats {
-    enabled: AtomicBool,
-    extended_enabled: AtomicBool,
-    raw_packets_received: AtomicU64,
-    raw_packets_sent: AtomicU64,
-    raw_bytes_received: AtomicU64,
-    raw_bytes_sent: AtomicU64,
-    raw_send_would_block: AtomicU64,
-    non_reliable_dropped_datagrams: AtomicU64,
-    /// Reliable messages promoted from the outgoing queue into the send window, and
-    /// retransmissions emitted, so reliable throughput can be verified from the outside.
-    reliable_window_fills: AtomicU64,
-    reliable_retransmits: AtomicU64,
-    reliable_dispatch_passes: AtomicU64,
-    reliable_peers_visited: AtomicU64,
-    /// ACK datagrams that named a channel this peer has in flight, and how many in-flight
-    /// packets those ACKs actually released. A large received-but-zero-released count means
-    /// the two sides disagree about the window encoding; equal counts mean the window is
-    /// healthy and the queue is being fed faster than it drains.
-    reliable_acks_received: AtomicU64,
-    reliable_acks_released: AtomicU64,
-    reliable_acks_unknown_channel: AtomicU64,
-    /// Dispatch passes where a channel had queued payloads but no free window space.
-    reliable_window_stalls: AtomicU64,
-    ordered_reorder_buffered: AtomicU64,
-    ordered_reorder_drained: AtomicU64,
-    ordered_reorder_duplicates: AtomicU64,
-    ordered_reorder_budget_rejections: AtomicU64,
-    unordered_duplicates: AtomicU64,
-}
-
-impl TransportStats {
-    fn new(enabled: bool, extended_enabled: bool) -> Self {
-        Self {
-            enabled: AtomicBool::new(enabled),
-            extended_enabled: AtomicBool::new(extended_enabled),
-            raw_packets_received: AtomicU64::new(0),
-            raw_packets_sent: AtomicU64::new(0),
-            raw_bytes_received: AtomicU64::new(0),
-            raw_bytes_sent: AtomicU64::new(0),
-            raw_send_would_block: AtomicU64::new(0),
-            non_reliable_dropped_datagrams: AtomicU64::new(0),
-            reliable_window_fills: AtomicU64::new(0),
-            reliable_retransmits: AtomicU64::new(0),
-            reliable_dispatch_passes: AtomicU64::new(0),
-            reliable_peers_visited: AtomicU64::new(0),
-            reliable_acks_received: AtomicU64::new(0),
-            reliable_acks_released: AtomicU64::new(0),
-            reliable_acks_unknown_channel: AtomicU64::new(0),
-            reliable_window_stalls: AtomicU64::new(0),
-            ordered_reorder_buffered: AtomicU64::new(0),
-            ordered_reorder_drained: AtomicU64::new(0),
-            ordered_reorder_duplicates: AtomicU64::new(0),
-            ordered_reorder_budget_rejections: AtomicU64::new(0),
-            unordered_duplicates: AtomicU64::new(0),
-        }
-    }
-
-    fn reset(&self) {
-        self.raw_packets_received.store(0, Ordering::Relaxed);
-        self.raw_packets_sent.store(0, Ordering::Relaxed);
-        self.raw_bytes_received.store(0, Ordering::Relaxed);
-        self.raw_bytes_sent.store(0, Ordering::Relaxed);
-        self.raw_send_would_block.store(0, Ordering::Relaxed);
-        self.non_reliable_dropped_datagrams
-            .store(0, Ordering::Relaxed);
-    }
-
-    fn reset_extended(&self) {
-        self.reliable_window_fills.store(0, Ordering::Relaxed);
-        self.reliable_retransmits.store(0, Ordering::Relaxed);
-        self.reliable_dispatch_passes.store(0, Ordering::Relaxed);
-        self.reliable_peers_visited.store(0, Ordering::Relaxed);
-        self.reliable_acks_received.store(0, Ordering::Relaxed);
-        self.reliable_acks_released.store(0, Ordering::Relaxed);
-        self.reliable_acks_unknown_channel
-            .store(0, Ordering::Relaxed);
-        self.reliable_window_stalls.store(0, Ordering::Relaxed);
-        self.ordered_reorder_buffered.store(0, Ordering::Relaxed);
-        self.ordered_reorder_drained.store(0, Ordering::Relaxed);
-        self.ordered_reorder_duplicates.store(0, Ordering::Relaxed);
-        self.ordered_reorder_budget_rejections
-            .store(0, Ordering::Relaxed);
-        self.unordered_duplicates.store(0, Ordering::Relaxed);
-    }
 }
 
 #[derive(Debug, Default)]
@@ -1629,60 +1497,9 @@ impl TransportHandle {
         }
     }
 
-    pub fn pending_reliable_count(&self) -> usize {
-        self.peers.iter().map(|peer| peer.total_pending()).sum()
-    }
-
-    pub fn queued_reliable_count(&self) -> usize {
-        self.peers.iter().map(|peer| peer.total_queued()).sum()
-    }
-
-    /// Copies peer references before sampling queues, without retaining peer-map guards.
-    /// A contended queue makes its aggregate unavailable rather than waiting or reporting
-    /// an incomplete total. Concurrent sends/ACKs can change depths during sampling.
-    pub fn depths_snapshot(&self) -> TransportDepthSnapshot {
-        let peers = self
-            .peers
-            .iter()
-            .map(|peer| Arc::clone(peer.value()))
-            .collect::<Vec<_>>();
-        let mut snapshot = TransportDepthSnapshot {
-            peers: peers.len(),
-            ..TransportDepthSnapshot::default()
-        };
-        for peer in peers {
-            snapshot.reliable_pending += peer.total_pending();
-            snapshot.reliable_queued = snapshot.reliable_queued.and_then(|total| {
-                peer.send
-                    .outgoing_reliable
-                    .try_lock()
-                    .map(|queues| total + queues.values().map(VecDeque::len).sum::<usize>())
-            });
-            snapshot.pending_datagrams = snapshot.pending_datagrams.and_then(|total| {
-                peer.send
-                    .pending_datagrams
-                    .try_lock()
-                    .map(|queue| total + queue.len())
-            });
-        }
-        snapshot
-    }
-
     /// Snapshot process-wide retained Ordered receive data and its fixed limits.
     pub fn reorder_budget_snapshot(&self) -> ReorderBudgetSnapshot {
         self.reorder_budget.snapshot()
-    }
-
-    pub fn set_statistics_enabled(&self, enabled: bool) {
-        let was_enabled = self.stats.enabled.load(Ordering::Relaxed);
-        if enabled && !was_enabled {
-            self.stats.reset();
-        }
-        self.stats.enabled.store(enabled, Ordering::Relaxed);
-    }
-
-    pub fn statistics_enabled(&self) -> bool {
-        self.stats.enabled.load(Ordering::Relaxed)
     }
 
     pub fn set_compact_merge_send(&self, enabled: bool) {
@@ -1691,133 +1508,6 @@ impl TransportHandle {
 
     pub fn compact_merge_send(&self) -> bool {
         self.compact_merge_send.load(Ordering::Relaxed)
-    }
-
-    pub fn set_extended_statistics_enabled(&self, enabled: bool) {
-        let was_enabled = self.stats.extended_enabled.load(Ordering::Relaxed);
-        if enabled && !was_enabled {
-            self.stats.reset_extended();
-        }
-        self.stats
-            .extended_enabled
-            .store(enabled, Ordering::Relaxed);
-    }
-
-    pub fn extended_statistics_enabled(&self) -> bool {
-        self.stats.extended_enabled.load(Ordering::Relaxed)
-    }
-
-    pub fn stats_snapshot(&self) -> TransportStatsSnapshot {
-        let statistics_enabled = self.statistics_enabled();
-        let extended_enabled = self.extended_statistics_enabled();
-        if !statistics_enabled && !extended_enabled {
-            return TransportStatsSnapshot::default();
-        }
-        TransportStatsSnapshot {
-            raw_packets_received: if statistics_enabled {
-                self.stats.raw_packets_received.load(Ordering::Relaxed)
-            } else {
-                0
-            },
-            raw_packets_sent: if statistics_enabled {
-                self.stats.raw_packets_sent.load(Ordering::Relaxed)
-            } else {
-                0
-            },
-            raw_bytes_received: if statistics_enabled {
-                self.stats.raw_bytes_received.load(Ordering::Relaxed)
-            } else {
-                0
-            },
-            raw_bytes_sent: if statistics_enabled {
-                self.stats.raw_bytes_sent.load(Ordering::Relaxed)
-            } else {
-                0
-            },
-            raw_send_would_block: if statistics_enabled {
-                self.stats.raw_send_would_block.load(Ordering::Relaxed)
-            } else {
-                0
-            },
-            non_reliable_dropped_datagrams: if statistics_enabled {
-                self.stats
-                    .non_reliable_dropped_datagrams
-                    .load(Ordering::Relaxed)
-            } else {
-                0
-            },
-            reliable_window_fills: if extended_enabled {
-                self.stats.reliable_window_fills.load(Ordering::Relaxed)
-            } else {
-                0
-            },
-            reliable_retransmits: if extended_enabled {
-                self.stats.reliable_retransmits.load(Ordering::Relaxed)
-            } else {
-                0
-            },
-            reliable_dispatch_passes: if extended_enabled {
-                self.stats.reliable_dispatch_passes.load(Ordering::Relaxed)
-            } else {
-                0
-            },
-            reliable_peers_visited: if extended_enabled {
-                self.stats.reliable_peers_visited.load(Ordering::Relaxed)
-            } else {
-                0
-            },
-            reliable_acks_received: if extended_enabled {
-                self.stats.reliable_acks_received.load(Ordering::Relaxed)
-            } else {
-                0
-            },
-            reliable_acks_released: if extended_enabled {
-                self.stats.reliable_acks_released.load(Ordering::Relaxed)
-            } else {
-                0
-            },
-            reliable_acks_unknown_channel: if extended_enabled {
-                self.stats
-                    .reliable_acks_unknown_channel
-                    .load(Ordering::Relaxed)
-            } else {
-                0
-            },
-            reliable_window_stalls: if extended_enabled {
-                self.stats.reliable_window_stalls.load(Ordering::Relaxed)
-            } else {
-                0
-            },
-            ordered_reorder_buffered: if extended_enabled {
-                self.stats.ordered_reorder_buffered.load(Ordering::Relaxed)
-            } else {
-                0
-            },
-            ordered_reorder_drained: if extended_enabled {
-                self.stats.ordered_reorder_drained.load(Ordering::Relaxed)
-            } else {
-                0
-            },
-            ordered_reorder_duplicates: if extended_enabled {
-                self.stats
-                    .ordered_reorder_duplicates
-                    .load(Ordering::Relaxed)
-            } else {
-                0
-            },
-            ordered_reorder_budget_rejections: if extended_enabled {
-                self.stats
-                    .ordered_reorder_budget_rejections
-                    .load(Ordering::Relaxed)
-            } else {
-                0
-            },
-            unordered_duplicates: if extended_enabled {
-                self.stats.unordered_duplicates.load(Ordering::Relaxed)
-            } else {
-                0
-            },
-        }
     }
 
     #[cfg(test)]
@@ -1862,30 +1552,6 @@ impl TransportHandle {
         let sent = socket.send_to(bytes, addr).await?;
         self.record_raw_sent(1, || sent);
         Ok(())
-    }
-
-    #[inline]
-    fn record_raw_sent(&self, packets: usize, bytes: impl FnOnce() -> usize) {
-        if self.statistics_enabled() {
-            self.stats
-                .raw_packets_sent
-                .fetch_add(packets as u64, Ordering::Relaxed);
-            self.stats
-                .raw_bytes_sent
-                .fetch_add(bytes() as u64, Ordering::Relaxed);
-        }
-    }
-
-    #[inline]
-    fn record_raw_received(&self, len: usize) {
-        if self.statistics_enabled() {
-            self.stats
-                .raw_packets_received
-                .fetch_add(1, Ordering::Relaxed);
-            self.stats
-                .raw_bytes_received
-                .fetch_add(len as u64, Ordering::Relaxed);
-        }
     }
 
     #[cfg(test)]
