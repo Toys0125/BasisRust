@@ -784,6 +784,7 @@ mod wire_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{connected_peer, loopback_config, ready_message, test_server};
 
     #[test]
     fn permission_queries_have_a_bounded_burst_and_refill() {
@@ -823,58 +824,10 @@ mod tests {
         );
     }
 
-    pub(super) async fn test_server(files: bool) -> (ServerState, oneshot::Sender<()>, PathBuf) {
-        let dir =
-            std::env::temp_dir().join(format!("basis-runtime-parity-{}", uuid::Uuid::new_v4()));
-        let config = ServerConfig {
-            has_file_support: files,
-            use_auth: false,
-            use_auth_identity: false,
-            override_auto_discovery_of_ipv: true,
-            ipv4_address: "127.0.0.1".to_string(),
-            set_port: 0,
-            ..ServerConfig::default()
-        };
-        let (state, shutdown) = ServerState::start(config, &dir).await.unwrap();
-        (state, shutdown, dir)
-    }
-
-    pub(super) fn ready_message(uuid: &str) -> ReadyMessage {
-        let metadata = ClientMetaDataMessage {
-            player_uuid: uuid.to_string(),
-            player_display_name: "Original".to_string(),
-            player_platform: "linux".to_string(),
-        };
-        ReadyMessage {
-            player_meta_data_message: metadata.clone(),
-            client_avatar_change_message: basis_protocol::messages::ClientAvatarChangeMessage {
-                load_mode: 0,
-                byte_array: Vec::new(),
-                local_avatar_index: 0,
-                arm_scale: 1.0,
-                leg_scale: 1.0,
-                torso_scale: 1.0,
-            },
-            local_avatar_sync_message: basis_protocol::messages::LocalAvatarSyncMessage::empty_high(
-            ),
-        }
-    }
-
     fn add_peer(state: &ServerState, id: PeerId, uuid: &str) {
-        let ready = ready_message(uuid);
-        let metadata = ready.player_meta_data_message.clone();
-        state.authenticated_peers.insert(
-            id,
-            ConnectedPeer {
-                id,
-                metadata,
-                ready,
-                session: None,
-                identity_verified: false,
-                scene_pending: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                upload_bucket: Arc::new(Mutex::new(crate::upload_budget::Bucket::default())),
-            },
-        );
+        state
+            .authenticated_peers
+            .insert(id, connected_peer(id, ready_message(uuid, "Original")));
     }
 
     async fn request(
@@ -1248,12 +1201,8 @@ mod tests {
         assert!(library.encode_library().is_err());
         let config = ServerConfig {
             has_file_support: true,
-            use_auth: false,
             use_auth_identity: false,
-            override_auto_discovery_of_ipv: true,
-            ipv4_address: "127.0.0.1".into(),
-            set_port: 0,
-            ..ServerConfig::default()
+            ..loopback_config()
         };
         let (state, shutdown) = ServerState::start(config, &dir).await.unwrap();
         assert_eq!(state.admin_runtime.library.read().entries.len(), 3);

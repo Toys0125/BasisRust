@@ -5082,6 +5082,7 @@ fn advertised_interval_byte(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::connect_transport;
     use basis_protocol::avatar::{decode_avatar_bundle, encode_avatar_bundle, AvatarBundleItem};
 
     #[test]
@@ -8858,44 +8859,15 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    async fn connect_avatar_receiver(
-        transport: &TransportHandle,
-        events: &mut tokio::sync::mpsc::Receiver<basis_transport::ServerEvent>,
-    ) -> (tokio::net::UdpSocket, basis_transport::PeerSession) {
-        use basis_protocol::io::NetWriter;
-        use basis_transport::{PacketProperty, ServerEvent};
-        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut request = NetWriter::new();
-        request.put_u8(PacketProperty::ConnectRequest as u8);
-        request.put_i32(basis_protocol::version::LITENETLIB_PROTOCOL_ID);
-        request.put_i64(1);
-        request.put_i32(0);
-        request.put_u8(16);
-        request.put_bytes(&[0; 16]);
-        request.put_bytes(b"test");
-        client
-            .send_to(request.as_slice(), transport.local_addr().unwrap())
-            .await
-            .unwrap();
-        let Some(ServerEvent::ConnectionRequest(request)) =
-            tokio::time::timeout(Duration::from_secs(2), events.recv())
-                .await
-                .unwrap()
-        else {
-            panic!("expected connection request");
-        };
-        (client, transport.accept_session(&request).await.unwrap())
-    }
-
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn partial_flush_counts_accepted_prefix_and_only_successful_observers() {
         let (transport, mut events) = TransportHandle::bind("127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
-        let (_a, first) = connect_avatar_receiver(&transport, &mut events).await;
-        let (_b, failed) = connect_avatar_receiver(&transport, &mut events).await;
-        let (_c, last) = connect_avatar_receiver(&transport, &mut events).await;
+        let (_a, first) = connect_transport(&transport, &mut events).await;
+        let (_b, failed) = connect_transport(&transport, &mut events).await;
+        let (_c, last) = connect_transport(&transport, &mut events).await;
         let sender = transport.dedicated_unreliable_sender().unwrap();
         let batch = |session: &basis_transport::PeerSession, size| {
             (
@@ -8950,7 +8922,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let (_client, session) = connect_avatar_receiver(&transport, &mut events).await;
+        let (_client, session) = connect_transport(&transport, &mut events).await;
         let receiver = session.peer_id();
         let pose = vec![0; 1 + BitQuality::High.payload_len()];
         let mut oversized = pose.clone();

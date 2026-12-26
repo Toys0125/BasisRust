@@ -1546,38 +1546,7 @@ mod tests {
         events: &mut tokio::sync::mpsc::Receiver<ServerEvent>,
         bind: SocketAddr,
     ) -> (UdpSocket, PeerSession) {
-        let socket = UdpSocket::bind(bind).await.unwrap();
-        let mut request = NetWriter::new();
-        request.put_u8(PacketProperty::ConnectRequest as u8);
-        request.put_i32(basis_protocol::version::LITENETLIB_PROTOCOL_ID);
-        request.put_i64(123);
-        request.put_i32(0);
-        request.put_u8(16);
-        request.put_bytes(&[0; 16]);
-        socket
-            .send_to(request.as_slice(), transport.local_addr().unwrap())
-            .await
-            .unwrap();
-        let request = timeout(Duration::from_secs(2), async {
-            loop {
-                if let ServerEvent::ConnectionRequest(request) = events.recv().await.unwrap() {
-                    break request;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        let peer = transport.accept_session(&request).await.unwrap();
-        let mut packet = [0; 1024];
-        timeout(Duration::from_secs(2), socket.recv_from(&mut packet))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            PacketProperty::from_byte(packet[0]),
-            Some(PacketProperty::ConnectAccept)
-        );
-        (socket, peer)
+        crate::test_support::connect_transport_at(transport, events, bind, 123).await
     }
 
     async fn assert_no_signal_queued(transport: &TransportHandle, peer: &PeerSession) {

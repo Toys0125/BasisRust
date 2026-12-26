@@ -830,46 +830,14 @@ fn set_voice_thread_priority() -> VoiceThreadPriority {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use basis_transport::PacketProperty;
-    use tokio::net::UdpSocket;
-
-    async fn session() -> (TransportHandle, PeerId, PeerSession) {
-        let (transport, mut events) = TransportHandle::bind("127.0.0.1:0".parse().unwrap())
-            .await
-            .unwrap();
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut writer = NetWriter::new();
-        writer.put_u8(PacketProperty::ConnectRequest as u8);
-        writer.put_i32(basis_protocol::version::LITENETLIB_PROTOCOL_ID);
-        writer.put_i64(1);
-        writer.put_i32(0);
-        writer.put_u8(16);
-        writer.put_bytes(&[0; 16]);
-        writer.put_bytes(b"test");
-        socket
-            .send_to(writer.as_slice(), transport.local_addr().unwrap())
-            .await
-            .unwrap();
-        let ServerEvent::ConnectionRequest(request) =
-            tokio::time::timeout(Duration::from_secs(2), events.recv())
-                .await
-                .unwrap()
-                .unwrap()
-        else {
-            panic!("expected request")
-        };
-        let peer = transport.accept(&request).await.unwrap();
-        let session = transport.peer_session(peer).unwrap();
-        transport.shutdown();
-        (transport, peer, session)
-    }
+    use crate::test_support::{detached_session, peer_with_session};
 
     #[tokio::test]
     async fn uploads_are_charged_before_realtime_coalescing_and_reset_with_connection() {
-        let (_, peer, session) = session().await;
+        let session = detached_session().await;
+        let peer = session.peer_id();
         let peers = DashMap::new();
-        let mut connected = crate::tests::test_connected_peer(peer);
-        connected.session = Some(session.clone());
+        let connected = peer_with_session(&session);
         let old_bucket = connected.upload_bucket.clone();
         peers.insert(peer, connected);
         let budget = upload_budget::UploadBudget::new(100);
@@ -891,10 +859,10 @@ mod tests {
         assert_eq!(budget.snapshot().accepted_bytes, 200);
         assert_eq!(budget.snapshot().rejected_messages, 8);
         // A replacement ConnectedPeer owns a fresh bucket, even for a reused ID.
-        let (_, replacement_peer, replacement_session) = self::session().await;
+        let replacement_session = detached_session().await;
+        let replacement_peer = replacement_session.peer_id();
         assert_eq!(replacement_peer, peer);
-        let mut replacement = crate::tests::test_connected_peer(peer);
-        replacement.session = Some(replacement_session.clone());
+        let replacement = peer_with_session(&replacement_session);
         assert!(!Arc::ptr_eq(&old_bucket, &replacement.upload_bucket));
         peers.insert(peer, replacement);
         assert!(!admit_upload(
@@ -930,7 +898,8 @@ mod tests {
 
     #[tokio::test]
     async fn voice_admission_is_bounded_and_preserves_recent_frame_order() {
-        let (_, peer, session) = session().await;
+        let session = detached_session().await;
+        let peer = session.peer_id();
         let inbox = VoiceInbox::default();
         let now = Instant::now();
         for sequence in 0..=255 {
@@ -952,7 +921,8 @@ mod tests {
 
     #[tokio::test]
     async fn expired_voice_is_removed_instead_of_replayed() {
-        let (_, peer, session) = session().await;
+        let session = detached_session().await;
+        let peer = session.peer_id();
         let inbox = VoiceInbox::default();
         let now = Instant::now();
         inbox.push(
@@ -971,8 +941,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_connection_clears_old_sender_frames() {
-        let (_, peer, old) = session().await;
-        let (_, new_peer, new) = session().await;
+        let old = detached_session().await;
+        let peer = old.peer_id();
+        let new = detached_session().await;
+        let new_peer = new.peer_id();
         assert_eq!(peer, new_peer);
         let inbox = VoiceInbox::default();
         let now = Instant::now();
@@ -985,7 +957,7 @@ mod tests {
 
     #[tokio::test]
     async fn avatar_coalescing_retains_baseline_before_latest_delta() {
-        let (_, _, session) = session().await;
+        let session = detached_session().await;
         let now = Instant::now();
         let mut pending = AvatarPending::default();
         pending.push(input(&session, channels::PLAYER_AVATAR_HIGH, 1, now));
@@ -999,8 +971,8 @@ mod tests {
 
     #[tokio::test]
     async fn avatar_pending_counts_replacements_and_rejects_old_session_inputs() {
-        let (_, _, old_session) = session().await;
-        let (_, _, new_session) = session().await;
+        let old_session = detached_session().await;
+        let new_session = detached_session().await;
         let now = Instant::now();
         let mut pending = AvatarPending::default();
 
@@ -1034,7 +1006,7 @@ mod tests {
 
     #[tokio::test]
     async fn avatar_pending_preserves_admission_order_when_receive_times_tie() {
-        let (_, _, session) = session().await;
+        let session = detached_session().await;
         let now = Instant::now();
         let mut pending = AvatarPending::default();
         pending.push(input(&session, channels::PLAYER_AVATAR_LOW, 7, now));
@@ -1053,7 +1025,8 @@ mod tests {
 
     #[tokio::test]
     async fn keyframe_control_requests_bypass_avatar_coalescing() {
-        let (_transport, peer, session) = session().await;
+        let session = detached_session().await;
+        let peer = session.peer_id();
         assert!(!is_avatar_input(&ServerEvent::Message {
             peer,
             session,

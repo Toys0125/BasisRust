@@ -676,7 +676,6 @@ mod tests {
     use basis_protocol::{
         io::NetWriter,
         messages::{BasisSerialize, RemoteSceneDataMessage, ServerSceneDataMessage},
-        version::LITENETLIB_PROTOCOL_ID,
     };
     use basis_transport::{PacketProperty, ServerEvent};
     use tokio::{net::UdpSocket, time::timeout};
@@ -686,39 +685,21 @@ mod tests {
         events: &mut mpsc::Receiver<ServerEvent>,
         stamp: i64,
     ) -> (PeerSession, UdpSocket) {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        socket
-            .connect(transport.local_addr().unwrap())
-            .await
-            .unwrap();
-        let mut writer = NetWriter::new();
-        writer.put_u8(PacketProperty::ConnectRequest as u8);
-        writer.put_i32(LITENETLIB_PROTOCOL_ID);
-        writer.put_i64(stamp);
-        writer.put_i32(0);
-        writer.put_u8(16);
-        writer.put_bytes(&[0; 16]);
-        socket.send(writer.as_slice()).await.unwrap();
-        let request = loop {
-            if let ServerEvent::ConnectionRequest(request) =
-                timeout(Duration::from_secs(2), events.recv())
-                    .await
-                    .unwrap()
-                    .unwrap()
-            {
-                break request;
-            }
-        };
-        let session = transport.accept_session(&request).await.unwrap();
-        let mut accept = [0; 64];
-        socket.recv(&mut accept).await.unwrap();
+        let (socket, session) = crate::test_support::connect_transport_at(
+            transport,
+            events,
+            crate::test_support::LOOPBACK,
+            stamp,
+        )
+        .await;
         (session, socket)
     }
 
     fn admit(peers: &DashMap<PeerId, ConnectedPeer>, session: &PeerSession) {
-        let mut peer = crate::tests::test_connected_peer(session.peer_id());
-        peer.session = Some(session.clone());
-        peers.insert(session.peer_id(), peer);
+        peers.insert(
+            session.peer_id(),
+            crate::test_support::peer_with_session(session),
+        );
     }
 
     // Independent readers pin both transport formats rather than treating a

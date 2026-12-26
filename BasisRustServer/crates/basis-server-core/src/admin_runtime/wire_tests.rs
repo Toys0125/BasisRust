@@ -1,272 +1,13 @@
 //! Loopback checks exercise the dispatcher and actual outbound client packets.
 use super::*;
-use basis_transport::{OutboundSeal, PacketProperty};
+use crate::test_support::{
+    admin_mode, client_did, loopback_config, session_for_uuid, test_server, unpack, Client,
+};
+use basis_transport::PacketProperty;
 use ed25519_dalek::{Signer, SigningKey};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tokio::net::UdpSocket;
-use x25519_dalek::{PublicKey, StaticSecret};
 
 mod week_sim;
-
-struct Client {
-    socket: UdpSocket,
-    pending: Vec<(u8, Vec<u8>)>,
-    received: HashSet<(u8, u16)>,
-    sequences: HashMap<u8, u16>,
-    fragments: HashMap<(u8, u16), Vec<Option<Vec<u8>>>>,
-    uuid: String,
-    secret: StaticSecret,
-    public: [u8; 32],
-    payload_hash: [u8; 32],
-    outbound: Option<OutboundSeal>,
-}
-
-impl Client {
-    async fn connect(state: &ServerState, uuid: &str) -> Self {
-        let mut client = Self::connect_pending(state, uuid).await;
-        client
-            .receive(|channel, _| channel == channels::META_DATA)
-            .await;
-        client
-    }
-
-    async fn connect_pending(state: &ServerState, uuid: &str) -> Self {
-        Self::connect_pending_with_auth(state, uuid, &[]).await
-    }
-
-    async fn connect_pending_with_auth(state: &ServerState, uuid: &str, auth: &[u8]) -> Self {
-        Self::connect_pending_with_contract(state, uuid, auth, SERVER_VERSION, None).await
-    }
-
-    async fn connect_pending_with_contract(
-        state: &ServerState,
-        uuid: &str,
-        auth: &[u8],
-        version: u16,
-        application: Option<(&str, &str)>,
-    ) -> Self {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        socket
-            .connect(state.transport.local_addr().unwrap())
-            .await
-            .unwrap();
-        let mut writer = NetWriter::new();
-        writer.put_u8(PacketProperty::ConnectRequest as u8);
-        writer.put_i32(basis_protocol::version::LITENETLIB_PROTOCOL_ID);
-        writer.put_i64(1);
-        writer.put_i32(0);
-        writer.put_u8(16);
-        writer.put_bytes(&[0; 16]);
-        writer.put_u16(version);
-        let config = state.config.read().clone();
-        let (company, product) =
-            application.unwrap_or((&config.company_name, &config.product_name));
-        NetworkApplication::write(&mut writer, company, product).unwrap();
-        BytesMessage {
-            data: auth.to_vec(),
-        }
-        .serialize(&mut writer)
-        .unwrap();
-        let payload_start = writer.len();
-        let secret = StaticSecret::random();
-        let public = PublicKey::from(&secret).to_bytes();
-        BytesMessage {
-            data: public.to_vec(),
-        }
-        .serialize(&mut writer)
-        .unwrap();
-        super::tests::ready_message(uuid)
-            .serialize(&mut writer)
-            .unwrap();
-        let payload_hash =
-            basis_protocol::login::connection_payload_hash(&writer.as_slice()[payload_start..]);
-        socket.send(writer.as_slice()).await.unwrap();
-        Self {
-            socket,
-            uuid: uuid.to_string(),
-            secret,
-            public,
-            payload_hash,
-            outbound: None,
-            pending: Vec::new(),
-            received: HashSet::new(),
-            sequences: HashMap::new(),
-            fragments: HashMap::new(),
-        }
-    }
-
-    async fn answer_identity(&mut self, key: &SigningKey) -> Vec<u8> {
-        let challenge = self.receive_identity_challenge().await;
-        let signature = key.sign(&challenge);
-        self.send_identity_response(signature.to_bytes().to_vec())
-            .await;
-        challenge
-    }
-
-    async fn receive_identity_challenge(&mut self) -> Vec<u8> {
-        let payload = self
-            .receive(|channel, _| channel == channels::AUTH_IDENTITY)
-            .await;
-        let mut reader = NetReader::new(&payload);
-        let nonce = BytesMessage::deserialize(&mut reader).unwrap().data;
-        let server_key = BytesMessage::deserialize(&mut reader).unwrap().data;
-        let server_uuid =
-            String::from_utf8(BytesMessage::deserialize(&mut reader).unwrap().data).unwrap();
-        let server_public: [u8; 32] = server_key.try_into().unwrap();
-        let shared = self.secret.diffie_hellman(&PublicKey::from(server_public));
-        let mut salt = [0u8; 64];
-        salt[..32].copy_from_slice(&self.public);
-        salt[32..].copy_from_slice(&server_public);
-        let mut key = [0u8; 32];
-        Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes())
-            .expand(b"basis-server-link-v1-c2s", &mut key)
-            .unwrap();
-        self.outbound = Some(OutboundSeal::new(&key));
-        basis_protocol::login::did_login_transcript(
-            &self.uuid,
-            &server_uuid,
-            &nonce,
-            &self.public,
-            &server_public,
-            &self.payload_hash,
-        )
-        .unwrap()
-    }
-
-    async fn send_identity_response(&mut self, signature: Vec<u8>) {
-        let mut response = NetWriter::new();
-        BytesMessage { data: signature }
-            .serialize(&mut response)
-            .unwrap();
-        BytesMessage {
-            data: b"N/A".to_vec(),
-        }
-        .serialize(&mut response)
-        .unwrap();
-        self.send(channels::AUTH_IDENTITY, response.as_slice(), true)
-            .await;
-    }
-
-    async fn send_raw_identity(&mut self, payload: &[u8]) {
-        self.send(channels::AUTH_IDENTITY, payload, true).await;
-    }
-
-    async fn receive_disconnect(&mut self) -> Vec<u8> {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let mut packet = vec![0; 65535];
-                let length = self.socket.recv(&mut packet).await.unwrap();
-                packet.truncate(length);
-                if PacketProperty::from_byte(packet[0]) == Some(PacketProperty::Disconnect) {
-                    return packet;
-                }
-            }
-        })
-        .await
-        .expect("server did not disconnect rejected identity")
-    }
-
-    async fn disconnect(&mut self) {
-        let mut writer = NetWriter::new();
-        writer.put_u8(PacketProperty::Disconnect as u8);
-        writer.put_i64(1); // connect_time from connect_pending_with_contract
-        self.send_datagram(writer.as_slice()).await;
-    }
-
-    async fn send_datagram(&mut self, packet: &[u8]) {
-        let sealed = self
-            .outbound
-            .as_mut()
-            .map(|seal| seal.seal_datagram(packet).unwrap());
-        self.socket
-            .send(sealed.as_deref().unwrap_or(packet))
-            .await
-            .unwrap();
-    }
-
-    async fn send(&mut self, channel: u8, payload: &[u8], reliable: bool) {
-        let mut writer = NetWriter::new();
-        if reliable {
-            writer.put_u8(PacketProperty::Channeled as u8);
-            let sequence = self.sequences.entry(channel).or_default();
-            writer.put_u16(*sequence);
-            *sequence += 1;
-            writer.put_u8(DeliveryMethod::channel_id(
-                channel,
-                DeliveryMethod::ReliableOrdered,
-            ));
-        } else {
-            writer.put_u8(PacketProperty::Unreliable as u8);
-            writer.put_u8(channel);
-        }
-        writer.put_bytes(payload);
-        self.send_datagram(writer.as_slice()).await;
-    }
-
-    async fn admin(&mut self, mode: AdminRequestMode, payload: impl FnOnce(&mut NetWriter)) {
-        let mut writer = NetWriter::new();
-        AdminRequest { mode }.serialize(&mut writer).unwrap();
-        payload(&mut writer);
-        self.send(channels::ADMIN, writer.as_slice(), true).await;
-    }
-
-    async fn receive(&mut self, matches: impl Fn(u8, &[u8]) -> bool) -> Vec<u8> {
-        tokio::time::timeout(Duration::from_secs(2), self.receive_inner(matches))
-            .await
-            .expect("expected client payload did not arrive")
-    }
-
-    async fn ack(&mut self, channel_id: u8, sequence: u16) {
-        let mut ack = [0u8; 21];
-        ack[0] = PacketProperty::Ack as u8;
-        ack[1..3].copy_from_slice(&(sequence & !127).to_le_bytes());
-        ack[3] = channel_id;
-        ack[4 + (sequence as usize % 128) / 8] |= 1 << (sequence % 8);
-        self.send_datagram(&ack).await;
-    }
-
-    async fn receive_inner(&mut self, matches: impl Fn(u8, &[u8]) -> bool) -> Vec<u8> {
-        loop {
-            if let Some(index) = self
-                .pending
-                .iter()
-                .position(|(channel, payload)| matches(*channel, payload))
-            {
-                return self.pending.remove(index).1;
-            }
-            let mut packet = vec![0; 65535];
-            let length = self.socket.recv(&mut packet).await.unwrap();
-            let mut frames = Vec::new();
-            unpack(&packet[..length], &mut frames);
-            for (channel, sequence, mut payload, fragment) in frames {
-                if let Some((channel_id, sequence)) = sequence {
-                    self.ack(channel_id, sequence).await;
-                    if !self.received.insert((channel_id, sequence)) {
-                        continue;
-                    }
-                }
-                if let Some((id, part, total)) = fragment {
-                    let parts = self
-                        .fragments
-                        .entry((channel, id))
-                        .or_insert_with(|| vec![None; total as usize]);
-                    parts[part as usize] = Some(payload);
-                    if parts.iter().any(Option::is_none) {
-                        continue;
-                    }
-                    payload = parts
-                        .iter()
-                        .flat_map(|part| part.as_ref().unwrap().iter().copied())
-                        .collect();
-                    self.fragments.remove(&(channel, id));
-                }
-                self.pending.push((channel, payload));
-            }
-        }
-    }
-}
-
-type Frame = (u8, Option<(u8, u16)>, Vec<u8>, Option<(u16, u16, u16)>);
 
 fn empty_lifecycle_receivers() -> basis_transport::LifecycleEventReceivers {
     let (_, connections) = mpsc::channel(1);
@@ -275,62 +16,6 @@ fn empty_lifecycle_receivers() -> basis_transport::LifecycleEventReceivers {
         connections,
         disconnects,
     }
-}
-
-fn unpack(packet: &[u8], frames: &mut Vec<Frame>) {
-    match PacketProperty::from_byte(packet[0]) {
-        Some(PacketProperty::Channeled) => {
-            let sequence = u16::from_le_bytes([packet[1], packet[2]]);
-            let fragment = if packet[0] & 128 != 0 {
-                Some((
-                    u16::from_le_bytes([packet[4], packet[5]]),
-                    u16::from_le_bytes([packet[6], packet[7]]),
-                    u16::from_le_bytes([packet[8], packet[9]]),
-                ))
-            } else {
-                None
-            };
-            let offset = if fragment.is_some() { 10 } else { 4 };
-            frames.push((
-                packet[3] / 4,
-                Some((packet[3], sequence)),
-                packet[offset..].to_vec(),
-                fragment,
-            ));
-        }
-        Some(PacketProperty::Unreliable) => {
-            frames.push((packet[1], None, packet[2..].to_vec(), None))
-        }
-        Some(PacketProperty::Merged) => {
-            let mut reader = NetReader::new(&packet[1..]);
-            while reader.remaining() != 0 {
-                let size = reader.get_u16().unwrap() as usize;
-                unpack(reader.get_bytes(size).unwrap(), frames);
-            }
-        }
-        Some(PacketProperty::CompactMerged) => {
-            let mut reader = NetReader::new(&packet[1..]);
-            while reader.remaining() != 0 {
-                let tag = reader.get_u8().unwrap();
-                let size = if tag & 128 != 0 {
-                    reader.get_u16().unwrap() as usize
-                } else {
-                    reader.get_u8().unwrap() as usize
-                };
-                let payload = reader.get_bytes(size).unwrap();
-                if tag & 64 != 0 {
-                    unpack(payload, frames);
-                } else {
-                    frames.push((tag & 63, None, payload.to_vec(), None));
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn admin_mode(payload: &[u8], mode: AdminRequestMode) -> bool {
-    payload.first() == Some(&(mode as u8))
 }
 
 #[tokio::test]
@@ -354,7 +39,7 @@ async fn rest_api_announcements_players_and_world_switch_reach_connected_clients
         serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     }
 
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     {
         let mut config = state.config.write();
         config.api_host = "127.0.0.1".into();
@@ -497,7 +182,7 @@ async fn rest_api_announcements_players_and_world_switch_reach_connected_clients
 
 #[tokio::test]
 async fn uuid_aliases_cannot_bypass_online_or_offline_moderation_protection() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     let mut staff = Client::connect(&state, "alias-test-moderator").await;
     let uuid = "550e8400-e29b-41d4-a716-446655440000";
     let _target = Client::connect(&state, uuid).await;
@@ -582,7 +267,7 @@ async fn uuid_aliases_cannot_bypass_online_or_offline_moderation_protection() {
 
 #[tokio::test]
 async fn voice_continues_while_avatar_input_is_blocked() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     let mut sender = Client::connect(&state, "voice-sender").await;
     let mut recipient = Client::connect(&state, "voice-recipient").await;
     let sender_id = peer_by_uuid(&state, "voice-sender").unwrap();
@@ -637,21 +322,9 @@ async fn voice_continues_while_avatar_input_is_blocked() {
     let _ = shutdown.send(());
 }
 
-fn session_for_uuid(state: &ServerState, uuid: &str) -> (PeerId, PeerSession) {
-    let peer = state
-        .authenticated_peers
-        .iter()
-        .find(|entry| entry.metadata.player_uuid == uuid)
-        .expect("authenticated peer");
-    (
-        *peer.key(),
-        peer.session.clone().expect("live peer session"),
-    )
-}
-
 #[tokio::test]
 async fn ownership_get_and_remove_use_authenticated_peer_identity() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     let mut owner = Client::connect(&state, "ownership-owner").await;
     let mut attacker = Client::connect(&state, "ownership-attacker").await;
     let (owner_peer, _) = session_for_uuid(&state, "ownership-owner");
@@ -791,7 +464,7 @@ fn registry_subscribe_event(peer: PeerId, session: PeerSession) -> ServerEvent {
 
 #[tokio::test]
 async fn p2p_requests_reject_a_closing_target_before_metadata_cleanup() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     let mut initiator = Client::connect(&state, "p2p-live-initiator").await;
     let _target = Client::connect(&state, "p2p-closing-target").await;
     let (initiator_peer, initiator_session) = session_for_uuid(&state, "p2p-live-initiator");
@@ -879,7 +552,7 @@ async fn replace_leave_worker(state: &ServerState) {
 
 #[tokio::test]
 async fn departure_join_fence_completes_during_sustained_ack_traffic() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     let worker = state.workers.lock().remove(0);
     worker.abort();
     let _ = worker.await;
@@ -989,7 +662,7 @@ async fn departure_join_fence_completes_during_sustained_ack_traffic() {
 async fn leave_barriers_disconnect_non_acknowledging_peers_without_parking_ingress() {
     // Exercise both the earlier-cleanup barrier and the leave-ACK barrier.
     for pending_cleanup in [true, false] {
-        let (state, shutdown, _) = super::tests::test_server(false).await;
+        let (state, shutdown, _) = test_server(false).await;
         let worker = state.workers.lock().remove(0);
         worker.abort();
         let _ = worker.await;
@@ -1097,7 +770,7 @@ async fn leave_barriers_disconnect_non_acknowledging_peers_without_parking_ingre
 
 #[tokio::test]
 async fn unchanged_voice_recipients_preserve_queued_configuration() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     let _sender = Client::connect(&state, "same-config-sender").await;
     let _recipient = Client::connect(&state, "same-config-recipient").await;
     let (sender, _) = session_for_uuid(&state, "same-config-sender");
@@ -1126,7 +799,7 @@ async fn unchanged_voice_recipients_preserve_queued_configuration() {
 
 #[tokio::test]
 async fn queued_old_control_event_cannot_mutate_reused_peer_id() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     let mut old_client = Client::connect(&state, "old-control-session").await;
     let (old_peer, old_session) = session_for_uuid(&state, "old-control-session");
     let stale = registry_subscribe_event(old_peer, old_session.clone());
@@ -1158,7 +831,7 @@ async fn queued_old_control_event_cannot_mutate_reused_peer_id() {
 
 #[tokio::test]
 async fn active_old_control_lease_delays_cleanup_and_id_reuse() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     let mut old_client = Client::connect(&state, "leased-old-session").await;
     let (old_peer, old_session) = session_for_uuid(&state, "leased-old-session");
     let event = registry_subscribe_event(old_peer, old_session.clone());
@@ -1227,7 +900,7 @@ async fn active_old_control_lease_delays_cleanup_and_id_reuse() {
 
 #[tokio::test]
 async fn self_disconnect_defers_drain_until_current_lease_returns() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     let mut client = Client::connect(&state, "self-disconnecting-session").await;
     let (peer, session) = session_for_uuid(&state, "self-disconnecting-session");
     let handler_state = state.clone();
@@ -1259,7 +932,7 @@ async fn self_disconnect_defers_drain_until_current_lease_returns() {
 
 #[tokio::test]
 async fn client_packets_verify_snapshot_gate_queries_mutes_and_live_permission_updates() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     state.permissions.add_user_to_group("staff", "moderator");
     let mut ordinary = Client::connect(&state, "ordinary").await;
     let mut staff = Client::connect(&state, "staff").await;
@@ -1359,7 +1032,7 @@ async fn client_packets_verify_snapshot_gate_queries_mutes_and_live_permission_u
 
 #[tokio::test]
 async fn permission_queries_allow_self_and_require_view_for_other_users() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     state.permissions.add_user_to_group("staff", "moderator");
     state
         .permissions
@@ -1469,14 +1142,6 @@ async fn permission_queries_allow_self_and_require_view_for_other_users() {
     let _ = shutdown.send(());
 }
 
-fn client_did(key: &SigningKey) -> String {
-    let mut multicodec = [0u8; 34];
-    multicodec[0] = 0xed;
-    multicodec[1] = 0x01;
-    multicodec[2..].copy_from_slice(&key.verifying_key().to_bytes());
-    format!("did:key:z{}", bs58::encode(multicodec).into_string())
-}
-
 async fn storage_set(client: &mut Client, id: u16) -> StorageStatus {
     let mut request = NetWriter::new();
     request.put_u8(storage::StorageOp::Set as u8);
@@ -1556,17 +1221,12 @@ async fn custom_storage_startup_dispatches_only_authorized_requests() {
         })
         .unwrap();
     let config = ServerConfig {
-        has_file_support: false,
-        use_auth: false,
         use_auth_identity: false,
-        override_auto_discovery_of_ipv: true,
-        ipv4_address: "127.0.0.1".into(),
-        set_port: 0,
         storage_enabled: true,
         storage_backend: "recording".into(),
         storage_max_bytes_per_player: 2048,
         storage_max_total_megabytes: 3,
-        ..ServerConfig::default()
+        ..loopback_config()
     };
     let dir = std::env::temp_dir().join(format!("basis-custom-storage-{}", uuid::Uuid::new_v4()));
     let (state, shutdown) = ServerState::start_with_storage_registry(config, &dir, registry)
@@ -1618,7 +1278,7 @@ async fn custom_storage_startup_dispatches_only_authorized_requests() {
 
 #[tokio::test]
 async fn storage_authorization_is_bound_to_identity_proof_at_admission() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     let claimed_key = SigningKey::from_bytes(&[119; 32]);
     let claimed_did = client_did(&claimed_key);
     let mut claimed = Client::connect(&state, &claimed_did).await;
@@ -1684,7 +1344,7 @@ async fn storage_authorization_is_bound_to_identity_proof_at_admission() {
 
 #[tokio::test]
 async fn admission_capacity_preserves_large_batches_and_releases_ip_and_global_slots() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     let first = "127.0.0.1".parse().unwrap();
     let second = "127.0.0.2".parse().unwrap();
     let mut slots = (0..2000)
@@ -1716,7 +1376,7 @@ async fn admission_capacity_preserves_large_batches_and_releases_ip_and_global_s
 
 #[tokio::test]
 async fn password_rejection_creates_no_challenge_and_valid_identity_keeps_wire_flow() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     let key = SigningKey::from_bytes(&[91; 32]);
     let did = client_did(&key);
     {
@@ -1771,7 +1431,7 @@ async fn password_rejection_creates_no_challenge_and_valid_identity_keeps_wire_f
 
 #[tokio::test]
 async fn pending_capacity_rejection_is_clean_and_timeout_allows_reconnect() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     let key = SigningKey::from_bytes(&[92; 32]);
     let did = client_did(&key);
     {
@@ -1815,7 +1475,7 @@ async fn pending_capacity_rejection_is_clean_and_timeout_allows_reconnect() {
 
 #[tokio::test]
 async fn shutdown_cancels_and_joins_pending_identity_timers() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     state.config.write().use_auth_identity = true;
     state.config.write().auth_validation_time_out_miliseconds = 60_000;
     let key = SigningKey::from_bytes(&[94; 32]);
@@ -1842,7 +1502,7 @@ async fn shutdown_cancels_and_joins_pending_identity_timers() {
 
 #[tokio::test]
 async fn legitimate_identity_batch_completes_and_releases_capacity() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     state.config.write().use_auth_identity = true;
     let key = SigningKey::from_bytes(&[93; 32]);
     let did = client_did(&key);
@@ -1875,7 +1535,7 @@ async fn legitimate_identity_batch_completes_and_releases_capacity() {
 
 #[tokio::test]
 async fn authenticated_peer_limit_is_rechecked_after_pending_identity_verification() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     {
         let mut config = state.config.write();
         config.use_auth_identity = true;
@@ -1910,7 +1570,7 @@ async fn authenticated_peer_limit_is_rechecked_after_pending_identity_verificati
 
 #[tokio::test]
 async fn identity_admission_rejects_spoofed_rejoin_and_editor_claims_and_replay() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     let captured_key = SigningKey::from_bytes(&[31; 32]);
     let captured_did = client_did(&captured_key);
     let editor_key = SigningKey::from_bytes(&[47; 32]);
@@ -1994,7 +1654,7 @@ async fn identity_admission_rejects_spoofed_rejoin_and_editor_claims_and_replay(
 
 #[tokio::test]
 async fn saturated_ordered_lane_does_not_block_other_control_or_disconnects() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     let _saturated = Client::connect(&state, "saturated-control").await;
     let _other = Client::connect(&state, "independent-control").await;
     let mut leaving = Client::connect(&state, "independent-disconnect").await;
@@ -2119,7 +1779,7 @@ async fn saturated_ordered_lane_does_not_block_other_control_or_disconnects() {
 
 #[tokio::test]
 async fn saturated_ordinary_handlers_do_not_block_transport_lifecycle_cleanup() {
-    let (mut state, shutdown, _) = super::tests::test_server(false).await;
+    let (mut state, shutdown, _) = test_server(false).await;
     let (transport, transport_events) =
         basis_transport::TransportHandle::bind_with_statistics_options(
             std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
@@ -2236,7 +1896,7 @@ async fn saturated_ordinary_handlers_do_not_block_transport_lifecycle_cleanup() 
 
 #[tokio::test]
 async fn held_disconnect_leases_do_not_block_new_connections_or_reuse_peer_ids_early() {
-    let (mut state, shutdown, _) = super::tests::test_server(false).await;
+    let (mut state, shutdown, _) = test_server(false).await;
     let (transport, events) = basis_transport::TransportHandle::bind_with_statistics_options(
         std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
         true,
@@ -2386,7 +2046,7 @@ async fn held_disconnect_leases_do_not_block_new_connections_or_reuse_peer_ids_e
 
 #[tokio::test]
 async fn shutdown_drains_queued_transport_disconnects_after_lifecycle_workers_free() {
-    let (mut state, shutdown, _) = super::tests::test_server(false).await;
+    let (mut state, shutdown, _) = test_server(false).await;
     let (transport, events) = basis_transport::TransportHandle::bind_with_statistics_options(
         std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
         true,
@@ -2569,7 +2229,7 @@ async fn shutdown_drains_queued_transport_disconnects_after_lifecycle_workers_fr
 
 #[tokio::test]
 async fn signed_identity_uses_reserved_workers_when_ordinary_workers_are_full() {
-    let (state, shutdown, _) = super::tests::test_server(false).await;
+    let (state, shutdown, _) = test_server(false).await;
     state.config.write().use_auth_identity = true;
     let key = SigningKey::from_bytes(&[117; 32]);
     let did = client_did(&key);
@@ -2688,7 +2348,7 @@ async fn signed_identity_uses_reserved_workers_when_ordinary_workers_are_full() 
 
 #[tokio::test]
 async fn replacement_session_releases_old_ordered_admissions_before_new_lane_progress() {
-    let (mut state, shutdown, _) = super::tests::test_server(false).await;
+    let (mut state, shutdown, _) = test_server(false).await;
     let (transport, legacy_events) =
         basis_transport::TransportHandle::bind_with_statistics_options(
             std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
@@ -2853,7 +2513,7 @@ async fn replacement_session_releases_old_ordered_admissions_before_new_lane_pro
 
 #[tokio::test]
 async fn ordered_udp_burst_backpressures_and_retries_in_fifo_order() {
-    let (mut state, shutdown, _) = super::tests::test_server(false).await;
+    let (mut state, shutdown, _) = test_server(false).await;
     let (transport, events) = basis_transport::TransportHandle::bind_with_statistics_options(
         std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
         true,

@@ -886,15 +886,10 @@ mod tests {
 
     fn config() -> ServerConfig {
         ServerConfig {
-            has_file_support: false,
-            use_auth: false,
-            set_port: 0,
-            override_auto_discovery_of_ipv: true,
-            ipv4_address: "127.0.0.1".into(),
             api_host: "127.0.0.1".into(),
             api_port: 0,
             api_key: "test-key".into(),
-            ..ServerConfig::default()
+            ..crate::test_support::loopback_config()
         }
     }
 
@@ -903,9 +898,7 @@ mod tests {
         tokio::sync::oneshot::Sender<()>,
         RestApiRuntime,
     ) {
-        let (state, shutdown) = ServerState::start(config(), &std::env::temp_dir())
-            .await
-            .unwrap();
+        let (state, shutdown, _) = crate::test_support::start_test_server(config()).await;
         let runtime = RestApiRuntime {
             state: state.clone(),
             key_hash: Some(Sha256::digest(b"test-key").to_vec()),

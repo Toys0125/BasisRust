@@ -1,54 +1,25 @@
 use super::*;
 
+use crate::test_support::{connected_peer, loopback_config, ready_message, start_test_server};
+
 async fn server() -> ServerState {
-    let (state, _shutdown) = ServerState::start(
-        ServerConfig {
-            has_file_support: false,
-            use_auth: false,
-            use_auth_identity: false,
-            set_port: 0,
-            override_auto_discovery_of_ipv: true,
-            ipv4_address: "127.0.0.1".into(),
-            image_share_egress_megabits_per_second: 1,
-            image_share_egress_enforcement_percent: 100,
-            ..ServerConfig::default()
-        },
-        &std::env::temp_dir(),
-    )
-    .await
-    .unwrap();
+    let (state, _, _) = start_test_server(ServerConfig {
+        use_auth_identity: false,
+        image_share_egress_megabits_per_second: 1,
+        image_share_egress_enforcement_percent: 100,
+        ..loopback_config()
+    })
+    .await;
     state
 }
 
 fn add_peer(state: &ServerState, id: PeerId) {
-    let metadata = ClientMetaDataMessage {
-        player_uuid: format!("image-test-{id}"),
-        player_display_name: format!("Peer {id}"),
-        player_platform: "linux".into(),
-    };
     state.authenticated_peers.insert(
         id,
-        ConnectedPeer {
+        connected_peer(
             id,
-            metadata: metadata.clone(),
-            ready: ReadyMessage {
-                player_meta_data_message: metadata,
-                client_avatar_change_message: basis_protocol::messages::ClientAvatarChangeMessage {
-                    load_mode: 0,
-                    byte_array: Vec::new(),
-                    local_avatar_index: 0,
-                    arm_scale: 1.0,
-                    leg_scale: 1.0,
-                    torso_scale: 1.0,
-                },
-                local_avatar_sync_message:
-                    basis_protocol::messages::LocalAvatarSyncMessage::empty_high(),
-            },
-            session: None,
-            identity_verified: false,
-            scene_pending: Arc::new(AtomicU64::new(0)),
-            upload_bucket: Arc::new(Mutex::new(upload_budget::Bucket::default())),
-        },
+            ready_message(&format!("image-test-{id}"), &format!("Peer {id}")),
+        ),
     );
 }
 

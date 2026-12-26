@@ -16,7 +16,7 @@ async fn wait_state(predicate: impl Fn() -> bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn departed_voice_recipient_is_removed_before_peer_id_reuse() {
-    let (state, shutdown, dir) = super::super::super::tests::test_server(false).await;
+    let (state, shutdown, dir) = crate::test_support::test_server(false).await;
     let mut sender = WirePeer::connect(&state, "lifecycle-voice-sender").await;
     let mut target = WirePeer::connect(&state, "lifecycle-voice-target").await;
     let mut observer = WirePeer::connect(&state, "lifecycle-voice-observer").await;

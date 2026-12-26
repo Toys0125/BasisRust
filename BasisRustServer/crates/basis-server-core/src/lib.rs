@@ -22,6 +22,8 @@ mod p2p;
 mod realtime;
 mod rest_api;
 mod scene_relay;
+#[cfg(test)]
+mod test_support;
 mod upload_budget;
 
 pub use avatar_sync::BsrProfilerSnapshot;
@@ -6779,6 +6781,9 @@ pub fn migrate_legacy_resource_dirs(base_dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{
+        loopback_config, start_test_server, test_connected_peer, test_ready_message,
+    };
 
     #[test]
     fn jiggle_bucket_pressure_evicts_only_oldest_state() {
@@ -7316,17 +7321,7 @@ mod tests {
     async fn shutdown_saves_before_worker_wait_and_again_after_final_updates() {
         let path =
             std::env::temp_dir().join(format!("basis-core-shutdown-{}.json", uuid::Uuid::new_v4()));
-        let config = ServerConfig {
-            has_file_support: false,
-            use_auth: false,
-            set_port: 0,
-            override_auto_discovery_of_ipv: true,
-            ipv4_address: "127.0.0.1".into(),
-            ..ServerConfig::default()
-        };
-        let (mut server, _shutdown_tx) = ServerState::start(config, &std::env::temp_dir())
-            .await
-            .unwrap();
+        let (mut server, _shutdown_tx, _) = start_test_server(loopback_config()).await;
         server.database = PersistentDatabase::file_backed(&path);
         server
             .database
@@ -7398,9 +7393,7 @@ mod tests {
                 use_auth: true,
                 has_file_support: true,
                 set_port: socket.local_addr().unwrap().port(),
-                override_auto_discovery_of_ipv: true,
-                ipv4_address: "127.0.0.1".into(),
-                ..ServerConfig::default()
+                ..loopback_config()
             };
             let error = ServerState::start(config, &path)
                 .await
@@ -7423,15 +7416,10 @@ mod tests {
             std::env::temp_dir().join(format!("basis-empty-api-key-{}", uuid::Uuid::new_v4()));
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = ServerConfig {
-            use_auth: false,
             api_enabled: true,
             api_host: "127.0.0.1".into(),
             api_port: socket.local_addr().unwrap().port(),
-            has_file_support: false,
-            set_port: 0,
-            override_auto_discovery_of_ipv: true,
-            ipv4_address: "127.0.0.1".into(),
-            ..ServerConfig::default()
+            ..loopback_config()
         };
 
         let (server, _shutdown_tx) = ServerState::start(config, &path)
@@ -7454,18 +7442,11 @@ mod tests {
 
     #[tokio::test]
     async fn verbose_status_reports_avatar_pacing_only_with_extended_metrics() {
-        let config = ServerConfig {
-            has_file_support: false,
-            use_auth: false,
-            set_port: 0,
-            override_auto_discovery_of_ipv: true,
-            ipv4_address: "127.0.0.1".into(),
+        let (server, _shutdown_tx, _) = start_test_server(ServerConfig {
             health_include_extended_metrics: true,
-            ..ServerConfig::default()
-        };
-        let (server, _shutdown_tx) = ServerState::start(config, &std::env::temp_dir())
-            .await
-            .unwrap();
+            ..loopback_config()
+        })
+        .await;
         let status = server.status_text_with_detail(true);
         assert!(status.contains("tick_period_ms=4"));
         assert!(status.contains("pending_replacements=0 pending_buffered=0"));
@@ -7528,38 +7509,6 @@ mod tests {
         assert_eq!(reset.avatar_coalesced, 0);
         assert_eq!(reset.avatar_rejected, 0);
         assert_eq!(reset.avatar_processed, 0);
-    }
-
-    fn test_ready_message() -> ReadyMessage {
-        ReadyMessage {
-            player_meta_data_message: ClientMetaDataMessage {
-                player_uuid: "00000000-0000-0000-0000-000000000000".to_string(),
-                player_display_name: "test".to_string(),
-                player_platform: "linux".to_string(),
-            },
-            client_avatar_change_message: basis_protocol::messages::ClientAvatarChangeMessage {
-                load_mode: 0,
-                byte_array: Vec::new(),
-                local_avatar_index: 0,
-                arm_scale: 1.0,
-                leg_scale: 1.0,
-                torso_scale: 1.0,
-            },
-            local_avatar_sync_message: basis_protocol::messages::LocalAvatarSyncMessage::empty_high(
-            ),
-        }
-    }
-
-    pub(super) fn test_connected_peer(peer_id: PeerId) -> ConnectedPeer {
-        ConnectedPeer {
-            id: peer_id,
-            metadata: test_ready_message().player_meta_data_message,
-            ready: test_ready_message(),
-            session: None,
-            identity_verified: false,
-            scene_pending: Arc::new(AtomicU64::new(0)),
-            upload_bucket: Arc::new(Mutex::new(upload_budget::Bucket::default())),
-        }
     }
 
     #[test]
