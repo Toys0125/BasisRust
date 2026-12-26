@@ -18,7 +18,7 @@ import subprocess
 import sys
 import time
 
-from summarize_windows_avatar import summarize
+from .windows_summary import summarize
 from .windows_job import WindowsProcessJob
 
 from .io import FIXTURES, ROOT, csv_rows, sha256, write_json
