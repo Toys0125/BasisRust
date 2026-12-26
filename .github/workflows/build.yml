@@ -10,13 +10,14 @@ on:
       - '.github/workflows/release.yml'
       - '.github/workflows/server-pgo.yml'
       - '.github/actions/run-server-pgo/**'
-      # Cover new importable helpers. Only two hyphenated CLI scripts are PGO inputs.
+      # Include new helpers, then exclude test modules and unrelated CLI shims.
       - 'scripts/perf/**/*.py'
+      - 'scripts/perf/harness/**'
       - '!scripts/perf/**/test_*.py'
+      - '!scripts/perf/summarize_windows_avatar.py'
       - '!scripts/perf/*-*.py'
       - 'scripts/perf/tune-avatar-settings.py'
       - 'scripts/perf/run-windows-avatar-workload.py'
-      - 'scripts/perf/harness/**'
       - 'docs/performance/fixtures/**'
   workflow_dispatch:
   workflow_call:

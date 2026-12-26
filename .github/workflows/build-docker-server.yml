@@ -60,6 +60,8 @@ jobs:
     outputs:
       image_name: ${{ steps.release.outputs.image_name }}
       tag: ${{ steps.release.outputs.tag }}
+      tag_sha: ${{ steps.release.outputs.tag_sha }}
+      tag_short_sha: ${{ steps.release.outputs.tag_short_sha }}
       version_tag: ${{ steps.release.outputs.version_tag }}
       bare_tag: ${{ steps.release.outputs.bare_tag }}
       prerelease: ${{ steps.release.outputs.prerelease }}
@@ -107,6 +109,14 @@ jobs:
             fi
           done
 
+          # A dispatch may retry an older tag. Resolve it once for both architectures,
+          # including annotated tags, instead of using the workflow run's commit.
+          tag_sha="$(gh api -H 'Accept: application/vnd.github.sha' "repos/${GITHUB_REPOSITORY}/commits/tags/$tag")"
+          if [[ ! "$tag_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve the release commit for '$tag'."
+            exit 1
+          fi
+
           # A caller's latest=true must never override the prerelease restriction.
           promote_latest=false
           if [ "$prerelease" != "true" ]; then
@@ -118,6 +128,8 @@ jobs:
 
           {
             echo "tag=$tag"
+            echo "tag_sha=$tag_sha"
+            echo "tag_short_sha=${tag_sha:0:7}"
             echo "version_tag=$version_tag"
             echo "bare_tag=$bare_tag"
             echo "prerelease=$prerelease"
@@ -149,9 +161,10 @@ jobs:
             asset: BasisRust-linux-arm64-musl.tar.gz
 
     steps:
-      - name: Check out repository
+      - name: Check out the release commit
         uses: actions/checkout@v7
         with:
+          ref: ${{ needs.resolve.outputs.tag_sha }}
           persist-credentials: false
 
       - name: Verify the release has the expected asset
@@ -197,6 +210,8 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          labels: |
+            org.opencontainers.image.revision=${{ needs.resolve.outputs.tag_sha }}
           tags: |
             type=raw,value=${{ needs.resolve.outputs.version_tag }}
 
@@ -216,17 +231,23 @@ jobs:
           build-args: |
             ARTIFACT_DIR=.docker-artifacts
             BUILD_VERSION=${{ needs.resolve.outputs.version_tag }}
-            VCS_REF=${{ github.sha }}
+            VCS_REF=${{ needs.resolve.outputs.tag_sha }}
             BUILD_DATE=${{ github.event.release.published_at || '' }}
 
       - name: Smoke test on the native runner
         env:
+          EXPECTED_REVISION: ${{ needs.resolve.outputs.tag_sha }}
           DIGEST: ${{ steps.build.outputs.digest }}
         shell: bash
         run: |
           set -euo pipefail
           image="${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
           docker pull --platform "${{ matrix.docker_platform }}" "$image"
+          revision="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")"
+          if [[ "$revision" != "$EXPECTED_REVISION" ]]; then
+            echo "::error::Image revision $revision does not match the release commit $EXPECTED_REVISION"
+            exit 1
+          fi
           cid="$(docker create "$image")"
           trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
           docker start "$cid" >/dev/null
@@ -318,7 +339,7 @@ jobs:
             type=raw,value=${{ needs.resolve.outputs.version_tag }}
             type=raw,value=${{ needs.resolve.outputs.bare_tag }}
             type=raw,value=latest,enable=${{ needs.resolve.outputs.promote_latest == 'true' }}
-            type=sha,prefix=
+            type=raw,value=${{ needs.resolve.outputs.tag_short_sha }},priority=100
 
       - name: Create multi-arch manifest
         env:
