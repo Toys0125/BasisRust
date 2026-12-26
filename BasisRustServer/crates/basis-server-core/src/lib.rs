@@ -19,6 +19,7 @@ mod image_governor;
 mod image_tests;
 pub mod memory_reclaim;
 mod p2p;
+mod peer_runtime;
 mod realtime;
 mod rest_api;
 mod scene_relay;
@@ -112,6 +113,7 @@ pub struct ConnectedPeer {
     // old in-flight permits cannot decrement a replacement connection's quota.
     pub(crate) scene_pending: Arc<AtomicU64>,
     pub(crate) upload_bucket: Arc<Mutex<upload_budget::Bucket>>,
+    runtime: Arc<peer_runtime::PeerRuntime>,
 }
 
 struct PendingIdentity {
@@ -335,36 +337,6 @@ impl JoinBroadcastState {
     }
 }
 
-#[derive(Debug, Clone)]
-struct UplinkDeltaState {
-    baseline: Vec<u8>,
-    baseline_sequence: u8,
-    last_nack: Instant,
-}
-
-impl UplinkDeltaState {
-    fn empty() -> Self {
-        let now = Instant::now();
-        Self {
-            baseline: Vec::new(),
-            baseline_sequence: 0,
-            last_nack: now.checked_sub(Duration::from_secs(2)).unwrap_or(now),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct SceneEgressBucket {
-    tokens: f64,
-    last_refill: Instant,
-}
-
-#[derive(Debug, Clone)]
-struct JiggleTokenBucket {
-    tokens: f32,
-    last_refill: Instant,
-}
-
 /// A clone is a single reference to the running server. Only resources that
 /// also outlive a borrow of the server (for example transport callbacks)
 /// require an independent shared owner.
@@ -404,14 +376,10 @@ pub struct ServerStateInner {
     voice_recipients: DashMap<PeerId, Vec<PeerId>>,
     // Routing captures connection incarnations when recipients are configured.
     voice_recipient_sessions: Arc<DashMap<PeerId, Arc<Vec<PeerSession>>>>,
-    pub message_subscriptions: Arc<DashMap<PeerId, HashSet<u16>>>,
-    uplink_delta_states: Arc<DashMap<PeerId, UplinkDeltaState>>,
-    scene_egress: Arc<DashMap<PeerId, SceneEgressBucket>>,
     upload_budget: Arc<upload_budget::UploadBudget>,
     scene_relay: Option<scene_relay::SceneRelay>,
     image_governor: image_governor::ImageBandwidthGovernor<PeerSession>,
     image_cache: Mutex<image_cache::ImageCache>,
-    jiggle_buckets: Arc<Mutex<HashMap<PeerId, JiggleTokenBucket>>>,
     error_report_hashes: DashMap<String, HashSet<u64>>,
     pub avatar_sync: AvatarSyncSystem,
     pub p2p_broker: p2p::P2pBroker,
@@ -712,17 +680,13 @@ impl ServerState {
             #[cfg(test)]
             voice_recipients: DashMap::new(),
             voice_recipient_sessions: Arc::new(DashMap::new()),
-            message_subscriptions: Arc::new(DashMap::new()),
             resource_operations: tokio::sync::Mutex::new(()),
-            uplink_delta_states: Arc::new(DashMap::new()),
-            scene_egress: Arc::new(DashMap::new()),
             upload_budget: Arc::new(upload_budget::UploadBudget::new(
                 config.max_upload_bytes_per_second_per_player,
             )),
             scene_relay: None,
             image_governor: image_governor::ImageBandwidthGovernor::default(),
             image_cache: Mutex::new(image_cache::ImageCache::default()),
-            jiggle_buckets: Arc::new(Mutex::new(HashMap::new())),
             error_report_hashes: DashMap::new(),
             avatar_sync,
             p2p_broker,
@@ -783,42 +747,6 @@ impl ServerState {
     pub fn image_cache_stats(&self) -> (usize, usize, u64) {
         let cache = self.image_cache.lock();
         (cache.count(), cache.servable_count(), cache.total_bytes())
-    }
-
-    fn scene_egress_allowed(&self, peer_id: PeerId, bytes: u64) -> bool {
-        let megabits = self
-            .config
-            .read()
-            .max_scene_relay_megabits_per_second_per_player;
-        if megabits <= 0 || bytes == 0 {
-            return true;
-        }
-        const MEGABITS_TO_BYTES: f64 = 125_000.0;
-        const BURST_SECONDS: f64 = 2.0;
-        let rate = megabits as f64 * MEGABITS_TO_BYTES;
-        let now = Instant::now();
-        let mut bucket = self
-            .scene_egress
-            .entry(peer_id)
-            .or_insert_with(|| SceneEgressBucket {
-                tokens: rate * BURST_SECONDS,
-                last_refill: now,
-            });
-        let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
-        if elapsed > 0.0 {
-            bucket.last_refill = now;
-            let ceiling = rate * BURST_SECONDS;
-            bucket.tokens = (bucket.tokens + rate * elapsed).min(ceiling);
-        }
-        if bucket.tokens <= 0.0 {
-            return false;
-        }
-        bucket.tokens -= bytes as f64;
-        true
-    }
-
-    fn jiggle_token_allowed(&self, peer_id: PeerId) -> bool {
-        consume_jiggle_token(&self.jiggle_buckets, peer_id, Instant::now())
     }
 
     pub fn refresh_runtime_config(&self) {
@@ -1174,47 +1102,6 @@ impl ServerState {
                 self.statistics.record_outbound_packets(1);
             }
         }
-    }
-}
-
-const MAX_JIGGLE_BUCKETS: usize = 4096;
-
-fn consume_jiggle_token(
-    buckets: &Mutex<HashMap<PeerId, JiggleTokenBucket>>,
-    peer_id: PeerId,
-    now: Instant,
-) -> bool {
-    const TOKENS_PER_SECOND: f32 = 8.0;
-    const TOKEN_BURST: f32 = 16.0;
-    // Refills, eviction and admission share a lock so a selected victim cannot
-    // become active before removal and concurrent admissions cannot exceed the cap.
-    let mut buckets = buckets.lock();
-    if !buckets.contains_key(&peer_id) && buckets.len() >= MAX_JIGGLE_BUCKETS {
-        evict_oldest_jiggle_bucket(&mut buckets);
-    }
-    let bucket = buckets.entry(peer_id).or_insert_with(|| JiggleTokenBucket {
-        tokens: TOKEN_BURST,
-        last_refill: now,
-    });
-    let elapsed = now
-        .saturating_duration_since(bucket.last_refill)
-        .as_secs_f32();
-    bucket.last_refill = now.max(bucket.last_refill);
-    bucket.tokens = (bucket.tokens + elapsed * TOKENS_PER_SECOND).min(TOKEN_BURST);
-    if bucket.tokens < 1.0 {
-        return false;
-    }
-    bucket.tokens -= 1.0;
-    true
-}
-
-fn evict_oldest_jiggle_bucket(buckets: &mut HashMap<PeerId, JiggleTokenBucket>) {
-    if let Some(oldest) = buckets
-        .iter()
-        .min_by_key(|(_, bucket)| bucket.last_refill)
-        .map(|(peer, _)| *peer)
-    {
-        buckets.remove(&oldest);
     }
 }
 
@@ -2741,6 +2628,7 @@ async fn finalize_accept(
         identity_verified,
         scene_pending: Arc::new(AtomicU64::new(0)),
         upload_bucket: Arc::new(Mutex::new(upload_budget::Bucket::default())),
+        runtime: Default::default(),
     };
     let existing_players = {
         let _commit = state.admission_commit.lock();
@@ -3052,12 +2940,8 @@ async fn handle_disconnect(state: &ServerState, session: &PeerSession, reason: D
     #[cfg(test)]
     state.voice_recipients.remove(&peer);
     state.voice_recipient_sessions.remove(&peer);
-    state.message_subscriptions.remove(&peer);
-    state.uplink_delta_states.remove(&peer);
-    state.scene_egress.remove(&peer);
     state.image_governor.remove_peer(peer, session);
     state.image_cache.lock().remove_player(peer);
-    state.jiggle_buckets.lock().remove(&peer);
     if !departed_uuid.is_empty() {
         state.error_report_hashes.remove(&departed_uuid);
     }
@@ -3194,20 +3078,12 @@ fn capture_uplink_delta_baseline(state: &ServerState, peer: PeerId, payload: &[u
     if payload.len() < required {
         return;
     }
-    let sequence = payload[0];
-    let baseline = payload[1..required].to_vec();
-    state
-        .uplink_delta_states
-        .entry(peer)
-        .and_modify(|entry| {
-            entry.baseline = baseline.clone();
-            entry.baseline_sequence = sequence;
-        })
-        .or_insert_with(|| UplinkDeltaState {
-            baseline,
-            baseline_sequence: sequence,
-            ..UplinkDeltaState::empty()
-        });
+    if let Some(runtime) = state.peer_runtime(peer) {
+        runtime
+            .uplink
+            .lock()
+            .capture(payload[0], &payload[1..required]);
+    }
 }
 
 async fn send_uplink_keyframe_request(state: &ServerState, peer: PeerId) -> Result<()> {
@@ -3270,10 +3146,11 @@ async fn handle_uplink_avatar_delta(
     let base_sequence = payload[2];
     let payload_len = BitQuality::High.payload_len();
 
+    let Some(runtime) = state.peer_runtime(peer) else {
+        return Ok(false);
+    };
     let applied = with_uplink_delta_scratch(|full_frame| -> Result<bool> {
-        let Some(entry) = state.uplink_delta_states.get(&peer) else {
-            return Ok(false);
-        };
+        let entry = runtime.uplink.lock();
         if entry.baseline.len() != payload_len || entry.baseline_sequence != base_sequence {
             return Ok(false);
         }
@@ -3312,23 +3189,11 @@ async fn handle_uplink_avatar_delta(
         return Ok(true);
     }
 
-    let now = Instant::now();
-    let should_nack = {
-        let mut entry = state
-            .uplink_delta_states
-            .entry(peer)
-            .or_insert_with(UplinkDeltaState::empty);
-        if entry.baseline.len() != payload_len || entry.baseline_sequence != base_sequence {
-            if now.duration_since(entry.last_nack) >= Duration::from_secs(1) {
-                entry.last_nack = now;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        }
-    };
+    let should_nack =
+        runtime
+            .uplink
+            .lock()
+            .request_if_missing(payload_len, base_sequence, Instant::now());
     if should_nack {
         send_uplink_keyframe_request(state, peer).await?;
     }
@@ -4170,9 +4035,9 @@ async fn handle_message(
             let mut reader = NetReader::new(&payload);
             if reader.get_u8()? == channels::REGISTRY_SUB_SUBSCRIBE {
                 let subscription = BasisMessageSubscribe::deserialize(&mut reader)?;
-                state
-                    .message_subscriptions
-                    .insert(peer, subscription.ids.into_iter().collect());
+                if let Some(runtime) = state.peer_runtime(peer) {
+                    runtime.subscribe(subscription.ids);
+                }
             }
         }
         channels::SERVER_BOUND => {
@@ -6685,67 +6550,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn jiggle_bucket_pressure_evicts_only_oldest_state() {
-        let mut buckets = HashMap::new();
-        let now = Instant::now();
-        for (peer, age) in [(1, 30), (2, 20), (3, 10)] {
-            buckets.insert(
-                peer,
-                JiggleTokenBucket {
-                    tokens: 3.0,
-                    last_refill: now - Duration::from_secs(age),
-                },
-            );
-        }
-
-        evict_oldest_jiggle_bucket(&mut buckets);
-
-        assert!(!buckets.contains_key(&1));
-        assert!(buckets.contains_key(&2));
-        assert!(buckets.contains_key(&3));
-    }
-
-    #[test]
-    fn concurrent_jiggle_admission_preserves_cap_and_refilled_bucket() {
-        let now = Instant::now();
-        let buckets = Mutex::new(
-            (0..MAX_JIGGLE_BUCKETS)
-                .map(|peer| {
-                    (
-                        peer as PeerId,
-                        JiggleTokenBucket {
-                            tokens: 0.0,
-                            last_refill: now - Duration::from_secs(2),
-                        },
-                    )
-                })
-                .collect(),
-        );
-        assert!(consume_jiggle_token(&buckets, 0, now));
-        let barrier = std::sync::Barrier::new(32);
-        std::thread::scope(|scope| {
-            for offset in 0..32 {
-                let buckets = &buckets;
-                let barrier = &barrier;
-                scope.spawn(move || {
-                    barrier.wait();
-                    consume_jiggle_token(buckets, 0, now);
-                    assert!(consume_jiggle_token(
-                        buckets,
-                        (MAX_JIGGLE_BUCKETS + offset) as PeerId,
-                        now,
-                    ));
-                    assert!(buckets.lock().len() <= MAX_JIGGLE_BUCKETS);
-                });
-            }
-        });
-        let buckets = buckets.lock();
-        assert_eq!(buckets.len(), MAX_JIGGLE_BUCKETS);
-        assert_eq!(buckets[&0].last_refill, now);
-        assert_eq!(buckets[&0].tokens, 0.0);
-    }
-
-    #[test]
     fn join_batch_framing_rejects_payloads_above_protocol_limit() {
         let record = |sequence| {
             Arc::new(JoinBroadcastRecord {
@@ -7420,6 +7224,7 @@ mod tests {
             identity_verified: false,
             scene_pending: Arc::new(AtomicU64::new(0)),
             upload_bucket: Arc::new(Mutex::new(upload_budget::Bucket::default())),
+            runtime: Default::default(),
         }
     }
 

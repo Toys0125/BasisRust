@@ -157,8 +157,8 @@ async fn remove_player(
     })
     .await;
     assert!(!state.voice_recipients.contains_key(&id));
-    assert!(!state.uplink_delta_states.contains_key(&id));
-    assert!(!state.message_subscriptions.contains_key(&id));
+    assert!(state.peer_runtime(id).is_none());
+    assert!(state.subscriptions(id).is_none());
     assert!(!state.avatar_sync.is_player_registered(id));
     assert!(!state.ownership.all().iter().any(|o| o.player_id == id));
     counts.leaves += 1;
@@ -898,7 +898,7 @@ async fn run_week(peak: usize, hours: usize, output: Option<std::path::PathBuf>)
     wait_state(|| state.retiring_peer_ids.is_empty()).await;
     assert!(state.ownership.all().is_empty());
     assert!(state.voice_recipients.is_empty());
-    assert!(state.uplink_delta_states.is_empty());
+    assert!(state.authenticated_peers.is_empty());
     assert!(state.voice_recipient_sessions.is_empty());
     state.shutdown().await.unwrap();
     let _ = shutdown.send(());

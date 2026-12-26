@@ -608,10 +608,8 @@ async fn voice_continues_while_avatar_input_is_blocked() {
     })
     .await
     .unwrap();
-    state
-        .uplink_delta_states
-        .insert(sender_id, UplinkDeltaState::empty());
-    let avatar_lock = state.uplink_delta_states.get_mut(&sender_id).unwrap();
+    let runtime = state.peer_runtime(sender_id).unwrap();
+    let avatar_lock = runtime.uplink.lock();
     sender
         .send(
             channels::DELTA_AVATAR,
@@ -1058,7 +1056,7 @@ async fn leave_barriers_disconnect_non_acknowledging_peers_without_parking_ingre
             .send(channels::REGISTRY_CONTROL, subscribe.as_slice(), true)
             .await;
         tokio::time::timeout(Duration::from_secs(1), async {
-            while !state.message_subscriptions.contains_key(&stalled_peer) {
+            while state.subscriptions(stalled_peer).is_none() {
                 tokio::task::yield_now().await;
             }
         })
@@ -1156,7 +1154,7 @@ async fn queued_old_control_event_cannot_mutate_reused_peer_id() {
     // Represents an event queued before disconnect whose worker starts only
     // after the replacement has authenticated.
     crate::handle_event(&state, stale).await.unwrap();
-    assert!(!state.message_subscriptions.contains_key(&replacement_peer));
+    assert!(state.subscriptions(replacement_peer).is_none());
 
     state.shutdown().await.unwrap();
     let _ = shutdown.send(());
@@ -1219,7 +1217,7 @@ async fn active_old_control_lease_delays_cleanup_and_id_reuse() {
     handler.await.unwrap();
     wait_for_disconnect_cleanups(&state).await;
     assert!(!state.authenticated_peers.contains_key(&old_peer));
-    assert!(!state.message_subscriptions.contains_key(&old_peer));
+    assert!(state.subscriptions(old_peer).is_none());
     receive_leave_for(&mut replacement, old_peer).await;
     wait_for_peer_id_recycle(&state, old_peer).await;
 
@@ -2099,7 +2097,7 @@ async fn saturated_ordered_lane_does_not_block_other_control_or_disconnects() {
     }
     signals.sort_unstable();
     assert_eq!(signals, ["control", "disconnect"]);
-    assert!(state.message_subscriptions.contains_key(&b));
+    assert!(state.subscriptions(b).is_some());
     assert!(state.transport.is_current_session(&a_session));
     assert_eq!(a_calls.load(Ordering::Relaxed), 1);
     // A's first handler remains blocked while B and C progress independently.
@@ -2936,11 +2934,7 @@ async fn ordered_udp_burst_backpressures_and_retries_in_fifo_order() {
     }
     assert_eq!(seen, (0..BURST).collect::<Vec<_>>());
     assert!(state.transport.is_current_session(&session));
-    assert!(state
-        .message_subscriptions
-        .get(&peer)
-        .unwrap()
-        .contains(&(BURST - 1)));
+    assert!(state.subscriptions(peer).unwrap().contains(&(BURST - 1)));
 
     stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(3), dispatcher)
