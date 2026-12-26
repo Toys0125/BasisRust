@@ -7,6 +7,7 @@ import platform
 import re
 import signal
 import subprocess
+import threading
 
 WINDOWS = os.name == "nt"
 CLOCK_TICKS = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
@@ -32,12 +33,23 @@ if WINDOWS:
     kernel32.OpenProcess.restype = ctypes.c_void_p
     kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
     kernel32.GetProcessTimes.argtypes = [ctypes.c_void_p, ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME)]
+    kernel32.GetSystemTimes.argtypes = [ctypes.POINTER(FILETIME)] * 3
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESS_MEMORY_COUNTERS), ctypes.c_uint32]
 
 
 def filetime_seconds(value):
     return ((value.high << 32) | value.low) / 10_000_000
+
+
+def windows_busy_seconds():
+    """Cumulative non-idle CPU time across the host, in the same units as process samples."""
+    if not WINDOWS:
+        raise RuntimeError("GetSystemTimes requires Windows")
+    idle, kernel, user = FILETIME(), FILETIME(), FILETIME()
+    if not kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return filetime_seconds(kernel) + filetime_seconds(user) - filetime_seconds(idle)
 
 
 def sample_process(pid):
@@ -77,9 +89,7 @@ def sample_process(pid):
             kernel32.CloseHandle(handle)
 
     try:
-        fields = _linux_stat(pid)
-        user_ticks = int(fields[11])
-        kernel_ticks = int(fields[12])
+        counters = linux_process_times(pid)
         with open(f"/proc/{pid}/status", "rb") as stream:
             status = stream.read().decode("ascii", "replace")
     except (OSError, ValueError, IndexError):
@@ -91,9 +101,9 @@ def sample_process(pid):
             pages[key] = int(value.split()[0]) * 1024
     working_set = pages.get("VmRSS", 0)
     return {
-        "kernel_cpu_seconds": kernel_ticks / CLOCK_TICKS,
-        "user_cpu_seconds": user_ticks / CLOCK_TICKS,
-        "cpu_seconds": (user_ticks + kernel_ticks) / CLOCK_TICKS,
+        "kernel_cpu_seconds": counters["kernel_cpu_seconds"],
+        "user_cpu_seconds": counters["user_cpu_seconds"],
+        "cpu_seconds": counters["user_cpu_seconds"] + counters["kernel_cpu_seconds"],
         "working_set_bytes": working_set,
         "commit_charge_bytes": working_set + pages.get("VmSwap", 0),
     }
@@ -187,10 +197,16 @@ class ProcessTree:
     def stop(process, timeout=15):
         if process.poll() is not None:
             return
-        if os.name == 'nt':
-            process.send_signal(signal.CTRL_BREAK_EVENT)
-        else:
-            os.killpg(process.pid, signal.SIGINT)
+        try:
+            if os.name == 'nt':
+                process.send_signal(signal.CTRL_BREAK_EVENT)
+            else:
+                os.killpg(process.pid, signal.SIGINT)
+        except OSError:
+            # The child can exit between poll() and delivery of the signal.
+            if process.poll() is not None:
+                return
+            raise
         try:
             process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -248,6 +264,10 @@ def require_running(server, client=None):
 @contextlib.contextmanager
 def interruptible():
     """Let termination unwind the owner's cleanup, then restore the caller's handlers."""
+    if threading.current_thread() is not threading.main_thread():
+        # Only the main interpreter thread may register process-wide handlers.
+        yield
+        return
     handlers = {}
 
     def interrupt(*_):

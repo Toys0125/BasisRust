@@ -15,15 +15,15 @@ import subprocess
 import tarfile
 import time
 
-
 from .io import ROOT, sha256, write_json
-from .process import ProcessTree
+from .process import interruptible, ProcessTree
 
 
 def command(args, **kwargs):
     return subprocess.run(list(map(str, args)), check=True, **kwargs)
 
 
+@interruptible()
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", type=Path, default=ROOT)

@@ -7,37 +7,26 @@ stops the series. Raw captures and host CPU samples are retained for each run.
 """
 
 import argparse
-import ctypes
 import hashlib
 import json
 import os
 import pathlib
-import signal
 import socket
 import subprocess
 import sys
 import time
 
-from .windows_summary import summarize
-from .windows_job import WindowsProcessJob
-
 from .io import FIXTURES, ROOT, csv_rows, sha256, write_json
+from .process import ProcessTree, interruptible, windows_busy_seconds
 from .server import select_port
-
-
-class FILETIME(ctypes.Structure):
-    _fields_ = [('low', ctypes.c_uint32), ('high', ctypes.c_uint32)]
+from .windows_summary import summarize
 
 
 def host_cpu():
-    """Sample cumulative host busy CPU for later window-aligned deltas."""
-    idle, kernel, user = FILETIME(), FILETIME(), FILETIME()
-    if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
-        raise ctypes.WinError()
-    seconds = lambda x: ((x.high << 32) | x.low) / 10_000_000
-    return {'unix_seconds': time.time(), 'busy_seconds': seconds(kernel) + seconds(user) - seconds(idle)}
+    return {'unix_seconds': time.time(), 'busy_seconds': windows_busy_seconds()}
 
 
+@interruptible()
 def main(argv=None):
     """Run frozen variants sequentially, owning each complete process tree."""
     parser = argparse.ArgumentParser()
@@ -113,9 +102,8 @@ def main(argv=None):
         write_json(manifest_path, manifest)
         print('START '+name, flush=True)
         samples = []
-        with (capture/(name+'-harness.log')).open('w') as log, WindowsProcessJob() as job:
-            process = job.start(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
-                                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+        with (capture/(name+'-harness.log')).open('w') as log, ProcessTree() as owner:
+            process = owner.start(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
             try:
                 deadline = time.monotonic()+600
                 while process.poll() is None:
@@ -126,14 +114,10 @@ def main(argv=None):
                 if process.returncode:
                     raise RuntimeError('Harness failed: '+str(process.returncode))
             finally:
-                if process.poll() is None:
-                    try:
-                        process.send_signal(signal.CTRL_BREAK_EVENT)
-                        process.wait(timeout=90)
-                    except (OSError, subprocess.TimeoutExpired):
-                        process.terminate()
-                        process.wait(timeout=30)
-                write_json(capture / (name + '-host-cpu.json'), samples)
+                try:
+                    owner.stop(process, timeout=90)
+                finally:
+                    write_json(capture / (name + '-host-cpu.json'), samples)
         result = summarize(output)
         result['checks']['frozen_server_hash'] = result['metadata']['server_binary_sha256'] == entry['server_sha256']
         result['checks']['frozen_client_hash'] = result['metadata']['client_binary_sha256'] == manifest['client_sha256']

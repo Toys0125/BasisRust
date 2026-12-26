@@ -10,10 +10,11 @@ import time
 from .workload import relevant_env
 from .analysis import scene_summary as summarize
 from .io import FIXTURES, ROOT, sha256, write_json
-from .process import ProcessTree, native_sampler, require_running
+from .process import interruptible, ProcessTree, native_sampler, require_running
 from .server import health, population, prepare_server, select_port, wait_for_server
 
 
+@interruptible()
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--server', type=pathlib.Path, default=ROOT / 'BasisRustServer/target/release/basis-server-console')

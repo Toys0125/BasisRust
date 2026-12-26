@@ -8,9 +8,9 @@ import time
 
 from .client import avatar_client_command, avatar_motion_options
 from .io import ROOT, write_json
-from .process import ProcessTree, native_sampler, require_running
+from .process import ProcessTree, interruptible, native_sampler, require_running
 from .server import (avatar_diagnostics, avatar_population, health, population_matches,
-                            prepare_server, select_port, wait_for_avatars, wait_for_server)
+                     prepare_server, select_port, wait_for_avatars, wait_for_server)
 
 MIXED_DEFAULTS = {'additional_avatar_bytes': 0, 'scene_data_bytes': 0,
                   'scene_data_interval_ms': 50, 'scene_data_reliable': False}
@@ -57,6 +57,7 @@ def mixed_client_options(args, output, marker):
     return flags
 
 
+@interruptible()
 def run_workload(args, output, server_env, client_env):
     """Use the existing portable workload policy, with fresh owned processes."""
     output.mkdir()

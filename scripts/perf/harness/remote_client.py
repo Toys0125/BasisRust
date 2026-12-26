@@ -11,10 +11,9 @@ import sys
 import threading
 import time
 
-
 from .client import avatar_client_command, avatar_motion_options
 from .io import sha256, write_json
-from .process import linux_process_times
+from .process import interruptible, linux_process_times
 from .server import OBSERVER_FILE
 
 
@@ -101,6 +100,7 @@ class RemoteClient:
         return metadata
 
 
+@interruptible()
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)

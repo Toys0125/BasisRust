@@ -11,7 +11,7 @@ import time
 import xml.etree.ElementTree as ET
 
 from .io import ROOT, sha256, write_json
-from .process import ProcessTree, native_sampler
+from .process import interruptible, ProcessTree, native_sampler
 from .server import select_port
 
 
@@ -27,6 +27,7 @@ def records(path):
     return result
 
 
+@interruptible()
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=pathlib.Path, required=True)

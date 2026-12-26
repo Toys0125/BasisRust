@@ -17,8 +17,8 @@ import xml.etree.ElementTree as ET
 
 from .io import ROOT, csv_rows, sha256, write_json
 from .observer import observer_metrics
-from .process import ProcessTree, native_sampler
-from .server import health, select_port
+from .process import ProcessTree, interruptible, native_sampler, require_running
+from .server import health, select_port, wait_for_server
 
 ERROR_FIELDS = ('not_found','denied','full','rate_limited','invalid','unavailable','busy','timed_out','not_connected','not_allowed','corrupt','malformed','send_errors','timeouts','canceled','stale','warmup_failures','pending','latency_overflow')
 
@@ -136,28 +136,26 @@ def run_trial(args, output, backend, clients, enabled, repeat):
     try:
         with (output/'server.log').open('w') as server_log, (output/'client.log').open('w') as client_log:
             server=owner.start(server_cmd,cpus=args.server_cpus,cwd=ROOT,env=server_env,stdout=server_log,stderr=subprocess.STDOUT)
-            deadline=time.monotonic()+90
-            while True:
-                if server.poll() is not None: raise RuntimeError('server exited during startup')
-                try:
-                    if health(health_port).get('status')=='healthy': break
-                except (OSError,ValueError): pass
-                if time.monotonic()>deadline: raise RuntimeError('server readiness timeout')
-                time.sleep(.1)
+            wait_for_server(server, 'rust', health_port, 90)
             if backend=='postgres' and 'PostgreSql' not in (output/'server.log').read_text(): raise RuntimeError('PostgreSQL unexpectedly fell back')
             client=owner.start(client_cmd,cpus=args.client_cpus,cwd=output,env=client_env,stdin=subprocess.PIPE,stdout=client_log,stderr=subprocess.STDOUT)
             deadline=time.monotonic()+120
-            while not healthy_population(health(health_port),clients):
-                if client.poll() is not None: raise RuntimeError('client exited during setup')
-                if time.monotonic()>deadline: raise RuntimeError('authenticated population readiness timeout')
+            while True:
+                require_running(server, client)
+                if healthy_population(health(health_port), clients):
+                    break
+                if time.monotonic() > deadline:
+                    raise RuntimeError('authenticated population readiness timeout')
                 time.sleep(.2)
             until=time.monotonic()+args.warmup_seconds
             while time.monotonic()<until:
+                require_running(server, client)
                 if not healthy_population(health(health_port),clients): raise RuntimeError('population lost during warmup')
                 time.sleep(min(.5,max(0,until-time.monotonic())))
             marker.touch()
             start=time.monotonic()
             while True:
+                require_running(server, client)
                 now=time.monotonic()
                 samples.append({'monotonic':now,'server':sampler(server.pid),'client':sampler(client.pid),
                     'postgres':postgres_metrics(args.postgres_pid,sampler) if backend=='postgres' else None,'health':health(health_port)})
@@ -166,6 +164,7 @@ def run_trial(args, output, backend, clients, enabled, repeat):
             write_json(output/'samples.json',samples)
             # Let pre-deadline Set/Get chains finish; no new writes start after the window.
             time.sleep(args.drain_seconds)
+            require_running(server, client)
             client.stdin.write(b'quit 100 0\n'); client.stdin.flush(); client.wait(timeout=30)
             owner.stop(server)
         storage=csv_rows(output / 'persistence.csv')[0]
@@ -180,6 +179,7 @@ def run_trial(args, output, backend, clients, enabled, repeat):
             pg_query(f'DROP TABLE IF EXISTS {table} CASCADE; DROP TABLE IF EXISTS {usage}; DROP TABLE IF EXISTS {usage}_legacy; DROP FUNCTION IF EXISTS {usage}_fn();')
 
 
+@interruptible()
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--server',type=Path,required=True); parser.add_argument('--client',type=Path,required=True)
