@@ -1,5 +1,80 @@
 use super::*;
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn dedicated_sender_preserves_the_receive_file_description_mode() {
+    use rustix::fs::{fcntl_getfl, OFlags};
+
+    for workers in [1, 2] {
+        let (handle, _tx, _rx) =
+            TransportHandle::bind_with_options(loopback_addr(0), true, true, 1, workers)
+                .await
+                .unwrap();
+        let sender = handle.dedicated_unreliable_sender().unwrap();
+        let socket = sender.synchronous_sender.as_deref().unwrap();
+        let check = || {
+            let flags = fcntl_getfl(socket).unwrap();
+            assert_eq!(flags.contains(OFlags::NONBLOCK), workers > 1);
+            assert_eq!(handle.socket.is_some(), workers > 1);
+            if workers == 1 {
+                // Linux can round SO_RCVTIMEO up to the next scheduler tick.
+                let timeout = socket.read_timeout().unwrap().unwrap();
+                assert!((Duration::from_millis(50)..Duration::from_millis(100)).contains(&timeout));
+            }
+        };
+        check();
+        let receiver = UdpSocket::bind(loopback_addr(0)).await.unwrap();
+        let destination = receiver.local_addr().unwrap();
+        assert!(sender.try_send_raw_to(b"test", destination).unwrap());
+        check();
+        handle.shutdown();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn single_and_grouped_sends_keep_distinct_segmentation_thresholds() {
+    let (handle, _events) = TransportHandle::bind(loopback_addr(0)).await.unwrap();
+    handle.shutdown();
+    let sender = handle.dedicated_unreliable_sender().unwrap();
+    let receiver = UdpSocket::bind(loopback_addr(0)).await.unwrap();
+    let mut peer = test_peer_state(0);
+    Arc::get_mut(&mut peer).unwrap().addr = receiver.local_addr().unwrap();
+    handle.peers.insert(0, peer);
+    let session = handle.peer_session(0).unwrap();
+    let mtu = session.mtu();
+    for (count, size, single_gso, grouped_gso) in [
+        (15, 300, false, false),
+        (16, mtu / 16, true, false),
+        (16, mtu / 4 - 1, true, false),
+        (16, mtu / 4, true, true),
+    ] {
+        let packets = vec![(channels::VOICE, vec![1u8; size], None); count];
+        assert_eq!(crate::linux_udp::gso_candidate(&packets, mtu), single_gso);
+        let before = sender.stats_snapshot().raw_packets_sent;
+        let (sent, result) = sender
+            .try_send_unreliable_groups_with_failures([(&session, packets.as_slice())], |_| {
+                panic!("unexpected send failure")
+            });
+        result.unwrap();
+        let datagrams = sender.stats_snapshot().raw_packets_sent - before;
+        assert!(datagrams > 1);
+        assert_eq!(sent, if grouped_gso { 0 } else { datagrams as usize });
+        for _ in 0..datagrams {
+            let mut packet = [0; LITENETLIB_INITIAL_MTU];
+            let len = time::timeout(Duration::from_secs(1), receiver.recv(&mut packet))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                PacketProperty::from_byte(packet[0]),
+                Some(PacketProperty::Unreliable | PacketProperty::CompactMerged)
+            ));
+            assert!(len > size);
+        }
+    }
+}
+
 #[tokio::test]
 #[cfg(target_os = "linux")]
 async fn sendmmsg_matches_scalar_bytes_source_port_and_counters_across_sessions() {
