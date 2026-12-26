@@ -105,6 +105,20 @@ fn residual_word_reads_match_bit_loop_at_all_widths_and_boundaries() {
     let mut reader = ResidualBitReader::new(&bytes[..1], 7, 16);
     assert!(reader.read_bits(2).is_err());
     assert_eq!(reader.bit_position, 7);
+
+    // A full-width value at a non-byte boundary needs a ninth byte.
+    // A declared length alone cannot make that final byte available.
+    for shift in 1..8 {
+        let mut reader = ResidualBitReader::new(&[0xff; 8], shift, shift + 64);
+        assert_eq!(
+            reader.read_bits(64).unwrap_err().to_string(),
+            "truncated avatar delta bitstream"
+        );
+        assert_eq!(reader.bit_position, shift);
+    }
+    let mut reader = ResidualBitReader::new(&[], usize::MAX, usize::MAX);
+    assert_eq!(reader.read_bits(0).unwrap(), 0);
+    assert_eq!(reader.bit_position, usize::MAX);
 }
 
 #[test]

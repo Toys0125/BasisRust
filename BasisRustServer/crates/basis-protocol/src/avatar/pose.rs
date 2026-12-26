@@ -1,5 +1,6 @@
 use anyhow::Result;
 
+use super::bits;
 use crate::wire::u8_enum;
 
 u8_enum! {
@@ -326,40 +327,13 @@ fn rescale_quant(value: u64, src_bits: usize, dst_bits: usize) -> u64 {
     (value * max_dst + (max_src >> 1)) / max_src
 }
 
+#[inline(always)]
 fn read_bits(src: &[u8], base_byte_offset: usize, bit_pos: usize, bit_count: usize) -> u64 {
-    let absolute = (base_byte_offset << 3) + bit_pos;
-    let first_byte = absolute >> 3;
-    let bit_shift = absolute & 7;
-    if bit_count <= 64 - bit_shift {
-        let byte_count = (bit_shift + bit_count + 7) >> 3;
-        if let Some(end) = first_byte.checked_add(byte_count) {
-            if let Some(bytes) = src.get(first_byte..end) {
-                let mut window = 0u64;
-                for (index, byte) in bytes.iter().copied().enumerate() {
-                    window |= u64::from(byte) << (index * 8);
-                }
-                let mask = if bit_count == 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << bit_count) - 1
-                };
-                return (window >> bit_shift) & mask;
-            }
-        }
-    }
-
-    // Keep the former path for future callers whose range cannot fit in the
-    // bounded u64 window, and preserve its indexing behavior for invalid ranges.
-    let mut result = 0u64;
-    for i in 0..bit_count {
-        let bit = absolute + i;
-        if (src[bit >> 3] >> (bit & 7)) & 1 != 0 {
-            result |= 1u64 << i;
-        }
-    }
-    result
+    bits::read(src, (base_byte_offset << 3) + bit_pos, bit_count)
+        .expect("pose field fits in its fixed layout")
 }
 
+#[inline(always)]
 fn write_bits(
     dst: &mut [u8],
     base_byte_offset: usize,
@@ -367,38 +341,7 @@ fn write_bits(
     value: u64,
     bit_count: usize,
 ) {
-    let absolute = (base_byte_offset << 3) + bit_pos;
-    let first_byte = absolute >> 3;
-    let bit_shift = absolute & 7;
-    if bit_count <= 64 - bit_shift {
-        let byte_count = (bit_shift + bit_count + 7) >> 3;
-        if let Some(end) = first_byte.checked_add(byte_count) {
-            if let Some(bytes) = dst.get_mut(first_byte..end) {
-                let mut window = 0u64;
-                for (index, byte) in bytes.iter().copied().enumerate() {
-                    window |= u64::from(byte) << (index * 8);
-                }
-                let mask = if bit_count == 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << bit_count) - 1
-                };
-                window |= (value & mask) << bit_shift;
-                for (index, byte) in bytes.iter_mut().enumerate() {
-                    *byte = (window >> (index * 8)) as u8;
-                }
-                return;
-            }
-        }
-    }
-
-    // This is also the conservative fallback for widths that exceed one u64 window.
-    for i in 0..bit_count {
-        if (value >> i) & 1 != 0 {
-            let bit = absolute + i;
-            dst[bit >> 3] |= 1 << (bit & 7);
-        }
-    }
+    bits::or_bits(dst, (base_byte_offset << 3) + bit_pos, value, bit_count);
 }
 
 #[cfg(test)]

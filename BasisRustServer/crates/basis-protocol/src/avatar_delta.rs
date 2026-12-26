@@ -2,10 +2,10 @@ use anyhow::{bail, ensure, Result};
 use std::sync::OnceLock;
 
 use crate::avatar::{
-    bpc_table, rotation_field_offsets, BitQuality, BONE_DOF, CURL_BITS, END_EFFECTOR_BLOCK_BYTES,
-    FINGER_CHANNEL_COUNT, HINGE_BITS, ROTATION_FIELD_COUNT, SINGLE_BITS, SPLAY_BITS, TAIL_BYTES,
-    TWIST_BITS, WIRE_BONE_SLOT_COUNT, WRITE_HIPS_DELTA, WRITE_POSITION, WRITE_ROTATION,
-    WRITE_SCALE,
+    bits, bpc_table, rotation_field_offsets, BitQuality, BONE_DOF, CURL_BITS,
+    END_EFFECTOR_BLOCK_BYTES, FINGER_CHANNEL_COUNT, HINGE_BITS, ROTATION_FIELD_COUNT, SINGLE_BITS,
+    SPLAY_BITS, TAIL_BYTES, TWIST_BITS, WIRE_BONE_SLOT_COUNT, WRITE_HIPS_DELTA, WRITE_POSITION,
+    WRITE_ROTATION, WRITE_SCALE,
 };
 
 pub const FIELD_COUNT: usize = 1 + ROTATION_FIELD_COUNT + 5;
@@ -31,12 +31,10 @@ struct AvatarChannel {
 }
 
 impl AvatarChannel {
+    #[inline(always)]
     fn mask(self) -> u32 {
-        if self.width >= 32 {
-            u32::MAX
-        } else {
-            (1u32 << self.width) - 1
-        }
+        debug_assert!(self.width <= 32);
+        ((1u64 << self.width) - 1) as u32
     }
 }
 
@@ -413,85 +411,17 @@ pub fn apply_delta_into(
     Ok(body_len)
 }
 
+#[inline(always)]
 fn read_channel(payload: &[u8], channel: AvatarChannel) -> u32 {
     debug_assert!((1..=32).contains(&channel.width));
-    let first_byte = channel.bit_offset >> 3;
-    let bit_shift = channel.bit_offset & 7;
-
-    // Avatar payloads usually have at least eight bytes available from this
-    // channel's first byte. Read a single bounded word in that case; near the
-    // fixed payload tail, gather only the bytes the channel actually spans.
-    if let Some(end) = first_byte.checked_add(8) {
-        if let Some(bytes) = payload.get(first_byte..end) {
-            let window = u64::from_le_bytes(bytes.try_into().expect("eight-byte window"));
-            let mask = if channel.width == 32 {
-                u64::from(u32::MAX)
-            } else {
-                (1u64 << channel.width) - 1
-            };
-            return ((window >> bit_shift) & mask) as u32;
-        }
-    }
-
-    let byte_count = (bit_shift + channel.width + 7) >> 3;
-    let bytes = &payload[first_byte..first_byte + byte_count];
-
-    // A 32-bit channel can begin seven bits into a byte, so at most five bytes are
-    // gathered. The layout guarantees these bytes are within the fixed avatar payload.
-    let mut window = 0u64;
-    for (index, byte) in bytes.iter().copied().enumerate() {
-        window |= u64::from(byte) << (index * 8);
-    }
-
-    let mask = if channel.width == 32 {
-        u64::from(u32::MAX)
-    } else {
-        (1u64 << channel.width) - 1
-    };
-    ((window >> bit_shift) & mask) as u32
+    let window = bits::read_window(payload, channel.bit_offset, channel.width)
+        .expect("delta channel fits in its fixed pose layout");
+    (window as u32) & channel.mask()
 }
 
+#[inline(always)]
 fn replace_channel(payload: &mut [u8], channel: AvatarChannel, value: u32) {
-    if channel.width == 0 {
-        return;
-    }
-
-    let first_byte = channel.bit_offset >> 3;
-    let bit_shift = channel.bit_offset & 7;
-    let span_bits = bit_shift + channel.width;
-    if span_bits <= 64 {
-        let byte_count = (span_bits + 7) >> 3;
-        // Avatar layouts are bounded by their fixed payload lengths. Keep the old
-        // bit writer as a fallback if a future layout violates that invariant.
-        if let Some(bytes) = payload.get_mut(first_byte..first_byte + byte_count) {
-            let mut window = 0u64;
-            for (index, byte) in bytes.iter().copied().enumerate() {
-                window |= u64::from(byte) << (index * 8);
-            }
-
-            let channel_mask = if channel.width >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << channel.width) - 1
-            };
-            let shifted_mask = channel_mask << bit_shift;
-            window = (window & !shifted_mask) | ((u64::from(value) & channel_mask) << bit_shift);
-            for (index, byte) in bytes.iter_mut().enumerate() {
-                *byte = (window >> (index * 8)) as u8;
-            }
-            return;
-        }
-    }
-
-    for i in 0..channel.width {
-        let bit = channel.bit_offset + i;
-        let mask = 1u8 << (bit & 7);
-        if ((value >> i) & 1) != 0 {
-            payload[bit >> 3] |= mask;
-        } else {
-            payload[bit >> 3] &= !mask;
-        }
-    }
+    bits::replace(payload, channel.bit_offset, u64::from(value), channel.width);
 }
 
 fn wrap_signed(diff: i32, width: usize) -> i32 {
@@ -502,7 +432,6 @@ fn wrap_signed(diff: i32, width: usize) -> i32 {
     (diff << shift) >> shift
 }
 
-#[allow(dead_code)]
 fn signed_eg_bits(value: i32) -> usize {
     let zz = ((value << 1) ^ (value >> 31)) as u32;
     2 * (32 - (zz + 1).leading_zeros()) as usize - 1
@@ -525,21 +454,9 @@ impl<'a> ResidualBitWriter<'a> {
         self.write_bits((value & 1) as u64, 1);
     }
 
-    fn write_bits(&mut self, mut value: u64, count: usize) {
-        debug_assert!(count <= u64::BITS as usize);
-        let mut byte_index = self.bit_position >> 3;
-        let mut shift = self.bit_position & 7;
-        let mut remaining = count;
-        while remaining != 0 {
-            let bits = remaining.min(8 - shift);
-            let mask = ((1u16 << bits) - 1) as u8;
-            let byte = &mut self.bytes[byte_index];
-            *byte = (*byte & !(mask << shift)) | (((value as u8) & mask) << shift);
-            value >>= bits;
-            remaining -= bits;
-            byte_index += 1;
-            shift = 0;
-        }
+    #[inline(always)]
+    fn write_bits(&mut self, value: u64, count: usize) {
+        bits::replace(self.bytes, self.bit_position, value, count);
         self.bit_position += count;
     }
 
@@ -586,46 +503,14 @@ impl<'a> ResidualBitReader<'a> {
         Ok(value)
     }
 
+    #[inline(always)]
     fn read_bits(&mut self, count: usize) -> Result<u64> {
         if self.bit_position.saturating_add(count) > self.end_bit {
             bail!("truncated avatar delta bitstream");
         }
-
-        if count == 0 {
-            return Ok(0);
-        }
-
-        let bit_shift = self.bit_position & 7;
-        let span_bits = bit_shift + count;
-        if span_bits <= 64 {
-            let first_byte = self.bit_position >> 3;
-            let byte_count = (span_bits + 7) >> 3;
-            let Some(bytes) = self.bytes.get(first_byte..first_byte + byte_count) else {
-                bail!("truncated avatar delta bitstream");
-            };
-            let mut window = 0u64;
-            for (index, byte) in bytes.iter().copied().enumerate() {
-                window |= u64::from(byte) << (index * 8);
-            }
-            let mask = if count == 64 {
-                u64::MAX
-            } else {
-                (1u64 << count) - 1
-            };
-            let value = (window >> bit_shift) & mask;
-            self.bit_position += count;
-            return Ok(value);
-        }
-
-        // Current channel widths fit in a single aligned u64 window. Retain the
-        // original bounded behavior for any future wider private caller.
-        let mut value = 0u64;
-        for i in 0..count {
-            let bit = self.bit_position + i;
-            if ((self.bytes[bit >> 3] >> (bit & 7)) & 1) != 0 {
-                value |= 1u64 << i;
-            }
-        }
+        let Some(value) = bits::read(self.bytes, self.bit_position, count) else {
+            bail!("truncated avatar delta bitstream");
+        };
         self.bit_position += count;
         Ok(value)
     }
