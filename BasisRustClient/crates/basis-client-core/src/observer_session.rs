@@ -85,13 +85,18 @@ impl ObserverSession {
         let mut published = None;
         let mut deadline = None;
         while !shutdown.is_requested() {
+            let elected = self.elected_id(&clients).await;
+            // Election can wait for the population or peer lock. Check the marker
+            // afterwards, before a disconnect can erase an ID the server latched.
             if deadline.is_none() && marker.as_ref().is_none_or(|p| p.exists()) {
+                if published.is_some() {
+                    break;
+                }
                 deadline = Some(time::Instant::now() + window);
             }
             if deadline.is_some_and(|end| time::Instant::now() >= end) {
                 break;
             }
-            let elected = self.elected_id(&clients).await;
             if elected != published {
                 write_observer_id(&path, elected)
                     .with_context(|| format!("publishing observer ID {}", path.display()))?;
@@ -208,6 +213,13 @@ impl ObserverSession {
     }
 }
 
+/// Clear a previous run before connecting any peers. The server can start
+/// reading the file before the background publisher gets its first poll.
+pub(super) fn reset_observer_id(path: &Path) -> Result<()> {
+    write_observer_id(path, None)
+        .with_context(|| format!("clearing previous observer ID {}", path.display()))
+}
+
 fn write_observer_id(path: &Path, peer: Option<u16>) -> std::io::Result<()> {
     let Some(peer) = peer else {
         return match std::fs::remove_file(path) {
@@ -319,7 +331,12 @@ mod tests {
                     time::sleep(Duration::from_millis(5)).await;
                 }
                 elect();
+                while !id.exists() {
+                    time::sleep(Duration::from_millis(5)).await;
+                }
+                // The first poll after the marker sees a disconnected owner.
                 std::fs::write(&marker, "").unwrap();
+                session.release(key);
             }
             task.await.unwrap().unwrap();
         })

@@ -4,7 +4,7 @@ use crate::config::{
 };
 use crate::image_benchmark::{ImageBenchmarkOptions, ImageBenchmarkSession};
 use crate::observer::AvatarObserver;
-use crate::observer_session::ObserverSession;
+use crate::observer_session::{reset_observer_id, ObserverSession};
 use crate::shutdown::Shutdown;
 use crate::simulation::{CadenceOptions, SpawnLayout};
 use crate::transport::{ConnectOptions, MaintenanceOptions};
@@ -31,6 +31,9 @@ impl ClientRun {
         };
         configure_sessions(&mut config, &args);
         config.image_benchmark = image_options.map(ImageBenchmarkSession::new).transpose()?;
+        if let (Some(_), Some(path)) = (&config.observer_session, &settings.observer_file) {
+            reset_observer_id(path)?;
+        }
 
         Ok(Self {
             clients: Arc::new(Mutex::new(Vec::with_capacity(config.client_count))),
@@ -247,6 +250,24 @@ mod tests {
         assert!(config.observer_session.is_none());
         assert_eq!(config.avatar_observe_radius, 40.0);
         assert_eq!(config.observe_avatar_window, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn only_an_observing_run_clears_a_stale_id_before_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = dir.path().join("observer.id");
+        std::fs::write(&id, "65535").unwrap();
+        for observing in [false, true] {
+            let mut settings = EnvSettings::read(|_| None, 1);
+            settings.observer_file = Some(id.clone());
+            let args = ClientOptions {
+                config: dir.path().join("Config.xml"),
+                observe_avatar_csv: observing.then(|| dir.path().join("avatar.csv")),
+                ..ClientOptions::default()
+            };
+            ClientRun::prepare(args, settings, Shutdown::new(), None).unwrap();
+            assert_eq!(id.exists(), !observing);
+        }
     }
 
     #[test]
