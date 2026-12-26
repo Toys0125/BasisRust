@@ -365,10 +365,7 @@ async fn actual_clients_forward_avatar_state_and_exact_opus_payload_to_other_pee
                 }
                 assert_eq!(live.server.player_count(), 2);
                 for peer in live.server.authenticated_peers.iter() {
-                    assert_eq!(
-                        live.server.voice_recipients.get(peer.key()).unwrap().len(),
-                        1
-                    );
+                    assert_eq!(live.server.voice_recipient_count(*peer.key()), Some(1));
                 }
                 // Let the real observer apply a later update before quitting; the wire capture itself
                 // runs before proxy delivery, so it alone cannot establish client-side application.

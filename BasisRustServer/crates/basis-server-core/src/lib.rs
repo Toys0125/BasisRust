@@ -477,55 +477,69 @@ impl Statistics {
     }
 }
 
+/// A clone is a single reference to the running server. Only resources that
+/// also outlive a borrow of the server (for example transport callbacks)
+/// require an independent shared owner.
 #[derive(Clone)]
-pub struct ServerState {
+pub struct ServerState(Arc<ServerStateInner>);
+
+impl std::ops::Deref for ServerState {
+    type Target = ServerStateInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+pub struct ServerStateInner {
     pub config: Arc<RwLock<ServerConfig>>,
-    config_path: Arc<PathBuf>,
+    config_path: PathBuf,
     pub transport: TransportHandle,
     pub authenticated_peers: Arc<DashMap<PeerId, ConnectedPeer>>,
-    join_broadcast: Arc<Mutex<JoinBroadcastState>>,
-    join_delivery: Arc<tokio::sync::Mutex<()>>,
+    join_broadcast: Mutex<JoinBroadcastState>,
+    join_delivery: tokio::sync::Mutex<()>,
     pending_identity: Arc<DashMap<PeerId, PendingIdentity>>,
     admission_slots: Arc<Semaphore>,
-    admission_commit: Arc<Mutex<()>>,
+    admission_commit: Mutex<()>,
     admissions_per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
     pub permissions: PermissionManager,
     pub database: PersistentDatabase,
     pub player_storage: Option<Arc<dyn PlayerStorageBackend>>,
     pub resources: ResourceState,
     // Keep resource commits and their reliable messages in the same order.
-    resource_operations: Arc<tokio::sync::Mutex<()>>,
+    resource_operations: tokio::sync::Mutex<()>,
     pub net_ids: NetIdState,
     pub ownership: OwnershipState,
     pub content_share: ContentShareState,
     pub pip: PipState,
-    pub voice_recipients: Arc<DashMap<PeerId, Vec<PeerId>>>,
+    #[cfg(test)]
+    voice_recipients: DashMap<PeerId, Vec<PeerId>>,
     // Routing captures connection incarnations when recipients are configured.
-    // The public ID map remains a derived diagnostic view.
     voice_recipient_sessions: Arc<DashMap<PeerId, Arc<Vec<PeerSession>>>>,
     pub message_subscriptions: Arc<DashMap<PeerId, HashSet<u16>>>,
     uplink_delta_states: Arc<DashMap<PeerId, UplinkDeltaState>>,
     scene_egress: Arc<DashMap<PeerId, SceneEgressBucket>>,
     upload_budget: Arc<upload_budget::UploadBudget>,
-    scene_relay: Option<Arc<scene_relay::SceneRelay>>,
-    image_governor: Arc<image_governor::ImageBandwidthGovernor<PeerSession>>,
-    image_cache: Arc<Mutex<image_cache::ImageCache>>,
+    scene_relay: Option<scene_relay::SceneRelay>,
+    image_governor: image_governor::ImageBandwidthGovernor<PeerSession>,
+    image_cache: Mutex<image_cache::ImageCache>,
     jiggle_buckets: Arc<Mutex<HashMap<PeerId, JiggleTokenBucket>>>,
-    error_report_hashes: Arc<DashMap<String, HashSet<u64>>>,
+    error_report_hashes: DashMap<String, HashSet<u64>>,
     pub avatar_sync: AvatarSyncSystem,
     pub p2p_broker: p2p::P2pBroker,
     pub moderation: ModerationLists,
     pub global_state: Arc<RwLock<GlobalState>>,
-    admin_runtime: Arc<admin_runtime::AdminRuntime>,
+    admin_runtime: admin_runtime::AdminRuntime,
     pub statistics: Statistics,
-    pending_leaves: Arc<Mutex<Vec<PeerId>>>,
-    retiring_peer_ids: Arc<DashMap<PeerId, ()>>,
+    pending_leaves: Mutex<Vec<PeerId>>,
+    #[cfg(test)]
+    retiring_peer_ids: DashMap<PeerId, ()>,
     shutdown: Arc<AtomicBool>,
-    tick_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
-    workers: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
-    disconnect_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
-    identity_timer_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
-    realtime_threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    tick_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    workers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    disconnect_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    identity_timer_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    realtime_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 fn avatar_sync_config(config: &ServerConfig) -> AvatarSyncConfig {
@@ -616,11 +630,98 @@ impl ServerState {
     /// The configured backend is initialized once at startup. Initialization
     /// failures stop startup so enabled storage is never silently unavailable.
     pub async fn start_with_config_path_and_storage_registry(
-        mut config: ServerConfig,
+        config: ServerConfig,
         base_dir: &Path,
         config_path: &Path,
         registry: StorageBackendRegistry,
     ) -> Result<(Self, oneshot::Sender<()>)> {
+        let (mut state, events) = Self::prepare(config, base_dir, config_path, registry).await?;
+        let transport = &state.transport;
+        let lifecycle_events =
+            transport.enable_lifecycle_event_queues(MAX_LIFECYCLE_EVENTS, MAX_LIFECYCLE_EVENTS)?;
+        let (ordered_events, critical_events) =
+            transport.enable_ordered_admission(OrderedAdmissionConfig {
+                regular_capacity: MAX_PENDING_ORDERED_EVENTS,
+                critical_capacity: MAX_CRITICAL_ORDERED_EVENTS,
+                per_lane: MAX_PENDING_ORDERED_PER_LANE,
+                per_peer: MAX_PENDING_ORDERED_PER_PEER,
+                critical_per_lane: 2,
+                critical_per_peer: 2,
+                critical_channel: channels::AUTH_IDENTITY,
+            })?;
+        state.scene_relay = match scene_relay::SceneRelay::from_env(
+            &state.transport,
+            state.authenticated_peers.clone(),
+        ) {
+            Ok(relay) => relay,
+            Err(error) => {
+                Self(Arc::new(state)).shutdown().await?;
+                return Err(error.context("starting scene relay"));
+            }
+        };
+        let state = Self(Arc::new(state));
+        let tick_thread = match state.avatar_sync.spawn_tick_loop(
+            state.transport.clone(),
+            state.shutdown.clone(),
+            {
+                let peers = state.authenticated_peers.clone();
+                move || peers.iter().map(|entry| *entry.key()).collect()
+            },
+        ) {
+            Ok(thread) => thread,
+            Err(error) => {
+                state.shutdown().await?;
+                return Err(anyhow::Error::from(error).context("starting avatar tick thread"));
+            }
+        };
+        *state.tick_thread.lock() = Some(tick_thread);
+        match realtime::start(&state) {
+            Ok(threads) => *state.realtime_threads.lock() = threads,
+            Err(error) => {
+                state.shutdown().await?;
+                return Err(error.context("starting realtime threads"));
+            }
+        }
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        state.workers.lock().extend([
+            departures::spawn_leave_broadcast_loop(state.clone()),
+            spawn_image_replay_loop(state.clone()),
+            spawn_content_expiry_loop(state.clone()),
+            admin_runtime::spawn_permission_updates(state.clone()),
+            tokio::spawn(event_loop(
+                state.clone(),
+                events,
+                ordered_events,
+                critical_events,
+                lifecycle_events,
+                shutdown_rx,
+            )),
+            spawn_database_snapshot_loop(state.database.clone(), state.shutdown.clone()),
+            // Keep lifecycle maintenance after the existing worker entries: some
+            // lifecycle tests intentionally control worker index zero.
+            spawn_p2p_lifecycle_loop(state.clone()),
+        ]);
+        let start_api = {
+            let config = state.config.read();
+            config.api_enabled && !config.api_key.is_empty()
+        };
+        if start_api {
+            if let Err(error) = rest_api::start_rest_api_server(state.clone()).await {
+                let _ = state.shutdown().await;
+                return Err(error.context("starting REST management API"));
+            }
+        }
+        Ok((state, shutdown_tx))
+    }
+
+    /// Bind once and initialize the shared services before assigning event
+    /// receivers to workers. White-box tests can drive the same socket manually.
+    async fn prepare(
+        mut config: ServerConfig,
+        base_dir: &Path,
+        config_path: &Path,
+        registry: StorageBackendRegistry,
+    ) -> Result<(ServerStateInner, mpsc::Receiver<ServerEvent>)> {
         config.validate_startup()?;
         // RejoinOnly's captured population is session-only; a restart unlocks it.
         if config.basis_user_restriction_mode == BasisUserRestrictionMode::RejoinOnly {
@@ -689,18 +790,6 @@ impl ServerState {
             &basis_transport::TransportConfig::from(&config),
         )
         .await?;
-        let lifecycle_events =
-            transport.enable_lifecycle_event_queues(MAX_LIFECYCLE_EVENTS, MAX_LIFECYCLE_EVENTS)?;
-        let (ordered_events, critical_events) =
-            transport.enable_ordered_admission(OrderedAdmissionConfig {
-                regular_capacity: MAX_PENDING_ORDERED_EVENTS,
-                critical_capacity: MAX_CRITICAL_ORDERED_EVENTS,
-                per_lane: MAX_PENDING_ORDERED_PER_LANE,
-                per_peer: MAX_PENDING_ORDERED_PER_PEER,
-                critical_per_lane: 2,
-                critical_per_peer: 2,
-                critical_channel: channels::AUTH_IDENTITY,
-            })?;
         transport.set_compact_merge_send(config.compact_merged);
         info!("server listening on {}", transport.local_addr()?);
         if !config.nat_punch_enabled {
@@ -713,16 +802,16 @@ impl ServerState {
         let mut avatar_sync = AvatarSyncSystem::new(avatar_sync_config(&config));
         avatar_sync.set_offloaded_pairs(p2p_broker.offloaded_pairs());
 
-        let mut state = Self {
+        let state = ServerStateInner {
             config: Arc::new(RwLock::new(config.clone())),
-            config_path: Arc::new(config_path.to_path_buf()),
+            config_path: config_path.to_path_buf(),
             transport,
             authenticated_peers: Arc::new(DashMap::new()),
-            join_broadcast: Arc::new(Mutex::new(JoinBroadcastState::default())),
-            join_delivery: Arc::new(tokio::sync::Mutex::new(())),
+            join_broadcast: Mutex::new(JoinBroadcastState::default()),
+            join_delivery: tokio::sync::Mutex::new(()),
             pending_identity: Arc::new(DashMap::new()),
             admission_slots: Arc::new(Semaphore::new(MAX_PENDING_ADMISSIONS)),
-            admission_commit: Arc::new(Mutex::new(())),
+            admission_commit: Mutex::new(()),
             admissions_per_ip: Arc::new(Mutex::new(HashMap::new())),
             permissions,
             database,
@@ -732,97 +821,69 @@ impl ServerState {
             ownership: OwnershipState::default(),
             content_share: ContentShareState::default(),
             pip: PipState::default(),
-            voice_recipients: Arc::new(DashMap::new()),
+            #[cfg(test)]
+            voice_recipients: DashMap::new(),
             voice_recipient_sessions: Arc::new(DashMap::new()),
             message_subscriptions: Arc::new(DashMap::new()),
-            resource_operations: Arc::new(tokio::sync::Mutex::new(())),
+            resource_operations: tokio::sync::Mutex::new(()),
             uplink_delta_states: Arc::new(DashMap::new()),
             scene_egress: Arc::new(DashMap::new()),
             upload_budget: Arc::new(upload_budget::UploadBudget::new(
                 config.max_upload_bytes_per_second_per_player,
             )),
             scene_relay: None,
-            image_governor: Arc::new(image_governor::ImageBandwidthGovernor::default()),
-            image_cache: Arc::new(Mutex::new(image_cache::ImageCache::default())),
+            image_governor: image_governor::ImageBandwidthGovernor::default(),
+            image_cache: Mutex::new(image_cache::ImageCache::default()),
             jiggle_buckets: Arc::new(Mutex::new(HashMap::new())),
-            error_report_hashes: Arc::new(DashMap::new()),
+            error_report_hashes: DashMap::new(),
             avatar_sync,
             p2p_broker,
             moderation,
             global_state: Arc::new(RwLock::new(GlobalState::from(&config))),
-            admin_runtime: Arc::new(admin_runtime),
+            admin_runtime,
             statistics: Statistics::new(config.health_include_extended_metrics),
-            pending_leaves: Arc::new(Mutex::new(Vec::new())),
-            retiring_peer_ids: Arc::new(DashMap::new()),
+            pending_leaves: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            retiring_peer_ids: DashMap::new(),
             shutdown: Arc::new(AtomicBool::new(false)),
-            tick_thread: Arc::new(Mutex::new(None)),
-            workers: Arc::new(Mutex::new(Vec::new())),
-            disconnect_tasks: Arc::new(Mutex::new(Vec::new())),
-            identity_timer_tasks: Arc::new(Mutex::new(Vec::new())),
-            realtime_threads: Arc::new(Mutex::new(Vec::new())),
+            tick_thread: Mutex::new(None),
+            workers: Mutex::new(Vec::new()),
+            disconnect_tasks: Mutex::new(Vec::new()),
+            identity_timer_tasks: Mutex::new(Vec::new()),
+            realtime_threads: Mutex::new(Vec::new()),
         };
-        state.scene_relay = match scene_relay::SceneRelay::from_env(
-            &state.transport,
-            state.authenticated_peers.clone(),
-        ) {
-            Ok(relay) => relay.map(Arc::new),
-            Err(error) => {
-                state.shutdown().await?;
-                return Err(error.context("starting scene relay"));
-            }
-        };
-        let tick_thread = match state.avatar_sync.spawn_tick_loop(
-            state.transport.clone(),
-            state.shutdown.clone(),
-            {
-                let peers = state.authenticated_peers.clone();
-                move || peers.iter().map(|entry| *entry.key()).collect()
-            },
-        ) {
-            Ok(thread) => thread,
-            Err(error) => {
-                state.shutdown().await?;
-                return Err(anyhow::Error::from(error).context("starting avatar tick thread"));
-            }
-        };
-        *state.tick_thread.lock() = Some(tick_thread);
-        match realtime::start(&state) {
-            Ok(threads) => *state.realtime_threads.lock() = threads,
-            Err(error) => {
-                state.shutdown().await?;
-                return Err(error.context("starting realtime threads"));
-            }
-        }
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        state.workers.lock().extend([
-            departures::spawn_leave_broadcast_loop(state.clone()),
-            spawn_image_replay_loop(state.clone()),
-            spawn_content_expiry_loop(state.clone()),
-            admin_runtime::spawn_permission_updates(state.clone()),
-            tokio::spawn(event_loop(
-                state.clone(),
-                events,
-                ordered_events,
-                critical_events,
-                lifecycle_events,
-                shutdown_rx,
-            )),
-            spawn_database_snapshot_loop(state.database.clone(), state.shutdown.clone()),
-            // Keep lifecycle maintenance after the existing worker entries: some
-            // lifecycle tests intentionally control worker index zero.
-            spawn_p2p_lifecycle_loop(state.clone()),
-        ]);
-        if config.api_enabled && !config.api_key.is_empty() {
-            if let Err(error) = rest_api::start_rest_api_server(state.clone()).await {
-                let _ = state.shutdown().await;
-                return Err(error.context("starting REST management API"));
-            }
-        }
-        Ok((state, shutdown_tx))
+        Ok((state, events))
+    }
+
+    #[cfg(test)]
+    async fn manual_ingress(mut config: ServerConfig) -> (Self, mpsc::Receiver<ServerEvent>) {
+        config.has_file_support = false;
+        config.override_auto_discovery_of_ipv = true;
+        config.ipv4_address = "127.0.0.1".into();
+        config.set_port = 0;
+        config.health_include_extended_metrics = true;
+        let base_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let (state, events) = Self::prepare(
+            config,
+            &base_dir,
+            &base_dir.join("config.xml"),
+            StorageBackendRegistry::default(),
+        )
+        .await
+        .unwrap();
+        (Self(Arc::new(state)), events)
     }
 
     pub fn player_count(&self) -> usize {
         self.authenticated_peers.len()
+    }
+
+    /// Number of live connections configured for a sender. An absent entry
+    /// means that no recipient list has been published for this sender yet.
+    pub fn voice_recipient_count(&self, sender: PeerId) -> Option<usize> {
+        self.voice_recipient_sessions
+            .get(&sender)
+            .map(|sessions| sessions.len())
     }
 
     /// Image relays refused and payload bytes avoided, including fan-out.
@@ -2755,14 +2816,13 @@ pub(crate) async fn request_disconnect(
     if !state.transport.disconnect_session(session, reason).await? {
         return Ok(());
     }
-    let disconnect_tasks = state.disconnect_tasks.clone();
     let cleanup_state = state.clone();
     let session = session.clone();
     let task = tokio::spawn(async move {
         session.wait_for_read_leases().await;
         handle_disconnect(&cleanup_state, &session, DisconnectReason::Remote).await;
     });
-    let mut tasks = disconnect_tasks.lock();
+    let mut tasks = state.disconnect_tasks.lock();
     tasks.retain(|task| !task.is_finished());
     tasks.push(task);
     Ok(())
@@ -3109,6 +3169,7 @@ async fn handle_disconnect(state: &ServerState, session: &PeerSession, reason: D
         .map(|peer_state| peer_state.metadata.player_uuid.clone())
         .unwrap_or_default();
     state.pending_identity.remove(&peer);
+    #[cfg(test)]
     state.voice_recipients.remove(&peer);
     state.voice_recipient_sessions.remove(&peer);
     state.message_subscriptions.remove(&peer);
@@ -3195,6 +3256,7 @@ async fn handle_disconnect(state: &ServerState, session: &PeerSession, reason: D
         if let Some(relay) = &state.scene_relay {
             relay.refresh_roster(&state.authenticated_peers);
         }
+        #[cfg(test)]
         state.retiring_peer_ids.insert(peer, ());
         // Admission is closed and authentication removed. Installers hold target
         // leases through publication; cleanup drained those leases before pruning.
@@ -3207,8 +3269,11 @@ async fn handle_disconnect(state: &ServerState, session: &PeerSession, reason: D
                         .cloned()
                         .collect(),
                 );
-                let ids = recipients.iter().map(PeerSession::peer_id).collect();
-                state.voice_recipients.insert(*recipients.key(), ids);
+                #[cfg(test)]
+                state.voice_recipients.insert(
+                    *recipients.key(),
+                    recipients.iter().map(PeerSession::peer_id).collect(),
+                );
             }
         }
         info!("peer removed: {peer} ({reason:?})");
@@ -4948,6 +5013,7 @@ fn install_voice_recipients(state: &ServerState, peer: PeerId, ids: Vec<PeerId>)
             sessions.shrink_to_fit();
             *entry = Arc::new(sessions);
         }
+        #[cfg(test)]
         if !unchanged || !state.voice_recipients.contains_key(&peer) {
             state
                 .voice_recipients
@@ -7314,20 +7380,20 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_saves_before_worker_wait_and_again_after_final_updates() {
-        let path =
-            std::env::temp_dir().join(format!("basis-core-shutdown-{}.json", uuid::Uuid::new_v4()));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory
+            .path()
+            .join(ServerConfig::CONFIG_FOLDER_NAME)
+            .join("database.json");
         let config = ServerConfig {
-            has_file_support: false,
+            has_file_support: true,
             use_auth: false,
             set_port: 0,
             override_auto_discovery_of_ipv: true,
             ipv4_address: "127.0.0.1".into(),
             ..ServerConfig::default()
         };
-        let (mut server, _shutdown_tx) = ServerState::start(config, &std::env::temp_dir())
-            .await
-            .unwrap();
-        server.database = PersistentDatabase::file_backed(&path);
+        let (server, _shutdown_tx) = ServerState::start(config, directory.path()).await.unwrap();
         server
             .database
             .add_or_update(basis_server_storage::BasisData {
@@ -7366,7 +7432,7 @@ mod tests {
         assert!(saved.get("final").is_some());
         assert!(server.workers.lock().is_empty());
         assert!(server.tick_thread.lock().is_none());
-        std::fs::remove_file(path).unwrap();
+        assert!(Arc::ptr_eq(&server.0, &server.clone().0));
     }
 
     #[test]

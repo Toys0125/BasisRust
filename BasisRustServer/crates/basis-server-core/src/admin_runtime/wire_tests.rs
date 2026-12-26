@@ -869,12 +869,18 @@ async fn wait_for_peer_id_recycle(state: &ServerState, peer: PeerId) {
     .expect("peer ID retirement marker must drain");
 }
 
-async fn replace_leave_worker(state: &ServerState) {
-    let old_worker = state.workers.lock().remove(0);
-    old_worker.abort();
-    assert!(old_worker.await.unwrap_err().is_cancelled());
-    let new_worker = crate::departures::spawn_leave_broadcast_loop(state.clone());
-    state.workers.lock().insert(0, new_worker);
+async fn manual_ingress() -> (ServerState, mpsc::Receiver<basis_transport::ServerEvent>) {
+    let (state, events) = ServerState::manual_ingress(crate::ServerConfig {
+        use_auth: false,
+        use_auth_identity: false,
+        ..crate::ServerConfig::default()
+    })
+    .await;
+    state
+        .workers
+        .lock()
+        .push(crate::departures::spawn_leave_broadcast_loop(state.clone()));
+    (state, events)
 }
 
 #[tokio::test]
@@ -2119,15 +2125,8 @@ async fn saturated_ordered_lane_does_not_block_other_control_or_disconnects() {
 
 #[tokio::test]
 async fn saturated_ordinary_handlers_do_not_block_transport_lifecycle_cleanup() {
-    let (mut state, shutdown, _) = super::tests::test_server(false).await;
-    let (transport, transport_events) =
-        basis_transport::TransportHandle::bind_with_statistics_options(
-            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
-            true,
-            true,
-        )
-        .await
-        .unwrap();
+    let (state, transport_events) = manual_ingress().await;
+    let transport = state.transport.clone();
     let (ordered_receiver, critical_receiver) = transport
         .enable_ordered_admission(basis_transport::OrderedAdmissionConfig {
             regular_capacity: crate::MAX_PENDING_ORDERED_EVENTS,
@@ -2140,7 +2139,6 @@ async fn saturated_ordinary_handlers_do_not_block_transport_lifecycle_cleanup() 
         })
         .unwrap();
     let lifecycle_receivers = transport.enable_lifecycle_event_queues(256, 256).unwrap();
-    state.transport = transport.clone();
 
     let worker_limit = std::thread::available_parallelism()
         .map(|count| (count.get() * 4).clamp(8, 256))
@@ -2230,20 +2228,13 @@ async fn saturated_ordinary_handlers_do_not_block_transport_lifecycle_cleanup() 
         .unwrap();
     wait_for_disconnect_cleanups(&state).await;
     state.shutdown().await.unwrap();
-    let _ = shutdown.send(());
     drop(transport_events);
 }
 
 #[tokio::test]
 async fn held_disconnect_leases_do_not_block_new_connections_or_reuse_peer_ids_early() {
-    let (mut state, shutdown, _) = super::tests::test_server(false).await;
-    let (transport, events) = basis_transport::TransportHandle::bind_with_statistics_options(
-        std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
-        true,
-        true,
-    )
-    .await
-    .unwrap();
+    let (state, events) = manual_ingress().await;
+    let transport = state.transport.clone();
     let (ordered_events, critical_events) = transport
         .enable_ordered_admission(basis_transport::OrderedAdmissionConfig {
             regular_capacity: crate::MAX_PENDING_ORDERED_EVENTS,
@@ -2256,8 +2247,6 @@ async fn held_disconnect_leases_do_not_block_new_connections_or_reuse_peer_ids_e
         })
         .unwrap();
     let lifecycle_events = transport.enable_lifecycle_event_queues(256, 256).unwrap();
-    state.transport = transport.clone();
-    replace_leave_worker(&state).await;
 
     let (disconnect_started_tx, mut disconnect_started_rx) = mpsc::unbounded_channel();
     let (disconnect_done_tx, mut disconnect_done_rx) = mpsc::unbounded_channel();
@@ -2381,19 +2370,12 @@ async fn held_disconnect_leases_do_not_block_new_connections_or_reuse_peer_ids_e
         .unwrap();
     wait_for_disconnect_cleanups(&state).await;
     state.shutdown().await.unwrap();
-    let _ = shutdown.send(());
 }
 
 #[tokio::test]
 async fn shutdown_drains_queued_transport_disconnects_after_lifecycle_workers_free() {
-    let (mut state, shutdown, _) = super::tests::test_server(false).await;
-    let (transport, events) = basis_transport::TransportHandle::bind_with_statistics_options(
-        std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
-        true,
-        true,
-    )
-    .await
-    .unwrap();
+    let (state, events) = manual_ingress().await;
+    let transport = state.transport.clone();
     let (ordered_events, critical_events) = transport
         .enable_ordered_admission(basis_transport::OrderedAdmissionConfig {
             regular_capacity: crate::MAX_PENDING_ORDERED_EVENTS,
@@ -2425,7 +2407,6 @@ async fn shutdown_drains_queued_transport_disconnects_after_lifecycle_workers_fr
             }
         }
     });
-    state.transport = transport.clone();
 
     let release = Arc::new(tokio::sync::Semaphore::new(0));
     let handler_release = release.clone();
@@ -2564,7 +2545,6 @@ async fn shutdown_drains_queued_transport_disconnects_after_lifecycle_workers_fr
     lifecycle_relay.abort();
     let _ = lifecycle_relay.await;
     state.shutdown().await.unwrap();
-    let _ = shutdown.send(());
 }
 
 #[tokio::test]
@@ -2688,15 +2668,8 @@ async fn signed_identity_uses_reserved_workers_when_ordinary_workers_are_full() 
 
 #[tokio::test]
 async fn replacement_session_releases_old_ordered_admissions_before_new_lane_progress() {
-    let (mut state, shutdown, _) = super::tests::test_server(false).await;
-    let (transport, legacy_events) =
-        basis_transport::TransportHandle::bind_with_statistics_options(
-            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
-            true,
-            true,
-        )
-        .await
-        .unwrap();
+    let (state, legacy_events) = manual_ingress().await;
+    let transport = state.transport.clone();
     let (mut ordered_events, _critical_events) = transport
         .enable_ordered_admission(basis_transport::OrderedAdmissionConfig {
             regular_capacity: 3,
@@ -2709,8 +2682,6 @@ async fn replacement_session_releases_old_ordered_admissions_before_new_lane_pro
         })
         .unwrap();
     let mut lifecycle_events = transport.enable_lifecycle_event_queues(16, 16).unwrap();
-    state.transport = transport.clone();
-    replace_leave_worker(&state).await;
 
     // Run only connection admission. Ordered envelopes below stay in the explicit
     // lane queues, modeling the dispatcher with no ordinary worker slots available.
@@ -2847,20 +2818,13 @@ async fn replacement_session_releases_old_ordered_admissions_before_new_lane_pro
         .unwrap()
         .unwrap();
     state.shutdown().await.unwrap();
-    let _ = shutdown.send(());
     drop((legacy_events, old_client, new_client));
 }
 
 #[tokio::test]
 async fn ordered_udp_burst_backpressures_and_retries_in_fifo_order() {
-    let (mut state, shutdown, _) = super::tests::test_server(false).await;
-    let (transport, events) = basis_transport::TransportHandle::bind_with_statistics_options(
-        std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
-        true,
-        true,
-    )
-    .await
-    .unwrap();
+    let (state, events) = manual_ingress().await;
+    let transport = state.transport.clone();
     let (ordered_receiver, critical_receiver) = transport
         .enable_ordered_admission(basis_transport::OrderedAdmissionConfig {
             regular_capacity: crate::MAX_PENDING_ORDERED_EVENTS,
@@ -2872,7 +2836,6 @@ async fn ordered_udp_burst_backpressures_and_retries_in_fifo_order() {
             critical_channel: channels::AUTH_IDENTITY,
         })
         .unwrap();
-    state.transport = transport.clone();
 
     let release = Arc::new(tokio::sync::Notify::new());
     let handler_release = release.clone();
@@ -2985,5 +2948,4 @@ async fn ordered_udp_burst_backpressures_and_retries_in_fifo_order() {
         .unwrap()
         .unwrap();
     state.shutdown().await.unwrap();
-    let _ = shutdown.send(());
 }

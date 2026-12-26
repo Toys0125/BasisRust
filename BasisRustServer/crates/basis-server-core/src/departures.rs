@@ -184,6 +184,7 @@ pub(super) async fn flush_pending_leaves(state: &ServerState) {
     if !state.shutdown.load(Ordering::Relaxed) {
         for peer in leaves {
             state.transport.recycle_peer_id(peer);
+            #[cfg(test)]
             state.retiring_peer_ids.remove(&peer);
         }
     }

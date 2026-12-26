@@ -512,12 +512,8 @@ mod tests {
             max_upload_bytes_per_second_per_player: 100,
             ..ServerConfig::default()
         };
-        let (original, _shutdown) = ServerState::start(config, &std::env::temp_dir())
-            .await
-            .unwrap();
-        let (transport, mut events) = TransportHandle::bind("127.0.0.1:0".parse().unwrap())
-            .await
-            .unwrap();
+        let (server, mut events) = ServerState::manual_ingress(config).await;
+        let transport = server.transport.clone();
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socket
             .connect(transport.local_addr().unwrap())
@@ -542,8 +538,6 @@ mod tests {
         let session = transport.accept_session(&request).await.unwrap();
         let mut buffer = [0; 1024];
         socket.recv(&mut buffer).await.unwrap();
-        let mut server = original.clone();
-        server.transport = transport.clone();
         let mut peer = crate::tests::test_connected_peer(session.peer_id());
         peer.session = Some(session.clone());
         assert!(server
@@ -575,8 +569,7 @@ mod tests {
             .contains("Application upload rate limit exceeded"));
         assert_eq!(server.upload_budget_snapshot().reliable_rejections, 1);
         assert!(transport.peer_session(session.peer_id()).is_none());
-        original.shutdown().await.unwrap();
-        transport.shutdown();
+        server.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -601,12 +594,8 @@ mod tests {
             max_upload_bytes_per_second_per_player: 62_000,
             ..ServerConfig::default()
         };
-        let (original, _) = ServerState::start(config, &std::env::temp_dir())
-            .await
-            .unwrap();
-        let (transport, mut events) = TransportHandle::bind("127.0.0.1:0".parse().unwrap())
-            .await
-            .unwrap();
+        let (server, mut events) = ServerState::manual_ingress(config).await;
+        let transport = server.transport.clone();
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socket
             .connect(transport.local_addr().unwrap())
@@ -631,8 +620,6 @@ mod tests {
         let session = transport.accept_session(&request).await.unwrap();
         let mut buffer = [0; 1024];
         socket.recv(&mut buffer).await.unwrap();
-        let mut server = original.clone();
-        server.transport = transport.clone();
         let mut peer = crate::tests::test_connected_peer(session.peer_id());
         peer.session = Some(session.clone());
         server.authenticated_peers.insert(peer.id, peer);
@@ -736,7 +723,6 @@ mod tests {
         assert_eq!(rejected.rejected_bytes, PAYLOAD_BYTES as u64);
         assert_eq!(rejected.reliable_rejections, 1);
         assert_eq!(rejected.oversized_reliable_messages, 1);
-        original.shutdown().await.unwrap();
-        transport.shutdown();
+        server.shutdown().await.unwrap();
     }
 }
