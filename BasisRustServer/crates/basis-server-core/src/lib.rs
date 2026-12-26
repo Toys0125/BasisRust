@@ -155,6 +155,7 @@ impl std::ops::Deref for ServerState {
 
 pub struct ServerStateInner {
     pub config: Arc<RwLock<ServerConfig>>,
+    base_dir: PathBuf,
     config_path: PathBuf,
     pub transport: TransportHandle,
     pub authenticated_peers: Arc<DashMap<PeerId, ConnectedPeer>>,
@@ -473,6 +474,7 @@ impl ServerState {
 
         let state = ServerStateInner {
             config: Arc::new(RwLock::new(config.clone())),
+            base_dir: base_dir.to_path_buf(),
             config_path: config_path.to_path_buf(),
             transport,
             authenticated_peers: Arc::new(DashMap::new()),

@@ -407,12 +407,7 @@ async fn handle_error_report_event(
         }
     }
 
-    let base_dir = state
-        .config_path
-        .parent()
-        .and_then(Path::parent)
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
+    let base_dir = state.base_dir.clone();
     let file_name = format!("{}.jsonl", sanitize_log_file_name(&uuid));
     let time_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)

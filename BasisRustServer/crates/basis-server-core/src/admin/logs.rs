@@ -23,12 +23,7 @@ pub(super) async fn send_log_bundle(state: &ServerState, peer: PeerId) -> Result
         return Ok(());
     }
 
-    let base_dir = state
-        .config_path
-        .parent()
-        .and_then(Path::parent)
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
+    let base_dir = state.base_dir.clone();
     let prepared = tokio::task::spawn_blocking(move || build_log_bundle(&base_dir))
         .await
         .context("joining log bundle worker")??;
@@ -217,12 +212,7 @@ pub(super) async fn delete_all_logs(state: &ServerState, peer: PeerId) -> Result
         .await?;
         return Ok(());
     }
-    let base_dir = state
-        .config_path
-        .parent()
-        .and_then(Path::parent)
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
+    let base_dir = state.base_dir.clone();
     let deleted = tokio::task::spawn_blocking(move || -> Result<usize> {
         let mut deleted = 0usize;
         deleted += delete_directory_files(&base_dir.join(ServerConfig::LOGS_FOLDER_NAME))?;

@@ -502,6 +502,63 @@ async fn oversized_existing_library_starts_and_can_be_reduced_without_data_loss(
 }
 
 #[tokio::test]
+async fn logs_and_crash_reports_use_the_server_base_with_an_external_config() {
+    use crate::test_support::{admin_mode, session_for_uuid, Client};
+
+    let base = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let config_path = other.path().join("config/config.xml");
+    for root in [base.path(), other.path()] {
+        fs::create_dir_all(root.join("logs")).unwrap();
+        fs::write(root.join("logs/server.log"), "log").unwrap();
+    }
+    let config = ServerConfig {
+        crash_reporting_enabled: true,
+        ..test_config(true)
+    };
+    config.save(&config_path).unwrap();
+    let (state, _shutdown) = ServerState::start_with_config_path(config, base.path(), &config_path)
+        .await
+        .unwrap();
+    let mut client = Client::connect(&state, "reporter").await;
+    let (peer, _) = session_for_uuid(&state, "reporter");
+    let mut event = NetWriter::new();
+    event.put_u8(channels::EVENT_TYPE_ERROR_REPORT);
+    event.put_u8(2);
+    event
+        .put_bytes_with_length(b"\0system\0message\0stack")
+        .unwrap();
+    crate::relays::relay_event(&state, peer, event.as_slice())
+        .await
+        .unwrap();
+    let report = base.path().join("CrashReports/reporter.jsonl");
+    assert!(report.is_file());
+    assert!(!other.path().join("CrashReports").exists());
+
+    logs::send_log_bundle(&state, peer).await.unwrap();
+    let end = client
+        .receive(|channel, payload| {
+            channel == channels::ADMIN && admin_mode(payload, AdminRequestMode::LogBundleEnd)
+        })
+        .await;
+    let mut reader = NetReader::new(&end[1..]);
+    assert!(reader.get_bool().unwrap());
+    assert!(reader
+        .get_string()
+        .unwrap()
+        .starts_with("Sent 2 log file(s)"));
+
+    logs::delete_all_logs(&state, peer).await.unwrap();
+    assert!(!report.exists());
+    assert!(!base.path().join("logs/server.log").exists());
+    assert_eq!(
+        fs::read(other.path().join("logs/server.log")).unwrap(),
+        b"log"
+    );
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn console_save_waits_for_an_admin_edit_to_publish_its_snapshot() {
     let (state, _shutdown, dir) = test_server(true).await;
     std::thread::scope(|scope| {
