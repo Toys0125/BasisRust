@@ -148,6 +148,47 @@ async fn linux_voice_sink_preserves_standalone_and_merged_voice() {
 }
 
 #[tokio::test]
+async fn shared_reliable_voice_reaches_diagnostics_only_once_across_handoff() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = test_client_with_voice_diagnostics(4, server.local_addr().unwrap(), true).await;
+    let sink = test_client(5, server.local_addr().unwrap()).await;
+    for (i, channel) in [
+        channels::VOICE,
+        channels::VOICE_LARGE,
+        channels::SHOUT_VOICE,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let channel_id = DeliveryMethod::channel_id(channel, DeliveryMethod::ReliableOrdered);
+        let mut packet = vec![PacketProperty::Channeled as u8, 0, 0, channel_id, 7];
+        if channel != channels::VOICE {
+            packet.push(0);
+        }
+        packet.extend_from_slice(&[i as u8 + 1, 0, 0xf8, 0]);
+        assert!(!shared_receiver_process_raw(&sink, &packet));
+        assert!(sink.transport.ack_pending.swap(false, Ordering::Relaxed));
+        // The shared receiver must not ACK a new voice packet before normal
+        // dispatch sees it. Duplicate packets still need an ACK.
+        for _ in 0..2 {
+            assert!(shared_receiver_process_raw(&client, &packet));
+            assert!(!client.transport.ack_pending.load(Ordering::Relaxed));
+            client.handle_packet(&packet).await.unwrap();
+            assert!(client.transport.ack_pending.swap(false, Ordering::Relaxed));
+        }
+        assert_eq!(
+            client
+                .hooks
+                .voice_diagnostics
+                .as_ref()
+                .unwrap()
+                .receive_counts_for_test(7),
+            (i as u64 + 1, 0)
+        );
+    }
+}
+
+#[tokio::test]
 async fn shared_receiver_echoes_only_valid_mtu_probe() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut client = test_client(1, server.local_addr().unwrap()).await;

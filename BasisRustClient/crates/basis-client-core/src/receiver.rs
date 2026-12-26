@@ -172,28 +172,8 @@ pub(crate) fn shared_receiver_process_raw(client: &BasisClient, bytes: &[u8]) ->
             // A message may start on the dedicated receiver and finish after
             // handoff. All fragments must reach that same reassembler, even on
             // channels whose completed application payload is intentionally ignored.
-            if bytes[0] & 0x80 != 0
-                || matches!(
-                    channel,
-                    basis_protocol::channels::AUTH_IDENTITY
-                        | basis_protocol::channels::META_DATA
-                        | basis_protocol::channels::NET_ID_ASSIGN
-                        | basis_protocol::channels::NET_ID_ASSIGNS
-                        | basis_protocol::channels::DELTA_AVATAR
-                )
-                || (channel == basis_protocol::channels::SCENE
-                    && client.hooks.scene_session.is_some())
-                || (channel == basis_protocol::channels::STORAGE
-                    && client.hooks.persistence_session.is_some())
-                || (matches!(
-                    channel,
-                    basis_protocol::channels::SCENE | basis_protocol::channels::DIRECT_SCENE_SERVER
-                ) && client.hooks.image_benchmark.is_some())
-            {
-                // Do not mark this here: handle_channeled must see a new packet to apply it.
-                // Assignment replies update per-client state, and reliable scene/cache payloads
-                // feed only the explicitly enabled scene/image observers. All other reliable
-                // load-sink traffic needs the receive window and ACK bookkeeping only.
+            if bytes[0] & 0x80 != 0 || client.needs_async_channeled_dispatch(channel) {
+                // Normal dispatch must see the sequence as new before it can apply it.
                 true
             } else {
                 client.accept_channeled_sequence(channel_id, packet.sequence.unwrap(), false);
@@ -357,11 +337,8 @@ pub(crate) fn run_shared_epoll_receiver(
                             if len >= LITENETLIB_UNRELIABLE_HEADER_SIZE =>
                         {
                             if let Some(diagnostics) = &client.hooks.voice_diagnostics {
-                                if matches!(
+                                if crate::voice_diagnostics::VoiceDiagnostics::handles_channel(
                                     buffer[1],
-                                    basis_protocol::channels::VOICE
-                                        | basis_protocol::channels::VOICE_LARGE
-                                        | basis_protocol::channels::SHOUT_VOICE
                                 ) {
                                     diagnostics.receive(
                                         buffer[1],

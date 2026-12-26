@@ -195,6 +195,14 @@ impl VoiceDiagnostics {
         }
     }
 
+    #[inline]
+    pub(super) fn handles_channel(channel: u8) -> bool {
+        matches!(
+            channel,
+            channels::VOICE | channels::VOICE_LARGE | channels::SHOUT_VOICE
+        )
+    }
+
     pub(super) fn receive(&self, channel: u8, payload: &[u8]) {
         let mut received_at = None;
         self.receive_with_time(channel, payload, &mut received_at);
@@ -206,11 +214,7 @@ impl VoiceDiagnostics {
         payload: &[u8],
         received_at: &mut Option<std::time::Instant>,
     ) {
-        if !matches!(
-            channel,
-            channels::VOICE | channels::VOICE_LARGE | channels::SHOUT_VOICE
-        ) || !self.window_active.load(Ordering::Relaxed)
-        {
+        if !Self::handles_channel(channel) || !self.window_active.load(Ordering::Relaxed) {
             return;
         }
         let id_bytes = if channel == channels::VOICE { 1 } else { 2 };

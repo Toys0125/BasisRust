@@ -42,6 +42,19 @@ use x25519_dalek::StaticSecret;
 
 pub(crate) const OBSERVER_CANDIDATE_COUNT: usize = 3;
 
+/// The shared Linux receiver and normal dispatch must agree on which
+/// reliable packets have an application consumer after ACK processing.
+enum ChanneledRoute<'a> {
+    Auth,
+    Metadata,
+    NetId,
+    NetIds,
+    Delta,
+    Scene,
+    Storage(&'a crate::persistence::PersistenceSession),
+    Voice(&'a crate::voice_diagnostics::VoiceDiagnostics),
+}
+
 #[derive(Debug)]
 pub(crate) struct BasisClient {
     pub(crate) index: usize,
@@ -747,6 +760,35 @@ impl BasisClient {
         }
     }
 
+    #[inline]
+    fn channeled_route(&self, channel: u8) -> Option<ChanneledRoute<'_>> {
+        use ChanneledRoute::*;
+        match channel {
+            channels::AUTH_IDENTITY => Some(Auth),
+            channels::META_DATA => Some(Metadata),
+            channels::NET_ID_ASSIGN => Some(NetId),
+            channels::NET_ID_ASSIGNS => Some(NetIds),
+            channels::DELTA_AVATAR => Some(Delta),
+            channels::SCENE if self.hooks.scene_session.is_some() => Some(Scene),
+            channels::SCENE | channels::DIRECT_SCENE_SERVER
+                if self.hooks.image_benchmark.is_some() =>
+            {
+                Some(Scene)
+            }
+            channels::STORAGE => self.hooks.persistence_session.as_deref().map(Storage),
+            ch if crate::voice_diagnostics::VoiceDiagnostics::handles_channel(ch) => {
+                self.hooks.voice_diagnostics.as_ref().map(Voice)
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub(crate) fn needs_async_channeled_dispatch(&self, channel: u8) -> bool {
+        self.channeled_route(channel).is_some()
+    }
+
     pub(crate) fn refresh_shared_receive_eligibility(&self) {
         let metadata_ready = self.metadata_state().is_some();
         if shared_receive_handoff_ready(
@@ -835,41 +877,21 @@ impl BasisClient {
         }
         let payload = assembled.as_deref().unwrap_or(packet_payload);
 
-        // Count reliable voice only after its transport sequence has passed the
-        // existing duplicate/window checks. Unreliable receive paths are counted
-        // at their dispatch points because they have no transport deduplication.
-        if let Some(diagnostics) = &self.hooks.voice_diagnostics {
-            diagnostics.receive(channel, payload);
-        }
-
-        let mut image_scene = false;
-        if matches!(channel, channels::SCENE | channels::DIRECT_SCENE_SERVER) {
-            if let (Some(session), Some(network_id)) = (
-                &self.hooks.image_benchmark,
-                (self.hooks.image_network_id.load(Ordering::Acquire) != u16::MAX)
-                    .then(|| self.hooks.image_network_id.load(Ordering::Relaxed)),
-            ) {
-                image_scene = payload.get(2..4) == Some(network_id.to_le_bytes().as_slice());
-                session.observe(self.index, network_id, payload);
-            }
-        }
-        if channel == channels::SCENE && !image_scene {
-            if let Some(session) = &self.hooks.scene_session {
-                session.observe(payload);
-            }
-        }
-        if channel == channels::STORAGE {
-            if let Some(session) = &self.hooks.persistence_session {
-                session.observe(self, payload).await;
-            }
-        }
-        match channel {
-            channels::NET_ID_ASSIGN => {
+        let Some(route) = self.channeled_route(channel) else {
+            return Ok(());
+        };
+        match route {
+            // Count only after reliable duplicate and window checks, including
+            // packets forwarded by the shared receiver.
+            ChanneledRoute::Voice(diagnostics) => diagnostics.receive(channel, payload),
+            ChanneledRoute::Storage(session) => session.observe(self, payload).await,
+            ChanneledRoute::Scene => self.observe_scene(channel, payload),
+            ChanneledRoute::NetId => {
                 if let Ok(message) = ServerNetIdMessage::deserialize(&mut NetReader::new(payload)) {
                     self.observe_image_network_id(message);
                 }
             }
-            channels::NET_ID_ASSIGNS => {
+            ChanneledRoute::NetIds => {
                 if let Ok(batch) = ServerUniqueIdMessages::deserialize(&mut NetReader::new(payload))
                 {
                     for message in batch.messages {
@@ -877,13 +899,13 @@ impl BasisClient {
                     }
                 }
             }
-            channels::AUTH_IDENTITY => {
+            ChanneledRoute::Auth => {
                 if let Some(response) = self.auth.challenge_response(payload)? {
                     self.send_reliable_ordered(channels::AUTH_IDENTITY, &response)
                         .await?;
                 }
             }
-            channels::META_DATA => match parse_server_avatar_metadata(payload) {
+            ChanneledRoute::Metadata => match parse_server_avatar_metadata(payload) {
                 Ok(metadata) => {
                     if self.hooks.avatar_observer.is_some() {
                         info!(
@@ -904,38 +926,31 @@ impl BasisClient {
                     self.index
                 ),
             },
-            channels::DELTA_AVATAR
-                if payload.first() == Some(&channels::DELTA_CONTROL_UPLINK_KEYFRAME_REQUEST) =>
-            {
-                self.avatar
-                    .force_avatar_keyframe
-                    .store(true, Ordering::Release);
+            ChanneledRoute::Delta => {
+                if payload.first() == Some(&channels::DELTA_CONTROL_UPLINK_KEYFRAME_REQUEST) {
+                    self.avatar
+                        .force_avatar_keyframe
+                        .store(true, Ordering::Release);
+                }
             }
-            channels::DELTA_AVATAR => {}
-            channels::CREATE_REMOTE_PLAYER
-            | channels::CREATE_REMOTE_PLAYERS_FOR_NEW_PEER
-            | channels::DISCONNECTION
-            | channels::PLAYER_AVATAR_VERY_LOW
-            | channels::PLAYER_AVATAR_VERY_LOW_ADDITIONAL
-            | channels::PLAYER_AVATAR_LOW
-            | channels::PLAYER_AVATAR_LOW_ADDITIONAL
-            | channels::PLAYER_AVATAR_MEDIUM
-            | channels::PLAYER_AVATAR_MEDIUM_ADDITIONAL
-            | channels::PLAYER_AVATAR_HIGH
-            | channels::PLAYER_AVATAR_HIGH_ADDITIONAL
-            | channels::PLAYER_AVATAR_VERY_LOW_LARGE
-            | channels::PLAYER_AVATAR_VERY_LOW_ADDITIONAL_LARGE
-            | channels::PLAYER_AVATAR_LOW_LARGE
-            | channels::PLAYER_AVATAR_LOW_ADDITIONAL_LARGE
-            | channels::PLAYER_AVATAR_MEDIUM_LARGE
-            | channels::PLAYER_AVATAR_MEDIUM_ADDITIONAL_LARGE
-            | channels::PLAYER_AVATAR_HIGH_LARGE
-            | channels::PLAYER_AVATAR_HIGH_ADDITIONAL_LARGE
-            | channels::COMPRESSED_AVATAR_BUNDLE
-            | channels::SERVER_LIBRARY => {}
-            _ => {}
         }
         Ok(())
+    }
+
+    fn observe_scene(&self, channel: u8, payload: &[u8]) {
+        let mut image_scene = false;
+        if let Some(session) = &self.hooks.image_benchmark {
+            let network_id = self.hooks.image_network_id.load(Ordering::Acquire);
+            if network_id != u16::MAX {
+                image_scene = payload.get(2..4) == Some(network_id.to_le_bytes().as_slice());
+                session.observe(self.index, network_id, payload);
+            }
+        }
+        if channel == channels::SCENE && !image_scene {
+            if let Some(session) = &self.hooks.scene_session {
+                session.observe(payload);
+            }
+        }
     }
 
     /// Flush one ACK per dirty channel: the absolute bitmap for ordered/unordered traffic,
