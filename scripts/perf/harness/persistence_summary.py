@@ -71,8 +71,8 @@ def median(rows,key):
 
 
 def summarize(source, output):
-    results=json.loads((source/'results.json').read_text())
-    manifest=json.loads((source/'manifest.json').read_text())
+    results=json.loads((source/'results.json').read_text(encoding='utf-8'))
+    manifest=json.loads((source/'manifest.json').read_text(encoding='utf-8'))
     groups=validate_results(results)
     settings=validate_settings(manifest,results)
     interval=settings['interval_seconds'];window=settings['window_seconds']
@@ -83,7 +83,7 @@ def summarize(source, output):
     output.parent.mkdir(parents=True,exist_ok=True)
     csv_path=output.with_suffix('.csv')
     fields=['clients','backend','uploads','repeat','server_cpu_cores','client_cpu_cores','postgres_cpu_cores','server_rss_peak_mib','client_rss_peak_mib','verified','writers','writes_per_second','offered_load_ratio','set_p50_ms','set_p95_ms','set_p99_ms','get_p50_ms','get_p95_ms','get_p99_ms','cycle_p50_ms','cycle_p95_ms','cycle_p99_ms','avatar_gap_p95_ms','avatar_uplink_updates_per_second','valid']
-    with csv_path.open('w',newline='') as file:
+    with csv_path.open('w',newline='',encoding='utf-8') as file:
         writer=csv.DictWriter(file,fieldnames=fields);writer.writeheader()
         for row in results:
             flat={key:row.get(key,'') for key in fields}
@@ -153,7 +153,7 @@ def summarize(source, output):
                   f"  --client-cpus {settings['client_cpus']} --client-workers {settings['client_workers']}",
                   'python3 -B scripts/perf/summarize-persistence-benchmark.py \\',
                   '  --input /new/empty/output-path --output docs/performance/pr38-persistence-benchmark.md','```',''])
-    output.write_text('\n'.join(lines))
+    output.write_text('\n'.join(lines),encoding='utf-8')
     plot_results(groups,output,window)
     print(output)
 
