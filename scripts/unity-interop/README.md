@@ -18,8 +18,11 @@ For clients supporting the v59 image extensions, the server accepts a
 self-addressed persistence preference (12) and announces ownership changes (11).
 The latter names the departing peer and either the successor or `65535` for
 removal. The server stamps the notice with each recipient's ID. Only complete
-cached images can be replayed under the successor's ID. A v56 client does not
-implement these extra notices. See [server configuration](../../BasisRustServer/README.md#configuration)
+cached images can be replayed under the successor's ID. Successors receive a
+fresh offer so they can recover a missed share or interrupted download. If a
+recipient cannot queue the handover notice within the departure grace period,
+the server closes that connection before releasing the old ID. A v56 client
+does not implement these extra notices. See [server configuration](../../BasisRustServer/README.md#configuration)
 for the opt-in setting and moderation rules.
 
 ## Server applications

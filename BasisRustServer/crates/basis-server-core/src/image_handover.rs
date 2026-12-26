@@ -41,6 +41,40 @@ pub(super) async fn on_departure(state: &ServerState, leaver: PeerId) {
         return;
     }
 
+    announce(
+        state,
+        &recipients,
+        leaver,
+        successor,
+        Instant::now() + departures::LEAVE_BARRIER_TIMEOUT,
+    )
+    .await;
+    let Some(successor) = successor else { return };
+    if handed.is_empty() || !state.config.read().image_cache_enabled {
+        return;
+    }
+    // Build offers one recipient at a time to avoid holding a room-sized
+    // cross-product of image headers in memory.
+    for lease in &recipients {
+        let session = lease.session();
+        if !state.transport.is_current_session(session) {
+            continue;
+        }
+        let sends = state
+            .image_cache
+            .lock()
+            .handover_sends(session.peer_id(), successor, &handed);
+        deliver_image_cache_sends(state, sends).await;
+    }
+}
+
+pub(super) async fn announce(
+    state: &ServerState,
+    recipients: &[PeerSessionReadLease],
+    leaver: PeerId,
+    successor: Option<PeerId>,
+    mut deadline: Instant,
+) {
     let mut notice = NetWriter::new();
     notice.put_u8(image_cache::OP_SERVER_HANDOVER);
     notice.put_u16(leaver);
@@ -50,7 +84,6 @@ pub(super) async fn on_departure(state: &ServerState, leaver: PeerId) {
     // Queue the small ownership notice before the departure fence, independently
     // of download credit. Never leave a reference to a recycled ID in a paced job.
     let mut pending: Vec<_> = recipients.iter().map(|lease| lease.session()).collect();
-    let deadline = Instant::now() + departures::LEAVE_BARRIER_TIMEOUT;
     loop {
         pending.retain(|session| {
             let notice = image_governor::PendingPayload {
@@ -63,34 +96,21 @@ pub(super) async fn on_departure(state: &ServerState, leaver: PeerId) {
             break;
         }
         if Instant::now() >= deadline {
-            warn!(
-                leaver,
-                recipients = pending.len(),
-                "image handover admission timed out"
-            );
-            break;
+            // The departure fence can only cover messages that were admitted.
+            // A still-connected peer must never see the leave without the notice.
+            for session in &pending {
+                if let Err(error) =
+                    request_disconnect(state, session, "Image handover delivery stalled").await
+                {
+                    warn!(leaver, peer = session.peer_id(), %error, "failed to retire blocked image recipient");
+                }
+            }
+            pending.retain(|session| state.transport.is_current_session(session));
+            if pending.is_empty() {
+                break;
+            }
+            deadline = Instant::now() + departures::LEAVE_BARRIER_TIMEOUT;
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-
-    let Some(successor) = successor else { return };
-    if handed.is_empty() || !state.config.read().image_cache_enabled {
-        return;
-    }
-    // Build offers one recipient at a time to avoid holding a room-sized
-    // cross-product of image headers in memory.
-    for lease in &recipients {
-        let session = lease.session();
-        if pending
-            .iter()
-            .any(|blocked| blocked.same_connection(session))
-        {
-            continue;
-        }
-        let sends = state
-            .image_cache
-            .lock()
-            .handover_sends(session.peer_id(), successor, &handed);
-        deliver_image_cache_sends(state, sends).await;
     }
 }

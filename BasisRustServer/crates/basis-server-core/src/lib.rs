@@ -2781,6 +2781,13 @@ pub(crate) async fn request_disconnect(
     if !state.transport.disconnect_session(session, reason).await? {
         return Ok(());
     }
+    defer_disconnect_cleanup(state, session);
+    Ok(())
+}
+
+// A handover can retire a second connection while holding its read lease.
+// Only the independent cleanup task may wait for that lease to drain.
+fn defer_disconnect_cleanup(state: &ServerState, session: &PeerSession) {
     let disconnect_tasks = state.disconnect_tasks.clone();
     let cleanup_state = state.clone();
     let session = session.clone();
@@ -2791,7 +2798,6 @@ pub(crate) async fn request_disconnect(
     let mut tasks = disconnect_tasks.lock();
     tasks.retain(|task| !task.is_finished());
     tasks.push(task);
-    Ok(())
 }
 
 async fn finalize_accept(

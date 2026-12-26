@@ -173,10 +173,7 @@ impl ImageCache {
         config: &ServerConfig,
     ) -> CacheEffects {
         let mut effects = CacheEffects::default();
-        if payload.first() == Some(&OP_SPAWN) && is_valid_image_upload(payload) {
-            self.owners.entry(owner).or_default().shared = true;
-        }
-        if !config.image_cache_enabled || payload.len() < HEADER_BYTES {
+        if payload.len() < HEADER_BYTES || (!config.image_cache_enabled && payload[0] != OP_SPAWN) {
             return effects;
         }
         match payload[0] {
@@ -230,10 +227,13 @@ impl ImageCache {
         let Some((chunk_count, pose_offset)) = read_spawn_header(payload) else {
             return;
         };
-        if chunk_count <= 0
-            || pose_offset + POSE_BYTES > payload.len()
-            || self.images.contains_key(&id)
-        {
+        if chunk_count <= 0 || pose_offset + POSE_BYTES > payload.len() {
+            return;
+        }
+        // Track every accepted live header, including forward-compatible
+        // extensions. The upload budget's exact-length check is separate.
+        self.owners.entry(owner).or_default().shared = true;
+        if !config.image_cache_enabled || self.images.contains_key(&id) {
             return;
         }
         let count = chunk_count as usize;
@@ -264,6 +264,10 @@ impl ImageCache {
             replay_payloads: Vec::new(),
             bytes: cost,
         };
+        // Only the original publisher is guaranteed to have the bytes. After
+        // a handover the successor may have missed a targeted share or lost
+        // an unfinished replay. Delivery marks track who has the image.
+        seed_already_held(&mut image, &[owner]);
         if recipients.is_empty() {
             seed_already_held(&mut image, &connected());
         } else {
@@ -398,8 +402,7 @@ impl ImageCache {
                         .delivered
                         .iter()
                         .filter(|peer| {
-                            **peer != image.owner
-                                && (peers.animation_allowed)(**peer)
+                            (peers.animation_allowed)(**peer)
                                 && !image.animation_delivered.contains(peer)
                         })
                         .copied()
@@ -629,7 +632,10 @@ impl ImageCache {
             }
             if recipient == successor {
                 sends.push(cache_state_send(successor, id, true));
-            } else if let Some(offer) = self.mark_offered(id, recipient) {
+            }
+            // Offer the card to the successor too. Unity ignores an offer
+            // for an image it already holds, so this never forces a download.
+            if let Some(offer) = self.mark_offered(id, recipient) {
                 sends.push(offer);
             }
         }
@@ -655,7 +661,6 @@ impl ImageCache {
     fn mark_offered(&mut self, id: [u8; 16], peer: u16) -> Option<CacheSend> {
         let image = self.images.get_mut(&id)?;
         if !image.still_complete()
-            || image.owner == peer
             || image.offered.contains(&peer)
             || image.delivered.contains(&peer)
         {
@@ -693,7 +698,7 @@ impl ImageCache {
         let Some(image) = self.images.get_mut(&id) else {
             return Vec::new();
         };
-        if !image.still_complete() || image.owner == peer || !image.delivered.insert(peer) {
+        if !image.still_complete() || !image.delivered.insert(peer) {
             return Vec::new();
         }
         image.offered.insert(peer);
@@ -742,8 +747,7 @@ impl ImageCache {
                         .delivered
                         .iter()
                         .filter(|peer| {
-                            **peer != image.owner
-                                && allowed_peers.contains(peer)
+                            allowed_peers.contains(peer)
                                 && !image.animation_delivered.contains(peer)
                         })
                         .map(|peer| (*id, *peer))
@@ -766,7 +770,6 @@ impl ImageCache {
         let image = self.images.get_mut(&id)?;
         if !image.still_complete()
             || !image.animation_complete()
-            || peer == image.owner
             || !image.delivered.contains(&peer)
             || !image.animation_delivered.insert(peer)
         {
@@ -1166,7 +1169,8 @@ mod tests {
             .into_iter()
             .chain([1; 16])
             .collect::<Vec<_>>();
-        let stale = cache.request(9, &request, true, &config);
+        assert!(cache.request(7, &request, true, &config).is_empty());
+        let stale = cache.request(8, &request, true, &config);
         assert_eq!(stale.len(), 2);
         cache.set_persistence(7, &[7], &persistence(true));
         let (successor, handed) = cache.remove_player(7, Some(8), false);
@@ -1177,10 +1181,16 @@ mod tests {
         assert_eq!(cache.bytes_held_for(7), 0);
         assert_eq!(cache.bytes_held_for(8), bytes);
         assert!(stale.iter().all(|send| send.payload.read().is_none()));
-        assert_eq!(
-            cache.handover_sends(8, 8, &handed)[0].payload.snapshot()[0],
-            OP_SERVER_CACHE_STATE
-        );
+        let inherited = cache.handover_sends(8, 8, &handed);
+        assert_eq!(inherited.len(), 2);
+        assert_eq!(inherited[0].payload.snapshot()[0], OP_SERVER_CACHE_STATE);
+        assert_eq!(inherited[1].payload.snapshot()[0], OP_SERVER_CACHE_OFFER);
+        let replacement = cache.request(8, &request, true, &config);
+        assert_eq!(replacement.len(), 2);
+        assert!(replacement
+            .iter()
+            .all(|send| send.owner == 8 && send.recipient == 8 && send.paced));
+        assert!(cache.request(8, &request, true, &config).is_empty());
         assert_eq!(
             cache.handover_sends(9, 8, &handed)[0].payload.snapshot()[0],
             OP_SERVER_CACHE_OFFER
@@ -1195,6 +1205,21 @@ mod tests {
         completed_image(&mut cache, 3, &config);
         assert_eq!(cache.remove_player(7, Some(9), false).0, None);
         assert!(!cache.has_shared(7));
+    }
+
+    #[test]
+    fn extended_spawn_tracks_ownership_without_an_upload_exemption() {
+        let mut cache = ImageCache::default();
+        let config = config();
+        let mut extended = spawn(1, 7, 1, 0.0);
+        extended.push(42);
+        assert!(!is_valid_image_upload(&extended));
+        observe(&mut cache, 7, &extended, &[7], &config);
+        observe(&mut cache, 7, &chunk(1, 0, 4, OP_CHUNK), &[7], &config);
+        assert_eq!(
+            cache.remove_player(7, Some(8), true),
+            (Some(8), vec![[1; 16]])
+        );
     }
 
     #[test]

@@ -389,16 +389,18 @@ async fn handover_reoffers_complete_images_and_restamps_replay_to_oldest_survivo
         owner
             .send(
                 channels::DIRECT_SCENE_SERVER,
-                &scene(index, &[], payload),
+                &scene(index, &[second_id], payload),
                 true,
             )
             .await;
     }
     receive_image(&mut owner, index, owner_id, 8).await;
-    for client in [&mut first, &mut second] {
-        assert_eq!(receive_image(client, index, owner_id, 1).await, spawn);
-        assert_eq!(receive_image(client, index, owner_id, 2).await, chunk);
-    }
+    // The oldest survivor missed the targeted upload and has only an offer.
+    let mut offer = spawn.clone();
+    offer[0] = 9;
+    assert_eq!(receive_image(&mut first, index, first_id, 9).await, offer);
+    assert_eq!(receive_image(&mut second, index, owner_id, 1).await, spawn);
+    assert_eq!(receive_image(&mut second, index, owner_id, 2).await, chunk);
     owner.disconnect().await;
     let mut handover = vec![11];
     handover.extend(owner_id.to_le_bytes());
@@ -415,15 +417,30 @@ async fn handover_reoffers_complete_images_and_restamps_replay_to_oldest_survivo
     held.extend([3; 16]);
     held.push(1);
     assert_eq!(receive_image(&mut first, index, first_id, 8).await, held);
-    let mut offer = spawn.clone();
-    offer[0] = 9;
+    assert_eq!(receive_image(&mut first, index, first_id, 9).await, offer);
     assert_eq!(receive_image(&mut second, index, second_id, 9).await, offer);
+    let mut request = vec![10];
+    request.extend([3; 16]);
+    first
+        .send(
+            channels::DIRECT_SCENE_SERVER,
+            &scene(index, &[first_id], &request),
+            true,
+        )
+        .await;
+    assert_eq!(receive_image(&mut first, index, first_id, 1).await, spawn);
+    assert_eq!(receive_image(&mut first, index, first_id, 2).await, chunk);
+    // The loopback clients ACK only while reading. Drive both receivers through
+    // the leave barrier before asking a new peer to wait for its initial history.
+    tokio::join!(
+        receive_leave_for(&mut first, owner_id),
+        receive_leave_for(&mut second, owner_id),
+    );
+    wait_for_peer_id_recycle(&state, owner_id).await;
     // The late joiner gets the same opaque source bytes under the successor's ID.
     let mut late = Client::connect(&state, "late").await;
     let late_id = peer_by_uuid(&state, "late").unwrap();
     assert_eq!(receive_image(&mut late, index, late_id, 9).await, offer);
-    let mut request = vec![10];
-    request.extend([3; 16]);
     late.send(
         channels::DIRECT_SCENE_SERVER,
         &scene(index, &[late_id], &request),
@@ -485,4 +502,44 @@ async fn moderation_removes_images_even_when_server_persistence_is_enabled() {
         state.shutdown().await.unwrap();
         let _ = shutdown.send(());
     }
+}
+
+#[tokio::test]
+async fn full_handover_queue_retires_only_the_blocked_session_before_leave() {
+    let (state, shutdown, _) = test_server(false).await;
+    let _blocked = Client::connect(&state, "blocked").await;
+    let mut live = Client::connect(&state, "live").await;
+    let (_, blocked) = session_for_uuid(&state, "blocked");
+    let (live_id, active) = session_for_uuid(&state, "live");
+    let index = state
+        .net_ids
+        .find(image_cache::IMAGE_MANAGER_IDENTIFIER)
+        .unwrap();
+    let recipients = [
+        blocked.try_read_lease().unwrap(),
+        active.try_read_lease().unwrap(),
+    ];
+    // Keep this receiver silent so its reliable window and backlog fill.
+    let mut admitted = 0;
+    while state.transport.queue_reliable_ordered_session(
+        &blocked,
+        channels::DIRECT_SCENE_SERVER,
+        &[0; 9],
+    ) {
+        admitted += 1;
+        assert!(admitted < 16384, "the reliable queue must be bounded");
+    }
+    assert!(admitted > 0);
+
+    // Exercise the production timeout path without waiting out the grace period.
+    image_handover::announce(&state, &recipients, 42, Some(live_id), Instant::now()).await;
+    assert!(!state.transport.is_current_session(&blocked));
+    assert!(state.transport.is_current_session(&active));
+    drop(recipients);
+    let mut notice = vec![11];
+    notice.extend(42u16.to_le_bytes());
+    notice.extend(live_id.to_le_bytes());
+    assert_eq!(receive_image(&mut live, index, live_id, 11).await, notice);
+    state.shutdown().await.unwrap();
+    let _ = shutdown.send(());
 }
