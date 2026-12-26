@@ -1,46 +1,7 @@
+use super::tracking::DISTANCE_UPDATE_INTERVAL_MS;
 use super::*;
 use basis_protocol::avatar::{decode_avatar_bundle, encode_avatar_bundle, AvatarBundleItem};
 use basis_protocol::avatar_delta::build_delta;
-
-#[test]
-fn sender_tracking_preserves_baselines_across_sparse_ids_growth_and_reclaim() {
-    let mut row = SenderTracking::default();
-    let baseline = || ReceiverTracking {
-        incarnation: 9,
-        last_seen_generation: 42,
-        last_sent_ms: 100,
-        late_ms: 0,
-        cached_quality_index: 0,
-        cached_interval_byte: 1,
-        cached_interval_ms: 20,
-        baseline_keyframe_generation: 41,
-        baseline_quality: 0,
-    };
-    row.get_or_insert_with(100, 2, baseline);
-    row.get_or_insert_with(u16::MAX, 2, baseline);
-    assert!(row.dense.is_empty());
-    row.get_or_insert_with(101, 100, baseline);
-    assert_eq!(
-        row.get_or_insert_with(100, 100, || unreachable!())
-            .tracking
-            .last_seen_generation,
-        42
-    );
-    row.remove(&101);
-    row.shrink_to_fit();
-    assert!(row.dense.len() <= 2);
-    assert_eq!(row.get(&100).unwrap().baseline_keyframe_generation, 41);
-    assert_eq!(row.get(&u16::MAX).unwrap().incarnation, 9);
-    row.invalidate_delta_baselines();
-    for id in [100, u16::MAX] {
-        let sender = row.get(&id).unwrap();
-        assert_eq!(sender.baseline_keyframe_generation, 0);
-        assert_eq!(sender.baseline_quality, u8::MAX);
-        assert_eq!(sender.last_seen_generation, 42);
-    }
-    row.remove(&100);
-    assert!(row.get(&100).is_none());
-}
 
 #[test]
 fn worker_spread_preserves_cohort_boundaries_and_visits_each_receiver_once() {
@@ -1104,7 +1065,7 @@ fn frame_selection_compares_encoded_bundle_contents() {
 }
 
 impl AvatarSyncSystem {
-    fn test_build_ctx<'tick, 'frames>(
+    pub(super) fn test_build_ctx<'tick, 'frames>(
         &'tick self,
         peers: &'frames [PeerFrame],
         config: &'tick AvatarSyncConfig,
@@ -1130,7 +1091,7 @@ impl AvatarSyncSystem {
 }
 
 impl<'frames> ReceiverBuildCtx<'_, 'frames> {
-    fn test_build(
+    pub(super) fn test_build(
         &self,
         id: PeerId,
         position: [f32; 3],
@@ -1185,7 +1146,7 @@ pub(super) fn receiver_build_test_config() -> AvatarSyncConfig {
     }
 }
 
-fn register_test_peers(system: &AvatarSyncSystem, peers: &[PeerFrame]) {
+pub(super) fn register_test_peers(system: &AvatarSyncSystem, peers: &[PeerFrame]) {
     let mut live = system.live_players.write();
     system.membership_generation.fetch_add(1, Ordering::Relaxed);
     for (id, state) in peers {
@@ -1300,27 +1261,6 @@ fn bundle_ratio_is_seeded_once_and_only_significant_drift_is_written() {
     assert_eq!(*system.bundle_ratios.get(&1).unwrap(), 0.60);
     update(&commit, Some(0.594));
     assert_eq!(*system.bundle_ratios.get(&1).unwrap(), 0.594);
-}
-
-#[test]
-fn distance_refresh_staggers_first_visit_and_reacts_to_policy_and_gpu_epochs() {
-    let policy = reduction_policy(&receiver_build_test_config());
-    for count in [63, 64] {
-        let mut row = ReceiverTrackingState::default();
-        let first = 1000;
-        assert!(row.refresh_due(2, count, policy, None, first));
-        let deadline = first + DISTANCE_UPDATE_INTERVAL_MS - if count >= 64 { 34 } else { 0 };
-        assert!(!row.refresh_due(2, count, policy, None, deadline - 1));
-        assert!(row.refresh_due(2, count, policy, None, deadline));
-        // Subsequent visits use exactly one refresh interval.
-        let early = deadline + DISTANCE_UPDATE_INTERVAL_MS - 1;
-        assert!(!row.refresh_due(2, count, policy, None, early));
-        assert!(row.refresh_due(2, count, policy, Some(1), early));
-        assert!(row.refresh_due(2, count, policy, Some(2), early));
-        let mut config = receiver_build_test_config();
-        config.default_interval_ms += 1;
-        assert!(row.refresh_due(2, count, reduction_policy(&config), Some(2), early));
-    }
 }
 
 #[test]
@@ -1738,59 +1678,6 @@ fn reused_sender_without_requested_quality_clears_dense_generation() {
 }
 
 #[test]
-fn delayed_sender_teardown_preserves_reused_incarnation_tracking() {
-    use std::time::Duration;
-    let config = receiver_build_test_config();
-    let system = AvatarSyncSystem::new(config.clone());
-    let peers = receiver_build_test_peers_from_ids([1, 2], &[]);
-    register_test_peers(&system, &peers);
-    let _ = system
-        .test_build_ctx(&peers, &config, &AvatarBundleCache::default(), 1000)
-        .test_build(1, [0.0; 3], None, &mut ReceiverBuildScratch::default());
-    let row = Arc::clone(system.tracking.get(&1).unwrap().value());
-    let mut held = row.lock();
-    let disconnect_system = system.clone();
-    let disconnect = std::thread::spawn(move || disconnect_system.remove_player(2));
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let closed = loop {
-        if system
-            .live_players
-            .try_read()
-            .is_some_and(|live| !live.contains_key(&2))
-        {
-            break true;
-        }
-        if Instant::now() >= deadline {
-            break false;
-        }
-        std::thread::yield_now();
-    };
-    if closed {
-        system.register_player(2);
-        held.senders
-            .get_or_insert_with(2, 2, || unreachable!())
-            .reset_incarnation(
-                system.live_players.read()[&2],
-                ReductionDecision {
-                    quality: 3,
-                    interval_byte: 0,
-                    interval_ms: 1,
-                },
-            );
-    }
-    drop(held);
-    disconnect.join().unwrap();
-    assert!(
-        closed,
-        "teardown held admission while waiting for a receiver"
-    );
-    assert_eq!(
-        row.lock().senders.get(&2).unwrap().incarnation,
-        system.live_players.read()[&2]
-    );
-}
-
-#[test]
 fn idle_reclaim_preserves_live_frames_pending_updates_and_receiver_baselines() {
     let config = receiver_build_test_config();
     let system = AvatarSyncSystem::new(config.clone());
@@ -1850,14 +1737,6 @@ fn idle_reclaim_preserves_live_frames_pending_updates_and_receiver_baselines() {
     assert!(system.pending.contains_key(&3));
     system.process_pending_updates(&config);
     assert_eq!(system.states.get(&3).unwrap().last_inbound_sequence, 1);
-}
-
-fn generation_map(states: &[(PeerId, u64)]) -> PeerIdMap<(usize, u64)> {
-    let mut map = PeerIdMap::with_capacity_and_hasher(states.len(), Default::default());
-    for (index, (peer_id, incarnation)) in states.iter().enumerate() {
-        map.insert(*peer_id, (index, *incarnation));
-    }
-    map
 }
 
 #[test]
@@ -2216,7 +2095,7 @@ fn receiver_build_test_peers(changed: &[(PeerId, u64)]) -> Vec<PeerFrame> {
     receiver_build_test_peers_from_ids((1..=8).map(|id| id as PeerId).chain([300]), changed)
 }
 
-fn receiver_build_test_peers_from_ids(
+pub(super) fn receiver_build_test_peers_from_ids(
     peer_ids: impl IntoIterator<Item = PeerId>,
     changed: &[(PeerId, u64)],
 ) -> Vec<PeerFrame> {
@@ -2781,157 +2660,6 @@ fn cold_old_delta_demand_survives_keyframe_replacement_and_peer_id_reuse() {
 }
 
 #[test]
-fn paced_receiver_tracks_deadlines_across_full_and_split_cycles() {
-    for (min, max) in [(1, 32), (2, 2)] {
-        for input_ms in [20, 50, 90] {
-            let mut config = receiver_build_test_config();
-            config.default_interval_ms = 50;
-            config.tick_budget_ms = 3.0;
-            config.receiver_cycle_budget_ms = 35.0;
-            config.min_receiver_slices = min;
-            config.max_receiver_slices = max;
-            config.enable_delta_compression = true;
-            let system = AvatarSyncSystem::new(config.clone());
-            system.register_player(1);
-            system.register_player(2);
-            system.slice_state.lock().smoothed_tick_micros = 5_000;
-            system.slice_state.lock().tick_period_ms = 12;
-            let mut payload = vec![0; 1 + BitQuality::High.payload_len()];
-            system
-                .upsert_from_channel_payload(1, channels::PLAYER_AVATAR_HIGH, &payload)
-                .unwrap();
-            let mut due = 0;
-            let mut sent = Vec::new();
-            let mut offset = 0;
-            for t in (0..3600u64).step_by(12) {
-                if t >= due {
-                    payload[0] = payload[0].wrapping_add(1);
-                    system
-                        .upsert_from_channel_payload(2, channels::PLAYER_AVATAR_HIGH, &payload)
-                        .unwrap();
-                    due += input_ms;
-                }
-                system.process_pending_updates(&config);
-                let peers =
-                    [1, 2].map(|id| (id, Arc::clone(system.states.get(&id).unwrap().value())));
-                let plan = system.advance_slice_state(&peers, &config);
-                assert_eq!(plan.receiver_cycle, min);
-                assert_eq!(plan.effective_tick_interval_ms, 12);
-                if plan.receivers.iter().any(|(id, _)| *id == 1) {
-                    let batch = ReceiverBuildCtx {
-                        receiver_cycle: plan.receiver_cycle,
-                        effective_tick_interval_ms: plan.effective_tick_interval_ms,
-                        ..system.test_build_ctx(
-                            &peers,
-                            &config,
-                            &AvatarBundleCache::default(),
-                            t + 1000,
-                        )
-                    }
-                    .test_build(
-                        1,
-                        [0.; 3],
-                        None,
-                        &mut ReceiverBuildScratch::default(),
-                    );
-                    if batch.is_some() {
-                        sent.push(t);
-                    }
-                }
-                let start = system.slice_state.lock().cycle.as_ref().unwrap().started_at;
-                system.adapt_slice_count(5_000, &config, start + Duration::from_millis(offset + 5));
-                offset = (offset + 12) % (min as u64 * 12);
-            }
-            assert_eq!(
-                sent.len(),
-                3600 / input_ms.max(50) as usize,
-                "{min} slices at {input_ms} ms"
-            );
-            assert!(sent.windows(2).all(|pair| pair[1] - pair[0] >= 25));
-            assert_eq!(system.stats().pending_replacements, 0);
-        }
-    }
-}
-
-#[test]
-fn completed_cycle_stats_include_final_scheduled_wait() {
-    let mut config = receiver_build_test_config();
-    config.default_interval_ms = 50;
-    let system = AvatarSyncSystem::new(config.clone());
-    let peers = receiver_build_test_peers_from_ids([1, 2], &[]);
-    register_test_peers(&system, &peers);
-    system.advance_slice_state(&peers, &config);
-    system.slice_state.lock().cycle.as_mut().unwrap().started_at =
-        Instant::now() - Duration::from_millis(12);
-    system.advance_slice_state(&peers, &config);
-    assert!(system.stats().receiver_cycle_micros >= 12_000);
-}
-
-#[test]
-fn avatar_tick_pacing_backs_off_under_load_and_recovers_with_headroom() {
-    let mut config = receiver_build_test_config();
-    config.default_interval_ms = 50;
-    config.tick_budget_ms = 3.0;
-    config.receiver_cycle_budget_ms = 35.0;
-    let mut period = AVATAR_TICK_INTERVAL_MS;
-    for expected in [6, 8, 10, 12, 12] {
-        period = next_tick_period_ms(period, 5_110, 1, true, &config);
-        assert_eq!(period, expected);
-    }
-    for work in [3_000, 2_500, 2_250] {
-        assert_eq!(next_tick_period_ms(period, work, 1, true, &config), period);
-    }
-    for expected in (4..12).rev() {
-        period = next_tick_period_ms(period, 2_000, 1, true, &config);
-        assert_eq!(period, expected);
-    }
-    assert_eq!(next_tick_period_ms(period, 0, 1, true, &config), 4);
-}
-
-#[test]
-fn avatar_tick_pacing_obeys_live_send_and_cycle_limits() {
-    let mut config = receiver_build_test_config();
-    config.default_interval_ms = 50;
-    config.tick_budget_ms = 3.0;
-    config.receiver_cycle_budget_ms = 35.0;
-    assert_eq!(next_tick_period_ms(12, 5_110, 2, true, &config), 12);
-    assert_eq!(next_tick_period_ms(12, 5_110, 3, true, &config), 8);
-    assert_eq!(next_tick_period_ms(12, 5_110, 32, true, &config), 4);
-    config.receiver_cycle_budget_ms = 15.0;
-    assert_eq!(next_tick_period_ms(12, 5_110, 2, true, &config), 7);
-    config.default_interval_ms = 20;
-    assert_eq!(next_tick_period_ms(12, 5_110, 2, true, &config), 5);
-    config.default_interval_ms = 1;
-    assert_eq!(next_tick_period_ms(12, 5_110, 1, true, &config), 4);
-}
-
-#[test]
-fn avatar_tick_pacing_resets_for_broadcast_and_idle_rosters() {
-    let mut config = receiver_build_test_config();
-    config.default_interval_ms = 50;
-    config.tick_budget_ms = 3.0;
-    let system = AvatarSyncSystem::new(config.clone());
-    let peers = receiver_build_test_peers_from_ids([1, 2], &[]);
-    register_test_peers(&system, &peers);
-    system.slice_state.lock().smoothed_tick_micros = 5_110;
-    for _ in 0..5 {
-        system.advance_slice_state(&peers, &config);
-    }
-    assert_eq!(system.stats().tick_period_ms, 12);
-    system.set_bypass_reduction(1, true);
-    let plan = system.advance_slice_state(&peers, &config);
-    assert!(!plan.bypass_empty);
-    assert_eq!(system.stats().tick_period_ms, 4);
-    assert_eq!(plan.effective_tick_interval_ms, 6);
-
-    system.set_bypass_reduction(1, false);
-    system.advance_slice_state(&peers, &config);
-    assert_eq!(system.stats().tick_period_ms, 6);
-    system.advance_slice_state(&peers[..1], &config);
-    assert_eq!(system.stats().tick_period_ms, 4);
-}
-
-#[test]
 fn concurrent_first_quality_demand_publishes_one_immutable_cache_entry() {
     let pool = BytePool::new();
     let profiler = BsrProfiler::new(false);
@@ -3233,106 +2961,6 @@ fn high_delta_reuse_keeps_stretch_and_keyframe_transitions() {
     assert_eq!(due.keyframe.outbound_sequence, 11);
 }
 
-#[test]
-fn slicing_adapts_from_cycle_wall_time_with_hysteresis() {
-    let finished_at = Instant::now();
-    let config = AvatarSyncConfig {
-        default_interval_ms: 50,
-        tick_budget_ms: 3.0,
-        receiver_cycle_budget_ms: 180.0,
-        ..receiver_build_test_config()
-    };
-    let system = AvatarSyncSystem::new(config.clone());
-
-    system.slice_state.lock().slice_count = 8;
-    system.slice_state.lock().cycle = Some(ReceiverCycle {
-        roster: (0..4).map(|id| (id, id as u64)).collect(),
-        cursor: 4,
-        slice_count: 8,
-        started_at: finished_at - Duration::from_millis(250),
-    });
-    system.adapt_slice_count(4_000, &config, finished_at);
-    assert_eq!(system.slice_state.lock().slice_count, 6);
-
-    system.slice_state.lock().cycle = Some(ReceiverCycle {
-        roster: (0..4).map(|id| (id, id as u64)).collect(),
-        cursor: 4,
-        slice_count: 6,
-        started_at: finished_at - Duration::from_millis(150),
-    });
-    system.adapt_slice_count(1_000, &config, finished_at);
-    assert_eq!(system.slice_state.lock().slice_count, 6);
-}
-
-#[test]
-fn platform_default_budget_preserves_headroom_and_adapts_to_load() {
-    let finished_at = Instant::now();
-    let mut config = receiver_build_test_config();
-    config.receiver_cycle_budget_ms = 180.0;
-    // Windows keeps a 4-6 ms tick unsliced; the unchanged non-Windows
-    // default subdivides it. Both still adapt above budget and recover.
-    let intermediate_target = if cfg!(windows) { 1 } else { 2 };
-    for (initial_slices, elapsed_micros, cycle_elapsed_ms, expected_slices) in [
-        (1, 4_000, 170, intermediate_target),
-        (1, 7_000, 170, 2),
-        (8, 7_000, 250, 6),
-        (2, 1_000, 100, 1),
-    ] {
-        let system = AvatarSyncSystem::new(config.clone());
-        {
-            let mut state = system.slice_state.lock();
-            state.slice_count = initial_slices;
-            state.cycle = Some(ReceiverCycle {
-                roster: (0..4).map(|id| (id, id as u64)).collect(),
-                cursor: 4,
-                slice_count: initial_slices,
-                started_at: finished_at - Duration::from_millis(cycle_elapsed_ms),
-            });
-        }
-        system.adapt_slice_count(elapsed_micros, &config, finished_at);
-        assert_eq!(
-            system.slice_state.lock().slice_count,
-            expected_slices,
-            "initial_slices={initial_slices}, elapsed_micros={elapsed_micros}"
-        );
-    }
-}
-
-#[test]
-fn overloaded_cycle_reduces_slice_count_without_crossing_minimum() {
-    let finished_at = Instant::now();
-    let mut config = receiver_build_test_config();
-    config.min_receiver_slices = 1;
-    config.max_receiver_slices = 32;
-    config.tick_budget_ms = 1.0;
-    config.receiver_cycle_budget_ms = 1.0;
-    let system = AvatarSyncSystem::new(config.clone());
-    system.slice_state.lock().slice_count = 32;
-
-    for expected in [4, 4, 4] {
-        system.slice_state.lock().cycle = Some(ReceiverCycle {
-            roster: (0..1_500).map(|id| (id, id as u64)).collect(),
-            cursor: 1_500,
-            slice_count: 32,
-            started_at: finished_at - Duration::from_millis(10),
-        });
-        system.adapt_slice_count(10_000, &config, finished_at);
-        assert_eq!(system.slice_state.lock().slice_count, expected);
-    }
-}
-
-#[test]
-fn over_budget_slice_target_uses_controlled_cycle_duration() {
-    assert_eq!(
-        next_slice_target(8, 8, 1, 32, 39_000, 35_000, 1_000, 3_000),
-        7
-    );
-    assert_eq!(
-        next_slice_target(32, 32, 1, 32, 10_000, 1_000, 10_000, 1_000),
-        4
-    );
-}
-
 fn test_diagnostics() -> AvatarSyncDiagnostics {
     let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
     AvatarSyncDiagnostics {
@@ -3499,298 +3127,6 @@ async fn flush_counts_only_mtu_eligible_sends_with_and_without_extended_metrics(
 }
 
 #[test]
-fn fixed_mtu_batch_filter_keeps_valid_sends_and_retries_dropped_keyframe() {
-    let system = AvatarSyncSystem::new(receiver_build_test_config());
-    let sender = 7;
-    let receiver = 9;
-    system.register_player(sender);
-    system.register_player(8);
-    system.register_player(receiver);
-    let sender_incarnation = system.live_players.read()[&sender];
-    let row = Arc::clone(system.tracking.entry(receiver).or_default().value());
-    row.lock()
-        .senders
-        .get_or_insert_with(sender, 2, || ReceiverTracking {
-            incarnation: sender_incarnation,
-            last_seen_generation: 12,
-            last_sent_ms: 34,
-            late_ms: 0,
-            cached_quality_index: 3,
-            cached_interval_byte: 4,
-            cached_interval_ms: 56,
-            baseline_keyframe_generation: 11,
-            baseline_quality: 3,
-        });
-
-    let oversized = Bytes::from(vec![0; 1_199]);
-    let valid = Bytes::from(vec![0; 1_120]);
-    let mut batch = OutboundAvatarBatch {
-        receiver,
-        sends: vec![
-            OutboundAvatarSend::Borrowed {
-                sender_id: Some(sender),
-                channel: channels::PLAYER_AVATAR_HIGH,
-                payload: &oversized,
-                patch: None,
-            },
-            OutboundAvatarSend::Borrowed {
-                sender_id: Some(8),
-                channel: channels::PLAYER_AVATAR_HIGH,
-                payload: &valid,
-                patch: None,
-            },
-        ],
-        diagnostic_items: vec![(sender, 3, false), (8, 3, false)],
-        logical_sends: 2,
-        plan: None,
-    };
-    filter_fixed_mtu_oversized_sends(&system, &mut batch, 1_200);
-    assert_eq!(batch.sends.len(), 2);
-    filter_fixed_mtu_oversized_sends(&system, &mut batch, 1_198);
-
-    assert_eq!(batch.sends.len(), 1);
-    assert_eq!(batch.sends[0].payload().len(), 1_120);
-    assert_eq!(batch.logical_sends, 1);
-    assert_eq!(batch.diagnostic_items, vec![(8, 3, false)]);
-    let tracking = row.lock();
-    let retry = tracking.senders.get(&sender).unwrap();
-    assert_eq!(retry.last_seen_generation, 0);
-    assert_eq!(retry.last_sent_ms, 0);
-    assert_eq!(retry.baseline_keyframe_generation, 0);
-    assert_eq!(retry.baseline_quality, u8::MAX);
-}
-
-#[test]
-fn slice_target_changes_only_after_active_cycle_completes() {
-    let finished_at = Instant::now();
-    let mut config = receiver_build_test_config();
-    config.min_receiver_slices = 1;
-    config.max_receiver_slices = 32;
-    config.tick_budget_ms = 3.0;
-    config.receiver_cycle_budget_ms = 180.0;
-    let system = AvatarSyncSystem::new(config.clone());
-    system.slice_state.lock().cycle = Some(ReceiverCycle {
-        roster: (0..17).map(|id| (id, id as u64 + 1)).collect(),
-        cursor: 1,
-        slice_count: 1,
-        started_at: finished_at,
-    });
-
-    for _ in 0..10 {
-        system.adapt_slice_count(1_000, &config, finished_at);
-    }
-    {
-        let state = system.slice_state.lock();
-        assert_eq!(state.slice_count, 1);
-        assert_eq!(state.cycle.as_ref().unwrap().slice_count, 1);
-    }
-
-    system.slice_state.lock().cycle.as_mut().unwrap().cursor = 17;
-    system.adapt_slice_count(4_000, &config, finished_at);
-    let state = system.slice_state.lock();
-    assert_eq!(state.slice_count, 2);
-    assert_eq!(state.cycle.as_ref().unwrap().slice_count, 1);
-}
-
-#[test]
-fn identity_cycle_visits_stable_roster_once_across_slice_changes() {
-    for receiver_count in [2, 17, 100, 1_500] {
-        let mut visits = vec![0_u8; receiver_count];
-        for slices in [32, 31, 7, 1, 32, 2] {
-            let roster = (0..receiver_count)
-                .map(|id| (id as PeerId, id as u64 + 1))
-                .collect::<Vec<_>>();
-            let mut cycle = ReceiverCycle {
-                roster,
-                cursor: 0,
-                slice_count: slices,
-                started_at: Instant::now(),
-            };
-            let current = generation_map(
-                &(0..receiver_count)
-                    .map(|id| (id as PeerId, id as u64 + 1))
-                    .collect::<Vec<_>>(),
-            );
-            while cycle.cursor < cycle.roster.len() {
-                for index in select_receiver_cycle_indices(&mut cycle, &current) {
-                    visits[index] += 1;
-                }
-            }
-            assert!(visits.iter().all(|count| *count == 1));
-            visits.fill(0);
-        }
-    }
-}
-
-#[test]
-fn identity_cycle_skips_departures_and_reused_ids_then_admits_joins_next_cycle() {
-    let mut cycle = ReceiverCycle {
-        roster: vec![(10, 1), (20, 2), (30, 3), (40, 4)],
-        cursor: 0,
-        slice_count: 2,
-        started_at: Instant::now(),
-    };
-    let first = generation_map(&[(30, 3), (10, 1), (20, 99), (50, 5)]);
-    assert_eq!(select_receiver_cycle_indices(&mut cycle, &first), vec![1]);
-    assert_eq!(cycle.cursor, 2);
-    // The same ID with a new incarnation is a replacement; new ID 50 waits for
-    // the next cycle, and remaining old-roster peers are still progressed.
-    let reordered = generation_map(&[(40, 4), (20, 99), (30, 3), (50, 5)]);
-    assert_eq!(
-        select_receiver_cycle_indices(&mut cycle, &reordered),
-        vec![2, 0]
-    );
-    assert_eq!(cycle.cursor, 4);
-    assert_eq!(cycle.slice_count, 2);
-
-    let next = ReceiverCycle {
-        roster: vec![(40, 4), (20, 99), (30, 3), (50, 5)],
-        cursor: 0,
-        slice_count: 3,
-        started_at: Instant::now(),
-    };
-    assert_eq!(
-        receiver_cycle_length(next.roster.len(), next.slice_count),
-        2
-    );
-    assert_eq!(receiver_cycle_bounds(0, 32, 0), (0, 0));
-    assert_eq!(receiver_cycle_bounds(1, 32, 0), (0, 1));
-}
-
-#[test]
-fn current_snapshot_order_resolves_latest_pose_for_same_incarnation() {
-    let mut cycle = ReceiverCycle {
-        roster: vec![(10, 1), (20, 2)],
-        cursor: 0,
-        slice_count: 1,
-        started_at: Instant::now(),
-    };
-    // The map index addresses this tick's current snapshot, whose position data
-    // changed since roster creation; cycle entries retain identity, never poses.
-    let current_positions = [[20.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
-    let reordered = generation_map(&[(20, 2), (10, 1)]);
-    let selected = select_receiver_cycle_indices(&mut cycle, &reordered);
-    assert_eq!(selected, vec![1, 0]);
-    assert_eq!(
-        selected
-            .iter()
-            .map(|index| current_positions[*index])
-            .collect::<Vec<_>>(),
-        vec![[10.0, 0.0, 0.0], [20.0, 0.0, 0.0]]
-    );
-}
-
-#[test]
-fn sustained_churn_does_not_reset_a_surviving_tail_peer() {
-    let tail = 1499;
-    let mut cycle = ReceiverCycle {
-        roster: (0..=tail).map(|id| (id as PeerId, id as u64 + 1)).collect(),
-        cursor: 0,
-        slice_count: 32,
-        started_at: Instant::now(),
-    };
-    let mut selected_tail = false;
-    let mut joins = 0_u16;
-    while cycle.cursor < cycle.roster.len() {
-        let tick = cycle.cursor;
-        let mut current = vec![(tail as PeerId, (0, tail as u64 + 1))];
-        // Vary the lookup order and add IDs every selection window while keeping
-        // the old-roster tail continuously authenticated.
-        for id in tick..tick + 8 {
-            if id < tail {
-                current.push((id as PeerId, (current.len(), id as u64 + 1)));
-            }
-        }
-        joins = joins.wrapping_add(1);
-        current.push((joins.wrapping_add(2_000), (current.len(), u64::from(joins))));
-        let map = current.into_iter().collect::<PeerIdMap<_>>();
-        let selected = select_receiver_cycle_indices(&mut cycle, &map);
-        if selected.contains(&0) {
-            selected_tail = true;
-        }
-    }
-    assert!(
-        selected_tail,
-        "the roster tail must receive its turn within one cycle"
-    );
-}
-
-#[test]
-fn effective_receiver_cycle_length_uses_ceil_geometry() {
-    assert_eq!(receiver_cycle_length(0, 32), 0);
-    assert_eq!(receiver_cycle_length(1, 32), 1);
-    assert_eq!(receiver_cycle_length(17, 32), 17);
-    assert_eq!(receiver_cycle_length(100, 32), 25);
-    assert_eq!(receiver_cycle_length(1_500, 31), 31);
-    assert_eq!(receiver_cycle_length(1_500, 32), 32);
-    assert_eq!(receiver_cycle_length(1_500, 33), 33);
-
-    for (count, slices, cycle_ms) in [
-        (17, 32, 68),
-        (100, 32, 100),
-        (1_500, 31, 124),
-        (1_500, 32, 128),
-    ] {
-        let cycle = receiver_cycle_length(count, slices);
-        let encoded = advertised_interval_byte(0, 0, cycle, 4, 50);
-        assert_eq!(channels::decode_avatar_interval_ms(encoded, 50), cycle_ms);
-    }
-}
-
-#[test]
-fn advertised_interval_accounts_for_receiver_slicing() {
-    let base_interval_ms = 50;
-    let cached_interval_byte = channels::encode_avatar_interval_byte(50, base_interval_ms);
-    let cached_interval_ms =
-        channels::decode_avatar_interval_ms(cached_interval_byte, base_interval_ms) as u64;
-
-    assert_eq!(
-        advertised_interval_byte(
-            cached_interval_byte,
-            cached_interval_ms,
-            1,
-            AVATAR_TICK_INTERVAL_MS,
-            base_interval_ms as u64,
-        ),
-        cached_interval_byte
-    );
-
-    let sliced = advertised_interval_byte(
-        cached_interval_byte,
-        cached_interval_ms,
-        32,
-        AVATAR_TICK_INTERVAL_MS,
-        base_interval_ms as u64,
-    );
-    assert_eq!(
-        channels::decode_avatar_interval_ms(sliced, base_interval_ms),
-        (AVATAR_TICK_INTERVAL_MS * 32) as i32
-    );
-
-    let distant_byte = channels::encode_avatar_interval_byte(500, base_interval_ms);
-    let distant_ms = channels::decode_avatar_interval_ms(distant_byte, base_interval_ms) as u64;
-    assert_eq!(
-        advertised_interval_byte(
-            distant_byte,
-            distant_ms,
-            32,
-            AVATAR_TICK_INTERVAL_MS,
-            base_interval_ms as u64,
-        ),
-        distant_byte
-    );
-
-    let overloaded = advertised_interval_byte(
-        cached_interval_byte,
-        cached_interval_ms,
-        32,
-        10,
-        base_interval_ms as u64,
-    );
-    assert!(channels::decode_avatar_interval_ms(overloaded, base_interval_ms) >= 320);
-}
-
-#[test]
 fn bundle_decoder_accepts_encoded_sync_items() {
     let items = vec![AvatarBundleItem {
         original_channel: channels::PLAYER_AVATAR_HIGH,
@@ -3798,57 +3134,6 @@ fn bundle_decoder_accepts_encoded_sync_items() {
     }];
     let encoded = encode_avatar_bundle(&items).unwrap();
     assert_eq!(decode_avatar_bundle(&encoded).unwrap(), items);
-}
-
-#[test]
-fn sender_tracking_fast_seen_stays_synced_across_resets_growth_and_reclaim() {
-    let mut senders = SenderTracking::default();
-    let init = |incarnation, gen| ReceiverTracking {
-        incarnation,
-        last_seen_generation: gen,
-        last_sent_ms: 100,
-        late_ms: 0,
-        cached_quality_index: 3,
-        cached_interval_byte: 0,
-        cached_interval_ms: 50,
-        baseline_keyframe_generation: gen,
-        baseline_quality: 3,
-    };
-    // Dense path
-    senders.get_or_insert_with(2, 8, || init(1, 10));
-    assert!(senders.fast_seen_up_to(2, 10));
-    assert!(!senders.fast_seen_up_to(2, 11));
-
-    // Reset single sender baseline (e.g. keyframe request / bypass toggle)
-    senders.reset_sender_baseline(2, 999); // mismatched incarnation ignored
-    assert!(senders.fast_seen_up_to(2, 10));
-    senders.reset_sender_baseline(2, 1);
-    assert!(!senders.fast_seen_up_to(2, 10));
-    assert_eq!(senders.get(&2).unwrap().last_seen_generation, 0);
-
-    // Sparse-to-dense migration preserves fast_seen mirror
-    senders.get_or_insert_with(100, 2, || init(2, 42));
-    assert!(!senders.fast_seen_up_to(100, 42)); // still sparse
-    senders.get_or_insert_with(101, 100, || init(3, 55));
-    assert!(senders.fast_seen_up_to(100, 42));
-    assert!(!senders.fast_seen_up_to(100, 43));
-
-    // Removal clears fast_seen mirror
-    senders.remove(&100);
-    assert!(!senders.fast_seen_up_to(100, 1));
-
-    // Global reset clears all mirrors
-    assert!(senders.fast_seen_up_to(101, 55));
-    senders.reset_all_baselines();
-    assert!(!senders.fast_seen_up_to(101, 1));
-
-    // Shrink preserves remaining live entries
-    senders
-        .get_or_insert_with(2, 8, || unreachable!())
-        .record_send(77, 1234, 2);
-    assert_eq!(senders.get(&2).unwrap().last_seen_generation, 77);
-    senders.shrink_to_fit();
-    assert!(senders.fast_seen_up_to(2, 77));
 }
 
 #[test]

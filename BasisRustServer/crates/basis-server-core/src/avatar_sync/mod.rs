@@ -7,12 +7,21 @@
 mod bundle_codec;
 mod runtime;
 mod send_workers;
+mod slicing;
+mod tracking;
 
 use self::bundle_codec::TickBundleCodec;
 use self::runtime::AvatarRuntimeConfig;
 pub use self::runtime::AvatarSyncConfig;
 pub(crate) use self::runtime::DEFAULT_RECEIVER_FLUSH_LANES;
 pub use self::send_workers::{SendWorkerStats, WORKERS_PER_SOCKET};
+use self::slicing::{
+    advertised_interval_byte, SliceState, AVATAR_TICK_INTERVAL_MS, MAX_SLICE_COUNT,
+};
+pub(crate) use self::slicing::{
+    DEFAULT_AVATAR_RECEIVER_CYCLE_BUDGET_MS, DEFAULT_AVATAR_TICK_BUDGET_MS,
+};
+use self::tracking::{SenderTracking, TrackingRow};
 use anyhow::Result;
 use basis_protocol::{
     avatar::{
@@ -45,17 +54,13 @@ use tracing::warn;
 
 use crate::gpu_distance::{
     distance_sq_position, DistanceOffload, DistancePeer, DistanceRow, GpuDistanceStats,
-    OffloadSettings, ReductionDecision, ReductionPolicy,
+    OffloadSettings, ReductionPolicy,
 };
 use crate::p2p::pack_pair;
 
-const DISTANCE_UPDATE_INTERVAL_MS: u64 = 500;
-const AVATAR_TICK_INTERVAL_MS: u64 = 4;
-const MAX_AVATAR_TICK_INTERVAL_MS: u64 = 12;
 const RECEIVER_BUILD_MIN_BATCH: usize = 4;
 const RECEIVER_FLUSH_MIN_BATCH: usize = 8;
 const TICK_SPIN_RESERVE_MICROS: u64 = 100;
-const MAX_SLICE_COUNT: usize = 32;
 const NO_RECEIVER_BASELINE: u64 = u64::MAX;
 const AVATAR_BUNDLE_WIRE_BUDGET_BYTES: usize = 1100;
 // Match LiteNetLib's 32-byte datagram headroom plus the three-byte bundle header.
@@ -66,17 +71,6 @@ const AVATAR_BUNDLE_MIN_RATIO: f32 = 0.05;
 const AVATAR_BUNDLE_MAX_RATIO: f32 = 0.95;
 const SMALL_HIGH_DELTA_BYTES: usize = 40;
 const SMALL_DELTA_STREAK_TO_STRETCH: u8 = 4;
-
-// Windows socket flushes cost more than Linux's receive/send path. A larger
-// work budget avoids cutting receiver cadence while the machine has capacity.
-#[cfg(windows)]
-pub(crate) const DEFAULT_AVATAR_TICK_BUDGET_MS: f64 = 6.0;
-#[cfg(not(windows))]
-pub(crate) const DEFAULT_AVATAR_TICK_BUDGET_MS: f64 = 3.0;
-#[cfg(target_os = "linux")]
-pub(crate) const DEFAULT_AVATAR_RECEIVER_CYCLE_BUDGET_MS: f64 = 35.0;
-#[cfg(not(target_os = "linux"))]
-pub(crate) const DEFAULT_AVATAR_RECEIVER_CYCLE_BUDGET_MS: f64 = 180.0;
 
 #[derive(Default)]
 struct PeerIdHasher {
@@ -102,7 +96,6 @@ impl Hasher for PeerIdHasher {
 type PeerIdMap<V> = HashMap<PeerId, V, BuildHasherDefault<PeerIdHasher>>;
 
 type PeerFrame = (PeerId, Arc<PlayerAvatarState>);
-type TrackingRow = Arc<parking_lot::Mutex<ReceiverTrackingState>>;
 type ReceiverGroup<'a> = (basis_transport::PeerSession, OutboundAvatarBatch<'a>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -537,323 +530,6 @@ struct ProcessedAvatarUpdate {
     quality: BitQuality,
     payload: Vec<u8>,
     payload_len: usize,
-}
-
-#[derive(Debug, Clone)]
-struct ReceiverTracking {
-    incarnation: u64,
-    last_seen_generation: u64,
-    last_sent_ms: u64,
-    // Bounded lateness of the last visit, separate from the actual send timestamp.
-    late_ms: u8,
-    cached_quality_index: u8,
-    cached_interval_byte: u8,
-    cached_interval_ms: u64,
-    baseline_keyframe_generation: u64,
-    baseline_quality: u8,
-}
-
-impl ReceiverTracking {
-    #[inline]
-    fn due_lateness(
-        &self,
-        generation: u64,
-        now_ms: u64,
-        minimum_interval_ms: u64,
-        bypass: bool,
-    ) -> Option<u8> {
-        if generation <= self.last_seen_generation {
-            return None;
-        }
-        if bypass || self.last_seen_generation == 0 {
-            return Some(0);
-        }
-        let interval = self.cached_interval_ms.max(minimum_interval_ms);
-        let elapsed = now_ms.saturating_sub(self.last_sent_ms);
-        let late = elapsed
-            .saturating_add(u64::from(self.late_ms))
-            .checked_sub(interval)?;
-        // Carry visit rounding error, but discard idle debt and never catch up in bursts.
-        Some(if late >= interval {
-            0
-        } else {
-            late.min(interval / 2).min(u64::from(u8::MAX)) as u8
-        })
-    }
-
-    fn new(incarnation: u64, decision: ReductionDecision) -> Self {
-        Self {
-            incarnation,
-            last_seen_generation: 0,
-            last_sent_ms: 0,
-            late_ms: 0,
-            cached_quality_index: decision.quality,
-            cached_interval_byte: decision.interval_byte,
-            cached_interval_ms: decision.interval_ms,
-            baseline_keyframe_generation: 0,
-            baseline_quality: u8::MAX,
-        }
-    }
-}
-
-/// Borrow the row and its fast-skip slot together. Sparse senders have no slot
-/// until growth migrates their full tracking state into the dense table.
-struct SenderEntry<'a> {
-    tracking: &'a mut ReceiverTracking,
-    seen: Option<&'a mut u64>,
-}
-
-impl SenderEntry<'_> {
-    #[inline]
-    fn record_send(&mut self, generation: u64, now_ms: u64, late_ms: u8) {
-        self.tracking.last_seen_generation = generation;
-        self.tracking.last_sent_ms = now_ms;
-        self.tracking.late_ms = late_ms;
-        if let Some(seen) = &mut self.seen {
-            **seen = generation;
-        }
-    }
-
-    fn reset_incarnation(&mut self, incarnation: u64, decision: ReductionDecision) {
-        *self.tracking = ReceiverTracking::new(incarnation, decision);
-        // No packet may be available at the requested quality on the first visit.
-        if let Some(seen) = &mut self.seen {
-            **seen = 0;
-        }
-    }
-}
-
-/// Transport normally assigns IDs from zero upward. Index those senders directly;
-/// keep isolated high IDs in the map so one such ID cannot allocate a 64K row.
-#[derive(Debug, Default)]
-struct SenderTracking {
-    dense: Vec<Option<ReceiverTracking>>,
-    // Compact mirror of `dense[id].last_seen_generation` (0 if absent/reset) so
-    // non-distance-refresh ticks skip unchanged senders without loading 56-byte rows.
-    last_seen_dense: Vec<u64>,
-    sparse: PeerIdMap<ReceiverTracking>,
-}
-
-impl SenderTracking {
-    #[inline]
-    fn prepare_sender(
-        &mut self,
-        id: PeerId,
-        population: usize,
-        incarnation: u64,
-        refresh: bool,
-        decide: impl Fn() -> ReductionDecision,
-    ) -> SenderEntry<'_> {
-        let mut inserted = false;
-        let mut entry = self.get_or_insert_with(id, population, || {
-            inserted = true;
-            ReceiverTracking::new(incarnation, decide())
-        });
-        if entry.tracking.incarnation != incarnation {
-            entry.reset_incarnation(incarnation, decide());
-        } else if refresh && !inserted {
-            let decision = decide();
-            let row = &mut *entry.tracking;
-            if row.cached_interval_ms != decision.interval_ms {
-                row.late_ms = 0;
-            }
-            row.cached_quality_index = decision.quality;
-            row.cached_interval_byte = decision.interval_byte;
-            row.cached_interval_ms = decision.interval_ms;
-        }
-        entry
-    }
-
-    #[inline]
-    fn fast_seen_up_to(&self, id: PeerId, generation: u64) -> bool {
-        self.last_seen_dense
-            .get(usize::from(id))
-            .is_some_and(|&seen| seen != 0 && generation <= seen)
-    }
-
-    fn reset_sender_baseline(&mut self, id: PeerId, incarnation: u64) {
-        if let Some(tracking) = self.get_mut(&id) {
-            if tracking.incarnation != incarnation {
-                return;
-            }
-            tracking.baseline_keyframe_generation = 0;
-            tracking.baseline_quality = u8::MAX;
-            tracking.last_seen_generation = 0;
-            tracking.last_sent_ms = 0;
-            if let Some(slot) = self.last_seen_dense.get_mut(usize::from(id)) {
-                *slot = 0;
-            }
-        }
-    }
-
-    // A partial send may have lost a keyframe. Send full poses on the next
-    // update without replaying the successfully delivered prefix.
-    fn invalidate_delta_baselines(&mut self) {
-        for sender in self.values_mut() {
-            sender.baseline_keyframe_generation = 0;
-            sender.baseline_quality = u8::MAX;
-        }
-    }
-
-    fn reset_all_baselines(&mut self) {
-        self.last_seen_dense.fill(0);
-        for sender in self.values_mut() {
-            sender.last_seen_generation = 0;
-            sender.last_sent_ms = 0;
-            sender.baseline_keyframe_generation = 0;
-            sender.baseline_quality = u8::MAX;
-        }
-    }
-
-    fn get(&self, id: &PeerId) -> Option<&ReceiverTracking> {
-        match self.dense.get(usize::from(*id)) {
-            Some(slot) => slot.as_ref(),
-            None => self.sparse.get(id),
-        }
-    }
-
-    fn get_mut(&mut self, id: &PeerId) -> Option<&mut ReceiverTracking> {
-        match self.dense.get_mut(usize::from(*id)) {
-            Some(slot) => slot.as_mut(),
-            None => self.sparse.get_mut(id),
-        }
-    }
-
-    fn get_or_insert_with(
-        &mut self,
-        id: PeerId,
-        population: usize,
-        init: impl FnOnce() -> ReceiverTracking,
-    ) -> SenderEntry<'_> {
-        let index = usize::from(id);
-        if index >= self.dense.len() {
-            if index >= population.saturating_mul(2) {
-                return SenderEntry {
-                    tracking: self.sparse.entry(id).or_insert_with(init),
-                    seen: None,
-                };
-            }
-            self.grow_dense((index + 1).next_power_of_two());
-        }
-        let seen = &mut self.last_seen_dense[index];
-        let tracking = self.dense[index].get_or_insert_with(|| {
-            let tracking = init();
-            *seen = tracking.last_seen_generation;
-            tracking
-        });
-        SenderEntry {
-            tracking,
-            seen: Some(seen),
-        }
-    }
-
-    #[cold]
-    fn grow_dense(&mut self, len: usize) {
-        self.dense.resize_with(len, || None);
-        self.last_seen_dense.resize(len, 0);
-        for (id, tracking) in self.sparse.extract_if(|id, _| usize::from(*id) < len) {
-            let idx = usize::from(id);
-            self.last_seen_dense[idx] = tracking.last_seen_generation;
-            self.dense[idx] = Some(tracking);
-        }
-    }
-
-    fn remove(&mut self, id: &PeerId) {
-        let idx = usize::from(*id);
-        if let Some(slot) = self.dense.get_mut(idx) {
-            *slot = None;
-            if let Some(seen) = self.last_seen_dense.get_mut(idx) {
-                *seen = 0;
-            }
-        } else {
-            self.sparse.remove(id);
-        }
-    }
-
-    fn values_mut(&mut self) -> impl Iterator<Item = &mut ReceiverTracking> {
-        self.dense
-            .iter_mut()
-            .flatten()
-            .chain(self.sparse.values_mut())
-    }
-
-    fn shrink_to_fit(&mut self) {
-        let live = self.dense.iter().flatten().count();
-        let keep = live.saturating_mul(2).min(self.dense.len());
-        for (i, slot) in self.dense.drain(keep..).enumerate() {
-            if let Some(tracking) = slot {
-                self.sparse.insert((keep + i) as PeerId, tracking);
-            }
-        }
-        self.dense.shrink_to_fit();
-        self.last_seen_dense.truncate(keep);
-        self.last_seen_dense.shrink_to_fit();
-        self.sparse.shrink_to_fit();
-    }
-}
-
-#[derive(Debug, Default)]
-struct ReceiverTrackingState {
-    senders: SenderTracking,
-    last_distance_update_ms: Option<u64>,
-    last_gpu_epoch: Option<u64>,
-    last_reduction_policy: Option<ReductionPolicy>,
-}
-
-impl ReceiverTrackingState {
-    fn refresh_due(
-        &mut self,
-        id: PeerId,
-        peer_count: usize,
-        policy: ReductionPolicy,
-        gpu_epoch: Option<u64>,
-        now_ms: u64,
-    ) -> bool {
-        if self.last_reduction_policy == Some(policy)
-            && self.last_gpu_epoch == gpu_epoch
-            && self
-                .last_distance_update_ms
-                .is_some_and(|last| now_ms.saturating_sub(last) < DISTANCE_UPDATE_INTERVAL_MS)
-        {
-            return false;
-        }
-        // Each receiver has its own deadline. Spread initial refreshes in
-        // large rooms to avoid a synchronized O(N²) spike every 500 ms.
-        let stamped_ms = if self.last_distance_update_ms.is_none() && peer_count >= 64 {
-            now_ms.saturating_sub((u64::from(id).wrapping_mul(17)) % DISTANCE_UPDATE_INTERVAL_MS)
-        } else {
-            now_ms
-        };
-        self.last_distance_update_ms = Some(stamped_ms);
-        self.last_gpu_epoch = gpu_epoch;
-        self.last_reduction_policy = Some(policy);
-        true
-    }
-}
-
-#[derive(Debug, Clone)]
-struct ReceiverCycle {
-    roster: Vec<(PeerId, u64)>,
-    cursor: usize,
-    slice_count: usize,
-    started_at: Instant,
-}
-
-struct ReceiverSlicePlan {
-    receiver_cycle: usize,
-    tick_period_ms: u64,
-    receivers: Vec<PeerFrame>,
-    effective_tick_interval_ms: u64,
-    bypass_empty: bool,
-}
-
-#[derive(Debug, Clone)]
-struct SliceState {
-    slice_count: usize,
-    cycle: Option<ReceiverCycle>,
-    tick_period_ms: u64,
-    smoothed_tick_micros: u64,
-    last_completed_cycle_micros: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1345,7 +1021,7 @@ impl<'frames> ReceiverBuildCtx<'_, 'frames> {
                             .decide(distance_sq_position(target.position, sender.position))
                     })
             });
-        let tracking = &*entry.tracking;
+        let tracking = entry.tracking();
         let late_ms = tracking.due_lateness(
             sender.generation,
             self.now_ms,
@@ -1372,11 +1048,10 @@ impl<'frames> ReceiverBuildCtx<'_, 'frames> {
             entry.record_send(sender.generation, self.now_ms, late_ms);
         }
         let packet = choice.packet?;
-        let tracking = entry.tracking;
         if let Some(baseline) = choice.baseline_after {
-            tracking.baseline_keyframe_generation = baseline;
-            tracking.baseline_quality = quality;
+            entry.record_baseline(baseline, quality);
         }
+        let tracking = entry.tracking();
         let interval = if bypass {
             0
         } else {
@@ -2491,13 +2166,7 @@ impl AvatarSyncSystem {
                 bundle_ratios: DashMap::new(),
                 generation: AtomicU64::new(1),
                 monotonic_origin: Instant::now(),
-                slice_state: parking_lot::Mutex::new(SliceState {
-                    slice_count: 1,
-                    cycle: None,
-                    tick_period_ms: AVATAR_TICK_INTERVAL_MS,
-                    smoothed_tick_micros: 0,
-                    last_completed_cycle_micros: 0,
-                }),
+                slice_state: parking_lot::Mutex::default(),
                 payload_pool: BytePool::new(),
                 counters: AvatarSyncCounters::default(),
                 profiler: BsrProfiler::new(profiler_enabled),
@@ -2535,12 +2204,7 @@ impl AvatarSyncSystem {
     }
 
     pub fn update_config(&self, config: AvatarSyncConfig) {
-        {
-            let mut state = self.slice_state.lock();
-            state.slice_count = state
-                .slice_count
-                .clamp(config.min_receiver_slices, config.max_receiver_slices);
-        }
+        self.slice_state.lock().clamp_to(&config);
         self.profiler.set_enabled(config.enable_bsr_profiling);
         self.collect_extended_metrics
             .store(config.collect_extended_metrics, Ordering::Relaxed);
@@ -2767,7 +2431,7 @@ impl AvatarSyncSystem {
             self.tracking.shrink_to_fit();
             self.bundle_ratios.shrink_to_fit();
             self.bypass_reduction_ids.shrink_to_fit();
-            self.slice_state.lock().cycle = None;
+            self.slice_state.lock().reset_cycle();
             for shard in &self.payload_pool.shards {
                 let mut buffers = shard.lock();
                 buffers.clear();
@@ -2813,10 +2477,7 @@ impl AvatarSyncSystem {
             outbound_batches: self.counters.outbound_batches.load(Ordering::Relaxed),
             active_states: self.states.len(),
             pending_updates: self.pending.iter().map(|e| 1 + e.earlier.len()).sum(),
-            slice_count: state
-                .cycle
-                .as_ref()
-                .map_or(state.slice_count, |cycle| cycle.slice_count),
+            slice_count: state.active_slice_count(),
             tick_count,
             build_micros: self.counters.build_micros.load(Ordering::Relaxed),
             flush_micros: self.counters.flush_micros.load(Ordering::Relaxed),
@@ -3251,149 +2912,6 @@ impl AvatarSyncSystem {
         }
         true
     }
-
-    fn advance_slice_state(
-        &self,
-        peer_states: &[PeerFrame],
-        config: &AvatarSyncConfig,
-    ) -> ReceiverSlicePlan {
-        let bypass_empty = self.bypass_reduction_ids.is_empty();
-        let mut state = self.slice_state.lock();
-
-        let mut fresh_cycle = false;
-        if peer_states.len() <= 1 {
-            // There is no recipient work with zero or one authenticated active avatar.
-            // Terminate the old roster instead of letting departed peers linger in it.
-            state.cycle = None;
-        } else if state
-            .cycle
-            .as_ref()
-            .is_none_or(|cycle| cycle.cursor >= cycle.roster.len())
-        {
-            // Membership is frozen for one bounded cycle. New arrivals join at the next
-            // boundary; departures are skipped as their IDs are resolved below.
-            let roster = peer_states
-                .iter()
-                .map(|(peer_id, avatar)| (*peer_id, avatar.incarnation))
-                .collect::<Vec<_>>();
-            let minimum = config.min_receiver_slices.max(1);
-            let maximum = config.max_receiver_slices.max(minimum).min(MAX_SLICE_COUNT);
-            state.slice_count = state.slice_count.clamp(minimum, maximum);
-            let started_at = Instant::now();
-            if let Some(previous) = &state.cycle {
-                // Start to start includes the final paced wait and scheduling jitter.
-                state.last_completed_cycle_micros =
-                    started_at.duration_since(previous.started_at).as_micros() as u64;
-            }
-            state.cycle = Some(ReceiverCycle {
-                roster,
-                cursor: 0,
-                slice_count: state.slice_count,
-                started_at,
-            });
-            fresh_cycle = true;
-        }
-
-        let mut selected = Vec::new();
-        let receiver_cycle = if let Some(cycle) = state.cycle.as_mut() {
-            if fresh_cycle && cycle.slice_count == 1 {
-                cycle.cursor = cycle.roster.len();
-                selected = peer_states.to_vec();
-            } else {
-                let mut current =
-                    PeerIdMap::with_capacity_and_hasher(peer_states.len(), Default::default());
-                for (index, (peer_id, avatar)) in peer_states.iter().enumerate() {
-                    current.insert(*peer_id, (index, avatar.incarnation));
-                }
-                let selected_indices = select_receiver_cycle_indices(cycle, &current);
-                selected.reserve(selected_indices.len());
-                for index in selected_indices {
-                    selected.push((peer_states[index].0, Arc::clone(&peer_states[index].1)));
-                }
-            }
-            receiver_cycle_length(cycle.roster.len(), cycle.slice_count)
-        } else {
-            0
-        };
-
-        state.tick_period_ms = next_tick_period_ms(
-            state.tick_period_ms,
-            state.smoothed_tick_micros,
-            receiver_cycle,
-            bypass_empty,
-            config,
-        );
-        let effective_tick_interval_ms = state
-            .tick_period_ms
-            .max(state.smoothed_tick_micros.div_ceil(1_000));
-        ReceiverSlicePlan {
-            receiver_cycle,
-            tick_period_ms: state.tick_period_ms,
-            receivers: selected,
-            effective_tick_interval_ms,
-            bypass_empty,
-        }
-    }
-
-    fn adapt_slice_count(
-        &self,
-        elapsed_micros: u64,
-        config: &AvatarSyncConfig,
-        finished_at: Instant,
-    ) {
-        let mut state = self.slice_state.lock();
-        state.smoothed_tick_micros = if state.smoothed_tick_micros == 0 {
-            elapsed_micros
-        } else {
-            ((state.smoothed_tick_micros as f64 * 0.85) + (elapsed_micros as f64 * 0.15)) as u64
-        };
-
-        let Some(cycle) = state.cycle.as_ref() else {
-            return;
-        };
-        if cycle.cursor < cycle.roster.len() {
-            return;
-        }
-
-        // Choose the next geometry only once per completed cycle. This keeps the
-        // in-flight roster and its slice width stable while adapting from effective
-        // receiver-cycle lengths rather than requested slice counts.
-        let active_slices = cycle.slice_count;
-        let min_slices = config.min_receiver_slices.max(1);
-        let max_slices = config
-            .max_receiver_slices
-            .max(min_slices)
-            .min(MAX_SLICE_COUNT);
-        let current_target = state.slice_count.clamp(min_slices, max_slices);
-        let tick_budget_micros = (config.tick_budget_ms.max(1.0) * 1000.0) as u64;
-        let cycle_budget_micros = (config.receiver_cycle_budget_ms.max(1.0) * 1000.0) as u64;
-        // The final wait is still ahead of us. Project it for this decision.
-        let period_us = state.tick_period_ms * 1_000;
-        let cycle_elapsed_micros = (finished_at.duration_since(cycle.started_at).as_micros()
-            as u64)
-            .saturating_add(period_us.saturating_sub(elapsed_micros));
-        // While pacing, let the longer period absorb work before adding slices.
-        // Otherwise a full pass over budget and two short halves fight each other.
-        let tick_budget_micros = if state.tick_period_ms > AVATAR_TICK_INTERVAL_MS {
-            tick_budget_micros.max(period_us)
-        } else {
-            tick_budget_micros
-        };
-        // Keep a 10% overshoot margin before reacting and require 20% headroom
-        // before relaxing. The measured wall time includes scheduler and send
-        // costs that the old smoothed-tick projection missed.
-        let next_slice_count = next_slice_target(
-            active_slices,
-            current_target,
-            min_slices,
-            max_slices,
-            cycle_elapsed_micros,
-            cycle_budget_micros,
-            elapsed_micros,
-            tick_budget_micros,
-        );
-        state.slice_count = next_slice_count;
-    }
 }
 
 fn filter_fixed_mtu_oversized_sends(
@@ -3428,105 +2946,6 @@ fn filter_fixed_mtu_oversized_sends(
     batch
         .diagnostic_items
         .retain(|(id, _, _)| dropped.binary_search(id).is_err());
-}
-
-#[allow(clippy::too_many_arguments)]
-fn next_slice_target(
-    active_slices: usize,
-    current_target: usize,
-    min_slices: usize,
-    max_slices: usize,
-    cycle_elapsed_micros: u64,
-    cycle_budget_micros: u64,
-    elapsed_micros: u64,
-    tick_budget_micros: u64,
-) -> usize {
-    if cycle_elapsed_micros > cycle_budget_micros.saturating_mul(110) / 100 {
-        let proportional_target = ((active_slices as u128)
-            .saturating_mul(cycle_budget_micros as u128)
-            .div_ceil(cycle_elapsed_micros.max(1) as u128))
-        .min(usize::MAX as u128) as usize;
-        current_target
-            .min(
-                proportional_target
-                    .max(min_slices)
-                    .min(active_slices.saturating_sub(1).max(min_slices)),
-            )
-            .clamp(min_slices, max_slices)
-    } else if cycle_elapsed_micros < cycle_budget_micros.saturating_mul(80) / 100
-        && current_target > min_slices
-    {
-        current_target - 1
-    } else if elapsed_micros > tick_budget_micros && current_target < max_slices {
-        current_target + 1
-    } else {
-        current_target
-    }
-}
-
-// A receiver pass scans every sender even when very few poses are due. Under
-// sustained pressure, batch more updates per pass before spending CPU on another
-// scan and UDP flush. Keep at least two opportunities per base send interval
-// where the 4 ms floor permits it, counting all slices in one receiver visit.
-fn next_tick_period_ms(
-    current_ms: u64,
-    smoothed_work_us: u64,
-    receiver_cycle: usize,
-    bypass_empty: bool,
-    config: &AvatarSyncConfig,
-) -> u64 {
-    if receiver_cycle == 0 || !bypass_empty {
-        return AVATAR_TICK_INTERVAL_MS;
-    }
-    let cycle_limit_ms =
-        (config.default_interval_ms / 2).min(config.receiver_cycle_budget_ms.max(1.0) as u64);
-    let limit_ms = (cycle_limit_ms / receiver_cycle as u64)
-        .clamp(AVATAR_TICK_INTERVAL_MS, MAX_AVATAR_TICK_INTERVAL_MS);
-    let budget_us = (config.tick_budget_ms.max(1.0) * 1_000.0) as u64;
-    let next = if smoothed_work_us > budget_us {
-        current_ms + 2
-    } else if smoothed_work_us < budget_us.saturating_mul(3) / 4 {
-        current_ms.saturating_sub(1)
-    } else {
-        current_ms
-    };
-    next.clamp(AVATAR_TICK_INTERVAL_MS, limit_ms)
-}
-
-fn receiver_cycle_bounds(
-    receiver_count: usize,
-    slice_count: usize,
-    cursor: usize,
-) -> (usize, usize) {
-    let start = cursor.min(receiver_count);
-    let width = receiver_count.div_ceil(slice_count.max(1));
-    (start, start.saturating_add(width).min(receiver_count))
-}
-
-fn receiver_cycle_length(receiver_count: usize, slice_count: usize) -> usize {
-    if receiver_count == 0 {
-        0
-    } else {
-        receiver_count.div_ceil(receiver_count.div_ceil(slice_count.max(1)))
-    }
-}
-
-fn select_receiver_cycle_indices(
-    cycle: &mut ReceiverCycle,
-    current: &PeerIdMap<(usize, u64)>,
-) -> Vec<usize> {
-    let (start, end) = receiver_cycle_bounds(cycle.roster.len(), cycle.slice_count, cycle.cursor);
-    cycle.cursor = end;
-    cycle.roster[start..end]
-        .iter()
-        .filter_map(|(peer_id, incarnation)| {
-            current
-                .get(peer_id)
-                .and_then(|(index, current_incarnation)| {
-                    (current_incarnation == incarnation).then_some(*index)
-                })
-        })
-        .collect()
 }
 
 // The sender indices partition into entries common to every receiver at this
@@ -4309,26 +3728,6 @@ fn reduction_policy(config: &AvatarSyncConfig) -> ReductionPolicy {
         medium_distance_sq: config.medium_distance_sq,
         low_distance_sq: config.low_distance_sq,
     }
-}
-
-fn advertised_interval_byte(
-    cached_interval_byte: u8,
-    cached_interval_ms: u64,
-    receiver_cycle: usize,
-    effective_tick_interval_ms: u64,
-    base_interval_ms: u64,
-) -> u8 {
-    let deliverable_interval_ms = effective_tick_interval_ms
-        .max(AVATAR_TICK_INTERVAL_MS)
-        .saturating_mul(receiver_cycle.max(1) as u64);
-    if deliverable_interval_ms <= cached_interval_ms {
-        return cached_interval_byte;
-    }
-
-    channels::encode_avatar_interval_byte(
-        deliverable_interval_ms.min(i32::MAX as u64) as i32,
-        base_interval_ms.max(1).min(i32::MAX as u64) as i32,
-    )
 }
 
 #[cfg(test)]
