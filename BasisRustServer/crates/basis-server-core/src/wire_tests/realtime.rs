@@ -84,9 +84,9 @@ async fn unchanged_voice_recipients_preserve_queued_configuration() {
     let _recipient = Client::connect(&state, "same-config-recipient").await;
     let (sender, _) = session_for_uuid(&state, "same-config-sender");
     let (recipient, _) = session_for_uuid(&state, "same-config-recipient");
-    crate::install_voice_recipients(&state, sender, vec![recipient]);
+    crate::relays::install_voice_recipients(&state, sender, vec![recipient]);
     let configured = state.voice_recipient_sessions.get(&sender).unwrap().clone();
-    crate::install_voice_recipients(&state, sender, vec![recipient]);
+    crate::relays::install_voice_recipients(&state, sender, vec![recipient]);
     assert!(Arc::ptr_eq(
         &configured,
         &state.voice_recipient_sessions.get(&sender).unwrap()
@@ -96,7 +96,7 @@ async fn unchanged_voice_recipients_preserve_queued_configuration() {
         [recipient]
     );
     // A real change must still invalidate old queued audio.
-    crate::install_voice_recipients(&state, sender, vec![]);
+    crate::relays::install_voice_recipients(&state, sender, vec![]);
     assert!(!Arc::ptr_eq(
         &configured,
         &state.voice_recipient_sessions.get(&sender).unwrap()

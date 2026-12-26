@@ -1,6 +1,6 @@
-use super::{
-    ordinary_worker_limit, receive_leave_for, wait_for_disconnect_cleanups,
-    wait_for_peer_id_recycle, OrderedIngress,
+use crate::dispatcher::ordinary_worker_limit;
+use crate::test_support::ingress::{
+    receive_leave_for, wait_for_disconnect_cleanups, wait_for_peer_id_recycle, OrderedIngress,
 };
 use crate::test_support::{session_for_uuid, Client};
 use basis_transport::ServerEvent;
@@ -23,7 +23,7 @@ async fn saturated_ordinary_handlers_do_not_block_transport_lifecycle_cleanup() 
     let (disconnected_tx, mut disconnected_rx) = mpsc::unbounded_channel();
     let release = Arc::new(tokio::sync::Notify::new());
     let handler_release = release.clone();
-    let dispatcher = tokio::spawn(crate::event_loop_with_handler(
+    let dispatcher = tokio::spawn(crate::dispatcher::event_loop_with_handler(
         state.clone(),
         event_receiver,
         ingress.ordered,
@@ -114,7 +114,7 @@ async fn held_disconnect_leases_do_not_block_new_connections_or_reuse_peer_ids_e
     let (disconnect_started_tx, mut disconnect_started_rx) = mpsc::unbounded_channel();
     let (disconnect_done_tx, mut disconnect_done_rx) = mpsc::unbounded_channel();
     let (stop, stopping) = oneshot::channel();
-    let dispatcher = tokio::spawn(crate::event_loop_with_handler(
+    let dispatcher = tokio::spawn(crate::dispatcher::event_loop_with_handler(
         state.clone(),
         ingress.events,
         ingress.ordered,
@@ -267,7 +267,7 @@ async fn shutdown_drains_queued_transport_disconnects_after_lifecycle_workers_fr
     let (blocked_tx, mut blocked_rx) = mpsc::unbounded_channel();
     let (cleaned_tx, mut cleaned_rx) = mpsc::unbounded_channel();
     let (stop, stopping) = oneshot::channel();
-    let dispatcher = tokio::spawn(crate::event_loop_with_handler(
+    let dispatcher = tokio::spawn(crate::dispatcher::event_loop_with_handler(
         state.clone(),
         ingress.events,
         ingress.ordered,

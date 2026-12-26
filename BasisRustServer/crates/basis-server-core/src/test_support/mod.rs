@@ -1,4 +1,5 @@
 //! Fixtures for tests that need direct access to server or transport state.
+pub(crate) mod ingress;
 mod loopback;
 
 use crate::{upload_budget, ConnectedPeer, ReadyMessage};

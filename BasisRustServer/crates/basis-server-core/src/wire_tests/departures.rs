@@ -1,4 +1,4 @@
-use super::{
+use crate::test_support::ingress::{
     receive_leave_for, registry_subscribe_event, registry_subscription, stop_leave_worker,
     wait_for_disconnect_cleanups, wait_for_peer_id_recycle,
 };
@@ -109,7 +109,9 @@ async fn departure_join_fence_completes_during_sustained_ack_traffic() {
     assert!(!state.retiring_peer_ids.contains_key(&departed_peer));
     assert!(state.transport.is_current_session(&receiver_session));
     assert!(!state.transport.reliable_idle(&receiver_session));
-    crate::flush_join_batches(&state).await.unwrap();
+    crate::session_lifecycle::flush_join_batches(&state)
+        .await
+        .unwrap();
     newcomer
         .receive(|channel, _| channel == channels::META_DATA)
         .await;
@@ -173,7 +175,7 @@ async fn leave_barriers_disconnect_non_acknowledging_peers_without_parking_ingre
         assert!(state.transport.is_current_session(&stalled_session));
         tokio::time::timeout(
             Duration::from_millis(100),
-            crate::flush_join_batches(&state),
+            crate::session_lifecycle::flush_join_batches(&state),
         )
         .await
         .expect("join tick must skip a held retirement fence")

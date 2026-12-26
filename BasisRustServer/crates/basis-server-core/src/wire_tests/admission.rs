@@ -1,7 +1,7 @@
 use crate::{
-    peer_by_uuid, reserve_admission,
+    peer_by_uuid,
+    session_lifecycle::{reserve_admission, MAX_PENDING_ADMISSIONS, MAX_PENDING_PER_IP},
     test_support::{client_did, test_server, Client},
-    MAX_PENDING_ADMISSIONS, MAX_PENDING_PER_IP,
 };
 use basis_protocol::{channels, io::NetReader, version::SERVER_VERSION};
 use ed25519_dalek::{Signer, SigningKey};

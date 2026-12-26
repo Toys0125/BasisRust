@@ -1,6 +1,7 @@
-use super::{
-    ordinary_worker_limit, registry_subscribe_event, registry_subscription,
-    wait_for_disconnect_cleanups, wait_for_peer_id_recycle, OrderedIngress,
+use crate::dispatcher::ordinary_worker_limit;
+use crate::test_support::ingress::{
+    registry_subscribe_event, registry_subscription, wait_for_disconnect_cleanups,
+    wait_for_peer_id_recycle, OrderedIngress,
 };
 use crate::{
     request_disconnect,
@@ -43,14 +44,15 @@ async fn saturated_ordered_lane_does_not_block_other_control_or_disconnects() {
     let a_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (progress, mut observed) = mpsc::unbounded_channel();
     let (events, receiver) = mpsc::channel(8);
-    let (ordered, ordered_receiver) = mpsc::channel(crate::MAX_PENDING_ORDERED_EVENTS);
-    let (_critical, critical_receiver) = mpsc::channel(crate::MAX_CRITICAL_ORDERED_EVENTS);
+    let (ordered, ordered_receiver) = mpsc::channel(crate::dispatcher::MAX_PENDING_ORDERED_EVENTS);
+    let (_critical, critical_receiver) =
+        mpsc::channel(crate::dispatcher::MAX_CRITICAL_ORDERED_EVENTS);
     let (stop, stopping) = oneshot::channel();
     let handler_release = release.clone();
     let handler_calls = a_calls.clone();
     // Exercise the production event receiver/scheduler with real connected sessions.
     // Only the handler is injected, so the first session can be paused deterministically.
-    let dispatcher = tokio::spawn(crate::event_loop_with_handler(
+    let dispatcher = tokio::spawn(crate::dispatcher::event_loop_with_handler(
         state.clone(),
         receiver,
         ordered_receiver,
@@ -102,7 +104,7 @@ async fn saturated_ordered_lane_does_not_block_other_control_or_disconnects() {
     );
     // Keep this injected lane within the same 128-event admission bound as transport.
     // Pre-ACK overload and retry behavior are covered at the transport boundary.
-    for _ in 0..crate::MAX_PENDING_ORDERED_PER_LANE - 1 {
+    for _ in 0..crate::dispatcher::MAX_PENDING_ORDERED_PER_LANE - 1 {
         ordered
             .send(registry_subscribe_event(a, a_session.clone()).into())
             .await
@@ -147,7 +149,7 @@ async fn saturated_ordered_lane_does_not_block_other_control_or_disconnects() {
     assert!(state.transport.is_current_session(&a_session));
     assert_eq!(
         a_calls.load(Ordering::Relaxed),
-        crate::MAX_PENDING_ORDERED_PER_LANE
+        crate::dispatcher::MAX_PENDING_ORDERED_PER_LANE
     );
     assert!(!state.authenticated_peers.contains_key(&c));
     assert!(state.transport.is_current_session(&b_session));
@@ -172,13 +174,14 @@ async fn signed_identity_uses_reserved_workers_when_ordinary_workers_are_full() 
 
     let worker_limit = ordinary_worker_limit();
     let (events, event_receiver) = mpsc::channel(worker_limit);
-    let (ordered, ordered_receiver) = mpsc::channel(crate::MAX_PENDING_ORDERED_EVENTS);
-    let (critical, critical_receiver) = mpsc::channel(crate::MAX_CRITICAL_ORDERED_EVENTS);
+    let (ordered, ordered_receiver) = mpsc::channel(crate::dispatcher::MAX_PENDING_ORDERED_EVENTS);
+    let (critical, critical_receiver) =
+        mpsc::channel(crate::dispatcher::MAX_CRITICAL_ORDERED_EVENTS);
     let (stop, stopping) = oneshot::channel();
     let (started_tx, mut started_rx) = mpsc::unbounded_channel();
     let release = Arc::new(tokio::sync::Notify::new());
     let handler_release = release.clone();
-    let dispatcher = tokio::spawn(crate::event_loop_with_handler(
+    let dispatcher = tokio::spawn(crate::dispatcher::event_loop_with_handler(
         state.clone(),
         event_receiver,
         ordered_receiver,
@@ -292,7 +295,7 @@ async fn replacement_session_releases_old_ordered_admissions_before_new_lane_pro
     // Hold every ordinary permit while accepted OrderedEvents are staged in the
     // production handler queue without starting a lane head.
     let worker_limit = ordinary_worker_limit();
-    let mut dispatcher = crate::OrderedDispatcher::new(worker_limit);
+    let mut dispatcher = super::OrderedDispatcher::new(worker_limit);
     let ordinary_workers = dispatcher.workers.clone();
     let mut held_workers = Vec::with_capacity(worker_limit);
     for _ in 0..worker_limit {
@@ -328,7 +331,8 @@ async fn replacement_session_releases_old_ordered_admissions_before_new_lane_pro
         .await
         .unwrap());
     old_session.wait_for_read_leases().await;
-    crate::handle_disconnect(&state, &old_session, DisconnectReason::Remote).await;
+    crate::session_lifecycle::handle_disconnect(&state, &old_session, DisconnectReason::Remote)
+        .await;
     assert!(!state.authenticated_peers.contains_key(&peer));
     wait_for_peer_id_recycle(&state, peer).await;
 
@@ -400,7 +404,7 @@ async fn ordered_udp_burst_backpressures_and_retries_in_fifo_order() {
     let (blocked_tx, mut blocked_rx) = mpsc::unbounded_channel();
     let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
     let (stop, stopping) = oneshot::channel();
-    let dispatcher = tokio::spawn(crate::event_loop_with_handler(
+    let dispatcher = tokio::spawn(crate::dispatcher::event_loop_with_handler(
         state.clone(),
         ingress.events,
         ingress.ordered,

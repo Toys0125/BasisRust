@@ -1,51 +1,5 @@
-//! Player identity, appearance and social messages.
+//! Player appearance and social messages.
 use super::*;
-
-pub(super) async fn verify_identity(
-    state: &ServerState,
-    peer: PeerId,
-    session: Option<&PeerSession>,
-    payload: &[u8],
-) -> Result<()> {
-    let Some(session) = session else {
-        return Ok(());
-    };
-    if let Some((_, pending)) = state
-        .pending_identity
-        .remove_if(&peer, |_, pending| pending.session.same_connection(session))
-    {
-        if pending.expires_at <= Instant::now() {
-            disconnect_admission(state, session, "Authentication timeout").await;
-            return Ok(());
-        }
-        if !pending.session.same_connection(session) {
-            return Ok(());
-        }
-        let identity_check = (|| -> Result<()> {
-            let mut reader = NetReader::new(payload);
-            let response =
-                DidResponse::deserialize(&mut reader).context("malformed identity response")?;
-            anyhow::ensure!(
-                reader.remaining() == 0,
-                "trailing bytes in identity response"
-            );
-            let verifying_key =
-                did_key_verifying_key(&pending.ready.player_meta_data_message.player_uuid)?;
-            response.verify(&pending.transcript, &verifying_key)
-        })();
-        if let Err(error) = identity_check {
-            disconnect_admission(
-                state,
-                session,
-                &format!("Identity verification failed: {error}"),
-            )
-            .await;
-            return Ok(());
-        }
-        finalize_accept(state, session, pending.ready, true).await?;
-    }
-    Ok(())
-}
 
 pub(super) async fn chat(state: &ServerState, peer: PeerId, payload: &[u8]) -> Result<()> {
     if admin::is_text_muted(state, peer) {

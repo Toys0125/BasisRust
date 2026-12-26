@@ -413,7 +413,7 @@ pub(super) fn start(state: &ServerState) -> Result<()> {
 }
 
 fn is_avatar_input(event: &ServerEvent) -> bool {
-    is_high_frequency_inline_event(event)
+    dispatcher::is_high_frequency_inline_event(event)
         || matches!(event,
         ServerEvent::Message { channel: channels::DELTA_AVATAR, payload, .. }
         if payload.first().is_none_or(|header| header & channels::DELTA_HEADER_CONTROL_BIT == 0))

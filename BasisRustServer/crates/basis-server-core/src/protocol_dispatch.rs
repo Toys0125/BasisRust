@@ -1,6 +1,10 @@
 //! Dispatch the authenticated application channel after admission checks.
 //! Keep large, infrequent futures off the per-packet path.
 use super::*;
+use crate::relays::{
+    handle_statistics_request, relay_avatar_generic, relay_event, relay_shout_voice_message,
+    update_voice_recipients, update_voice_recipients_bitfield,
+};
 
 mod persistence;
 mod player;
@@ -59,7 +63,10 @@ pub(super) async fn handle_message(
     }
     match channel {
         channels::AUTH_IDENTITY => {
-            Box::pin(player::verify_identity(state, peer, session, &payload)).await?
+            Box::pin(session_lifecycle::verify_identity(
+                state, peer, session, &payload,
+            ))
+            .await?
         }
         channels::CHAT => player::chat(state, peer, &payload).await?,
         channels::AVATAR_CHANGE_MESSAGE => {
