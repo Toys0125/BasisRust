@@ -41,6 +41,13 @@ fn every_operation_and_status_round_trips_with_exact_reply_framing() {
                 }
             }
             let reply = read_reply(&expected).unwrap();
+            let borrowed = read_reply_borrowed(&expected).unwrap();
+            assert_eq!(
+                (borrowed.op, borrowed.id, borrowed.status),
+                (op, 0x1234, status)
+            );
+            assert_eq!(borrowed.value, reply.value);
+            assert_eq!(borrowed.keys, reply.keys);
             assert_eq!((reply.op, reply.id, reply.status), (op, 0x1234, status));
             assert_eq!((reply.used, reply.limit), (8, 16384));
             if status == StorageStatus::Ok && op == StorageOp::Keys {
@@ -54,6 +61,18 @@ fn every_operation_and_status_round_trips_with_exact_reply_framing() {
             assert!(read_reply(&expected).is_none());
         }
     }
+}
+
+#[test]
+fn borrowed_get_reply_points_into_the_validated_packet() {
+    let mut packet = vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+    let start = packet.len();
+    packet.resize(start + MAX_VALUE_BYTES, 0xa5);
+    let reply = read_reply_borrowed(&packet).unwrap();
+    assert!(std::ptr::eq(reply.value, &packet[start..]));
+    assert!(read_reply_borrowed(&packet[..packet.len() - 1]).is_none());
+    packet.push(0);
+    assert!(read_reply_borrowed(&packet).is_none());
 }
 
 #[test]

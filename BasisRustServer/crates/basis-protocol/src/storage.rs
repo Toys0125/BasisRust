@@ -48,14 +48,16 @@ pub struct StorageRequest {
     pub value: Vec<u8>,
 }
 
+/// Replies own their values by default. A decoder can also borrow Get data
+/// from the packet for callers that consume it before recycling the buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StorageReply {
+pub struct StorageReply<Value = Vec<u8>> {
     pub op: StorageOp,
     pub id: u16,
     pub status: StorageStatus,
     pub used: i32,
     pub limit: i32,
-    pub value: Vec<u8>,
+    pub value: Value,
     pub keys: Vec<String>,
 }
 
@@ -194,6 +196,15 @@ pub fn write_reply(reply: &StorageReply) -> WriteResult<Vec<u8>> {
 
 /// Decode one complete reply. Only successful Get and Keys replies carry a body.
 pub fn read_reply(data: &[u8]) -> Option<StorageReply> {
+    decode_reply(data)
+}
+
+/// Decode a reply without copying the Get value. Only Keys replies allocate.
+pub fn read_reply_borrowed(data: &[u8]) -> Option<StorageReply<&[u8]>> {
+    decode_reply(data)
+}
+
+fn decode_reply<'a, Value: From<&'a [u8]>>(data: &'a [u8]) -> Option<StorageReply<Value>> {
     let mut reader = NetReader::new(data);
     let (op, id) = read_header(&mut reader)?;
     let status = StorageStatus::try_from(reader.get_u8().ok()?).ok()?;
@@ -202,24 +213,25 @@ pub fn read_reply(data: &[u8]) -> Option<StorageReply> {
     if used < 0 || limit < 0 {
         return None;
     }
-    let mut reply = StorageReply {
+    let mut value: &[u8] = &[];
+    let mut keys = Vec::new();
+    if status == StorageStatus::Ok {
+        match op {
+            StorageOp::Get => value = reader.get_bytes_with_length().ok()?,
+            // A nonempty key needs a two-byte length and at least one UTF-8 byte.
+            StorageOp::Keys => keys = reader.get_vec_u16(3, read_name).ok()?,
+            _ => {}
+        }
+    }
+    (reader.remaining() == 0).then(|| StorageReply {
         op,
         id,
         status,
         used,
         limit,
-        value: Vec::new(),
-        keys: Vec::new(),
-    };
-    if status == StorageStatus::Ok {
-        match op {
-            StorageOp::Get => reply.value = reader.get_bytes_with_length().ok()?.to_vec(),
-            // A nonempty key needs a two-byte length and at least one UTF-8 byte.
-            StorageOp::Keys => reply.keys = reader.get_vec_u16(3, read_name).ok()?,
-            _ => {}
-        }
-    }
-    (reader.remaining() == 0).then_some(reply)
+        value: Value::from(value),
+        keys,
+    })
 }
 
 #[cfg(test)]
