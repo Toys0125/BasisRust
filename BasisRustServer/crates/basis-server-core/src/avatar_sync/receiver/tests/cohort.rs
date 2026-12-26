@@ -1,5 +1,5 @@
 use super::*;
-use crate::avatar_sync::tests::test_frame;
+use crate::avatar_sync::tests::{connect_avatar_receiver, test_frame};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -375,4 +375,106 @@ fn receiver_cohort_preserves_selected_payloads_and_patches() {
         expected.sort_unstable();
         assert_eq!(actual, expected);
     }
+}
+
+#[tokio::test]
+async fn large_room_ticks_preserve_generation_order_and_retry_only_the_requested_pair() {
+    let (transport, mut events) = TransportHandle::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let (_first_client, first) = connect_avatar_receiver(&transport, &mut events).await;
+    let (_second_client, second) = connect_avatar_receiver(&transport, &mut events).await;
+    let receivers = [first.peer_id(), second.peer_id()];
+
+    for colocated in [true, false] {
+        let config = AvatarSyncConfig {
+            enable_bsr_profiling: false,
+            enable_delta_compression: true,
+            high_distance_sq: 1.0,
+            max_receiver_slices: 1,
+            ..receiver_build_test_config()
+        };
+        let mut system = AvatarSyncSystem::new(config.clone());
+        let mut ids: Vec<_> = (0..128)
+            .filter(|id| !receivers.contains(id))
+            .take(126)
+            .collect();
+        let retry = ids[37];
+        let changed = *ids.last().unwrap();
+        ids.extend(receivers);
+        ids.reverse();
+        let generations: Vec<_> = ids.iter().map(|id| (*id, u64::from(*id) + 10)).collect();
+        let mut peers = receiver_build_test_peers_from_ids(ids.iter().copied(), &generations);
+        for (id, state) in &mut peers {
+            // The spread room spans more than the high-quality threshold,
+            // yet both receivers are close enough to see every sender at High.
+            let x = if colocated || receivers.contains(id) {
+                0.0
+            } else if id.is_multiple_of(2) {
+                -0.75
+            } else {
+                0.75
+            };
+            Arc::make_mut(state).position = [x, 0.0, 0.0];
+            system.states.insert(*id, Arc::clone(state));
+        }
+        assert_eq!(
+            crate::avatar_sync::peers_are_colocated(&peers, config.high_distance_sq),
+            colocated
+        );
+        register_test_peers(&system, &peers);
+        system.flush_tick(&transport, &|| ids.clone()).unwrap();
+        let first_pass = system.stats();
+        assert_eq!(first_pass.outbound_batches, 2);
+        assert_eq!(first_pass.outbound_logical_avatar_sends, 254);
+        assert!(first_pass.outbound_messages < first_pass.outbound_logical_avatar_sends);
+        for receiver in receivers {
+            let row = system.tracking.get(&receiver).unwrap();
+            let row = row.lock();
+            for &(sender, generation) in &generations {
+                if sender != receiver {
+                    assert_eq!(
+                        row.senders.get(&sender).unwrap().last_seen_generation,
+                        generation
+                    );
+                    assert!(row.senders.fast_seen_up_to(sender, generation));
+                }
+            }
+        }
+
+        // Reordering the transport roster must not shift the compact generation
+        // array relative to the sorted frame snapshot.
+        ids.rotate_left(51);
+        system.flush_tick(&transport, &|| ids.clone()).unwrap();
+        assert_eq!(system.stats().outbound_batches, 2);
+        // Advance the visit clock past the minimum interval without sleeping.
+        // The fixture uses distinct generations. Real updates must follow them.
+        Arc::get_mut(&mut system.inner).unwrap().monotonic_origin -= Duration::from_millis(20);
+        system.generation.fetch_max(1_000, Ordering::Relaxed);
+        let mut pose = vec![0; 1 + BitQuality::High.payload_len()];
+        pose[0] = system
+            .states
+            .get(&changed)
+            .unwrap()
+            .last_inbound_sequence
+            .wrapping_add(1);
+        system
+            .upsert_from_channel_payload(changed, channels::PLAYER_AVATAR_HIGH, &pose)
+            .unwrap();
+        system.flush_tick(&transport, &|| ids.clone()).unwrap();
+        let changed_pass = system.stats();
+        assert_eq!(changed_pass.outbound_logical_avatar_sends, 256);
+        assert_eq!(changed_pass.outbound_batches, 4);
+
+        system.request_keyframe(retry, receivers[0]);
+        system.flush_tick(&transport, &|| ids.clone()).unwrap();
+        let retried = system.stats();
+        assert_eq!(retried.outbound_batches, 5);
+        assert_eq!(retried.outbound_logical_avatar_sends, 257);
+        assert_eq!(
+            retried.outbound_messages,
+            changed_pass.outbound_messages + 1
+        );
+    }
+    transport.shutdown();
 }
