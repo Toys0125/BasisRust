@@ -4,8 +4,7 @@ use crate::shutdown::Shutdown;
 use crate::voice::VoiceLibrary;
 use crate::voice::{
     choose_next_speaker, distance_within, opus_packet_duration_ms, serialize_audio_segment,
-    serialize_voice_recipients_large, serialize_voice_recipients_small, voice_speaker_target,
-    OggOpusPackets,
+    serialize_voice_exclusions, voice_speaker_target, OggOpusPackets,
 };
 use basis_protocol::channels;
 use basis_transport::{DeliveryMethod, PacketProperty};
@@ -175,14 +174,23 @@ async fn unreliable_voice_repeats_remain_counted() {
 }
 
 #[test]
-fn voice_recipient_serialization_uses_expected_wire_formats() {
+fn voice_exclusions_match_the_channel_and_count_width() {
     assert_eq!(
-        serialize_voice_recipients_small(&[7, 300]),
-        vec![2, 7, 0, 44, 1]
+        serialize_voice_exclusions(&[7, 300]).unwrap(),
+        (channels::AUDIO_RECIPIENTS_INVERTED, vec![2, 7, 0, 44, 1])
     );
 
-    let large = serialize_voice_recipients_large(&[7, 300]);
-    assert_eq!(large, vec![2, 0, 7, 0, 44, 1]);
+    let ids: Vec<u16> = (1..=256).collect();
+    let (channel, small) = serialize_voice_exclusions(&ids[..255]).unwrap();
+    assert_eq!(channel, channels::AUDIO_RECIPIENTS_INVERTED);
+    assert_eq!(small[0], 255);
+    assert_eq!(small.len(), 1 + 255 * 2);
+
+    let (channel, large) = serialize_voice_exclusions(&ids).unwrap();
+    assert_eq!(channel, channels::AUDIO_RECIPIENTS_INVERTED_LARGE);
+    assert_eq!(&large[..2], &[0, 1]);
+    assert_eq!(&large[2..large.len() - 2], &small[1..]);
+    assert_eq!(&large[large.len() - 2..], &[0, 1]);
 }
 
 #[test]
