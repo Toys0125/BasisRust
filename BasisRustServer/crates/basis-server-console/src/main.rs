@@ -157,12 +157,7 @@ async fn async_main(
     let console_running = running.clone();
     let terminal_view = Arc::new(terminal_guard::LiveViewCoordinator::new());
     let console_thread = config.enable_console.then(|| {
-        start_console_listener(
-            server.clone(),
-            config_path.clone(),
-            console_running,
-            Arc::clone(&terminal_view),
-        )
+        start_console_listener(server.clone(), console_running, Arc::clone(&terminal_view))
     });
     let status_interval = std::env::var("BASIS_STATUS_INTERVAL_SECS")
         .ok()

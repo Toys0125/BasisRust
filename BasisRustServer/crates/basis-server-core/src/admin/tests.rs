@@ -502,6 +502,41 @@ async fn oversized_existing_library_starts_and_can_be_reduced_without_data_loss(
 }
 
 #[tokio::test]
+async fn console_save_waits_for_an_admin_edit_to_publish_its_snapshot() {
+    let (state, _shutdown, dir) = test_server(true).await;
+    std::thread::scope(|scope| {
+        // Pause at the point where Edit::commit has persisted the new settings
+        // but has not upgraded the lock to publish them to ordinary readers.
+        let current = state.config.upgradable_read();
+        let mut next = current.clone();
+        next.server_name = "new admin name".into();
+        next.save(&state.config_path).unwrap();
+        let (started, starting) = std::sync::mpsc::sync_channel(0);
+        let (finished, saving) = std::sync::mpsc::channel();
+        let server = &state;
+        scope.spawn(move || {
+            started.send(()).unwrap();
+            let saved = server.save_config().unwrap();
+            assert_eq!(saved, server.config_path);
+            finished.send(()).unwrap();
+        });
+        starting.recv().unwrap();
+        assert_eq!(
+            saving.recv_timeout(Duration::from_millis(150)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "a console save wrote stale settings before the admin commit finished"
+        );
+        *parking_lot::RwLockUpgradableReadGuard::upgrade(current) = next;
+        saving.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    let saved = ServerConfig::load_or_create(&state.config_path).unwrap();
+    assert_eq!(saved.server_name, "new admin name");
+    assert_eq!(state.config.read().server_name, saved.server_name);
+    state.shutdown().await.unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn config_policy_and_library_actions_persist_and_reload() {
     let (state, shutdown, dir) = test_server(true).await;
     add_peer(&state, 1, "admin");

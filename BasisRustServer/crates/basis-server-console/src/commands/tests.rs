@@ -165,7 +165,6 @@ async fn repl_dispatch_updates_live_values_and_direct_permissions() {
     let (server, _shutdown) = test_server().await;
     let mut console = Console {
         server: server.clone(),
-        config_path: PathBuf::new(),
         config_dirty: false,
         runtime: tokio::runtime::Handle::current(),
         running: Arc::new(AtomicBool::new(true)),

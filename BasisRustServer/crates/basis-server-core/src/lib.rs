@@ -238,6 +238,15 @@ fn avatar_sync_config(config: &ServerConfig) -> AvatarSyncConfig {
 }
 
 impl ServerState {
+    /// Persist the live configuration at the path supplied at startup and return that path.
+    /// This performs blocking file I/O and must be called outside async runtime workers.
+    pub fn save_config(&self) -> Result<&Path> {
+        // Use the same exclusive upgrade slot as admin edits. A normal reader
+        // could save the old snapshot after an edit wrote its replacement.
+        self.config.upgradable_read().save(&self.config_path)?;
+        Ok(&self.config_path)
+    }
+
     pub async fn start(
         config: ServerConfig,
         base_dir: &Path,

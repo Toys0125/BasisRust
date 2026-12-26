@@ -13,7 +13,6 @@ use rustyline::{
     Editor,
 };
 use std::{
-    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -184,7 +183,6 @@ fn print_help(prefix: &str, commands: &[Command]) {
 
 struct Console {
     server: ServerState,
-    config_path: PathBuf,
     config_dirty: bool,
     runtime: tokio::runtime::Handle,
     running: Arc<AtomicBool>,
@@ -263,13 +261,11 @@ impl Console {
 
 pub(crate) fn start_console_listener(
     server: ServerState,
-    config_path: PathBuf,
     running: Arc<AtomicBool>,
     terminal_view: Arc<terminal_guard::LiveViewCoordinator>,
 ) -> thread::JoinHandle<()> {
     let console = Console {
         server,
-        config_path,
         config_dirty: false,
         runtime: tokio::runtime::Handle::current(),
         running,

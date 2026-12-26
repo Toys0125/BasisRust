@@ -32,10 +32,10 @@ pub(super) fn handle(console: &mut Console, op: Op, args: &[&str]) {
     let server = &console.server;
     match (op, args) {
         (Op::Legacy | Op::List, []) => print_config(server, console.config_dirty),
-        (Op::Save, []) => match server.config.read().save(&console.config_path) {
-            Ok(()) => {
+        (Op::Save, []) => match server.save_config() {
+            Ok(path) => {
                 console.config_dirty = false;
-                println!("Saved config to: {}", console.config_path.display());
+                println!("Saved config to: {}", path.display());
             }
             Err(err) => println!("Failed to save config: {err}"),
         },
