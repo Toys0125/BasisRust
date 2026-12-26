@@ -16,7 +16,21 @@ from datetime import datetime, timezone
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SERVER = ROOT / "BasisRustServer"
-TEST_NAME = "admin_runtime::wire_tests::week_sim::week_sync_1000_players"
+TEST_NAME = "week_sim::week_sync_1000_players"
+LEGACY_TEST_NAME = f"admin_runtime::wire_tests::{TEST_NAME}"
+
+
+def simulation_test(executable: pathlib.Path) -> str:
+    """An exact Rust test filter with zero matches still exits successfully."""
+    listing = subprocess.run(
+        [str(executable), "--list", "--ignored"], cwd=ROOT, capture_output=True,
+        text=True, encoding="utf-8", errors="replace", check=True,
+    )
+    names = {line.removesuffix(": test") for line in listing.stdout.splitlines()}
+    for name in (TEST_NAME, LEGACY_TEST_NAME):
+        if name in names:
+            return name
+    raise ValueError("binary has no supported week simulation test")
 
 
 def sha256(path: pathlib.Path) -> str:
@@ -71,22 +85,13 @@ def main() -> int:
     output.parent.mkdir(parents=True, exist_ok=True)
     output.mkdir()
 
-    source_files = [
-        SERVER / "Cargo.lock",
-        SERVER / "crates/basis-server-core/Cargo.toml",
-        SERVER / "crates/basis-server-core/src/lib.rs",
-        SERVER / "crates/basis-server-core/src/realtime.rs",
-        SERVER / "crates/basis-server-core/src/avatar_sync.rs",
-        SERVER / "crates/basis-server-core/src/admin_runtime/wire_tests.rs",
-        SERVER / "crates/basis-server-core/src/admin_runtime/wire_tests/week_sim.rs",
-        SERVER / "crates/basis-server-core/src/admin_runtime/wire_tests/week_sim/array_sync_script.rs",
-        SERVER / "crates/basis-server-core/src/admin_runtime/wire_tests/week_sim/lifecycle.rs",
-        SERVER / "crates/basis-server-core/src/admin_runtime/wire_tests/week_sim/transport.rs",
-        SERVER / "crates/basis-server-core/src/admin_runtime/wire_tests/week_sim/traffic.rs",
-        SERVER / "crates/basis-protocol/src/avatar_delta.rs",
-        SERVER / "crates/basis-transport/src/lib.rs",
-        pathlib.Path(__file__).resolve(),
-    ]
+    tracked = subprocess.run(
+        ["git", "ls-files", "-z", "--", "BasisRustServer/Cargo.*",
+         "BasisRustServer/crates/*/Cargo.toml", "BasisRustServer/crates/*/src/*",
+         "scripts/sim/*.py"],
+        cwd=ROOT, check=True, capture_output=True, encoding="utf-8",
+    ).stdout
+    source_files = [ROOT / path for path in tracked.split("\0") if path]
     git_head = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
@@ -114,7 +119,7 @@ def main() -> int:
         if not binary_input.is_file():
             parser.error(f"--binary is not a file: {binary_input}")
         build_command = None
-        executable = output / "basis-server-core-test"
+        executable = output / ("basis-server-core-test.exe" if os.name == "nt" else "basis-server-core-test")
         shutil.copy2(binary_input, executable)
         manifest["build"] = {
             "command": None,
@@ -171,16 +176,24 @@ def main() -> int:
             write_manifest(manifest_path, manifest)
             print(f"could not identify one test executable; evidence saved in {output}", file=sys.stderr)
             return 2
-        executable = output / "basis-server-core-test"
+        executable = output / ("basis-server-core-test.exe" if os.name == "nt" else "basis-server-core-test")
         shutil.copy2(artifacts[0], executable)
         manifest["build"]["artifact"] = str(artifacts[0])
         manifest["build"]["frozen_binary"] = executable.name
         manifest["build"]["binary_sha256"] = sha256(executable)
         write_manifest(manifest_path, manifest)
 
+    try:
+        test_name = simulation_test(executable)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        manifest["result_validation"] = {"valid": False, "error": str(error)}
+        write_manifest(manifest_path, manifest)
+        print(f"could not select simulation test: {error}", file=sys.stderr)
+        return 2
+
     result_path = output / "result.json"
     run_command = [
-        str(executable), "--exact", TEST_NAME, "--ignored", "--nocapture",
+        str(executable), "--exact", test_name, "--ignored", "--nocapture",
         "--test-threads=1",
     ]
     run_env = os.environ.copy()
