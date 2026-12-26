@@ -116,7 +116,7 @@ async fn movement_waits_for_post_login_metadata_in_both_scheduling_modes() {
             let shutdown = Shutdown::new();
             crate::simulation::movement_workers(
                 Arc::new(Mutex::new(vec![client.clone()])),
-                shutdown.flag().clone(),
+                shutdown.clone(),
                 crate::simulation::CadenceOptions {
                     mixed_avatar_cadence: false,
                     sync_batching,

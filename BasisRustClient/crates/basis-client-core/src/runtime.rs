@@ -472,7 +472,7 @@ async fn run_internal(
     }
 
     if !args.no_movement && !shutdown.is_requested() {
-        movement_workers(managed_clients.clone(), shutdown.flag().clone(), cadence).await;
+        movement_workers(managed_clients.clone(), shutdown.clone(), cadence).await;
     }
     let scene_task = config.scene_session.as_ref().map(|session| {
         tokio::spawn(crate::scene::run(
