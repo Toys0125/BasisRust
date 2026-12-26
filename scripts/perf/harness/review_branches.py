@@ -25,6 +25,28 @@ def command(args, **kwargs):
     return subprocess.run(list(map(str, args)), check=True, **kwargs)
 
 
+def transport_sources(git, revision, crate):
+    """Read each revision's own decoder layout, independent of the extracted tree."""
+    def read(name):
+        return command(git + ["show", f"{revision}:{crate.as_posix()}/{name}"], capture_output=True).stdout
+
+    files = {"lib.rs": read("lib.rs")}
+    if command(git + ["ls-tree", "--name-only", revision, "--", (crate / "wire.rs").as_posix()],
+               capture_output=True).stdout:
+        files["wire.rs"] = read("wire.rs")
+    return files
+
+
+def overlay_transport(directory, files):
+    """Match file presence as well as contents when switching revisions."""
+    if "wire.rs" not in files:
+        (directory / "wire.rs").unlink(missing_ok=True)
+    for name, data in files.items():
+        if name == "lib.rs" and b"mod bench_branches;" not in data:
+            data += b"\n#[cfg(test)]\nmod bench_branches;\n"
+        (directory / name).write_bytes(data)
+
+
 def property_probe(source):
     """Extract the decoder from the same transport sources as the measured binary."""
     for name in ("lib.rs", "wire.rs"):
@@ -57,7 +79,7 @@ def main(argv=None):
     parser.add_argument("--baseline", default="1e45b3b")
     parser.add_argument("--candidate", default="3606a9b")
     parser.add_argument("--benchmark-ref", help="frozen harness ref for both builds (default: original PMC "
-                        "harness for historical sources, candidate harness for modular sources)")
+                        "harness for historical sources, otherwise the modular side, preferring the candidate)")
     parser.add_argument("--build-only", action="store_true", help="freeze/build both binaries and metadata without measuring")
     parser.add_argument("--blocks", type=int, default=4)
     parser.add_argument("--cpu", type=int, default=2)
@@ -111,8 +133,12 @@ def main(argv=None):
         contents.extractall(source, filter="data")
     workspace = source / "BasisRustServer"
     crate = Path("BasisRustServer/crates/basis-transport/src")
-    modular = (source / crate / "wire.rs").is_file()
-    benchmark_ref = args.benchmark_ref or (revisions["candidate"] if modular else HISTORICAL_BENCHMARK)
+    sources = {name: transport_sources(git, revision, crate) for name, revision in revisions.items()}
+    # Prefer the modular harness in either comparison direction. Two historical
+    # revisions retain the original study's pinned benchmark.
+    benchmark_ref = args.benchmark_ref or next(
+        (revisions[name] for name in ("candidate", "baseline") if "wire.rs" in sources[name]),
+        HISTORICAL_BENCHMARK)
     benchmark_revision = command(git + ["rev-parse", "--verify", benchmark_ref + "^{commit}"],
                                  capture_output=True, text=True).stdout.strip()
     for name in ("bench_branches.rs", "bench_pmc.rs"):
@@ -128,12 +154,8 @@ def main(argv=None):
                 "inherited_build_environment": {k: v for k, v in environment.items()
                     if k in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET", "CARGO_INCREMENTAL", "CARGO_BUILD_JOBS")}}
     binaries = {}
-    for variant, revision in revisions.items():
-        for name in (("lib.rs", "wire.rs") if modular else ("lib.rs",)):
-            data = command(git + ["show", f"{revision}:{crate.as_posix()}/{name}"], capture_output=True).stdout
-            if name == "lib.rs" and b"mod bench_branches;" not in data:
-                data += b"\n#[cfg(test)]\nmod bench_branches;\n"
-            (source / crate / name).write_bytes(data)
+    for variant, files in sources.items():
+        overlay_transport(source / crate, files)
         probe = property_probe(source / crate)
         variant_dir = output / variant
         variant_dir.mkdir()
