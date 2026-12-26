@@ -108,7 +108,10 @@ async fn malformed_packet_diagnostics_preserve_prefix_ack_and_discard_suffix() {
     ] {
         client.handle_packet(&merged).await.unwrap();
     }
-    assert_eq!(client.packet_diagnostics.snapshot(), [1, 1, 2, 1, 4, 0]);
+    assert_eq!(
+        client.hooks.packet_diagnostics.snapshot(),
+        [1, 1, 2, 1, 4, 0]
+    );
     client.flush_acks().await.unwrap();
     let mut bytes = [0; 128];
     let len = time::timeout(Duration::from_secs(1), server.recv(&mut bytes))
@@ -131,9 +134,12 @@ async fn shared_receive_drop_diagnostics_preserve_reliable_prefix() {
     let mut merged = vec![PacketProperty::Merged as u8, 4, 0];
     merged.extend_from_slice(&child);
     merged.push(0);
-    shared_receiver_process_merged(&client, client.socket.as_raw_fd(), &merged);
-    assert_eq!(client.packet_diagnostics.snapshot(), [0, 0, 1, 0, 1, 0]);
-    assert!(client.ack_pending.load(Ordering::Relaxed));
+    shared_receiver_process_merged(&client, client.transport.socket.as_raw_fd(), &merged);
+    assert_eq!(
+        client.hooks.packet_diagnostics.snapshot(),
+        [0, 0, 1, 0, 1, 0]
+    );
+    assert!(client.transport.ack_pending.load(Ordering::Relaxed));
     assert!(client
         .reliable_receive_state()
         .unwrap()
@@ -153,13 +159,13 @@ fn poison<T>(mutex: &StdMutex<T>) {
 async fn poisoned_reliable_state_deactivates_without_ack_or_repeat_panic() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = tests::test_client(1, server.local_addr().unwrap()).await;
-    poison(&client.received_reliable);
+    poison(&client.transport.received_reliable);
     client.handle_channeled(0, 0, &[]).await.unwrap();
     client.flush_acks().await.unwrap();
     assert!(client.reliable_receive_state().is_none());
-    assert!(!client.in_use.load(Ordering::Relaxed));
-    assert!(!client.connected.load(Ordering::Relaxed));
-    assert!(!client.ack_pending.load(Ordering::Relaxed));
+    assert!(!client.transport.in_use.load(Ordering::Relaxed));
+    assert!(!client.transport.connected.load(Ordering::Relaxed));
+    assert!(!client.transport.ack_pending.load(Ordering::Relaxed));
     let mut bytes = [0; 128];
     assert!(
         time::timeout(Duration::from_millis(20), server.recv(&mut bytes))
@@ -173,15 +179,19 @@ async fn poisoned_metadata_deactivates_and_replacement_can_refresh() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = tests::test_client(1, server.local_addr().unwrap()).await;
     client
+        .transport
         .shared_receive_eligible
         .store(true, Ordering::Relaxed);
-    poison(&client.server_avatar_metadata);
+    poison(&client.avatar.server_avatar_metadata);
     assert!(client.metadata_state().is_none());
-    assert!(!client.server_avatar_metadata.is_poisoned());
-    assert!(!client.shared_receive_eligible.load(Ordering::Relaxed));
-    assert!(client.force_avatar_keyframe.load(Ordering::Relaxed));
-    assert!(!client.connected.load(Ordering::Acquire));
-    assert!(!client.in_use.load(Ordering::Acquire));
+    assert!(!client.avatar.server_avatar_metadata.is_poisoned());
+    assert!(!client
+        .transport
+        .shared_receive_eligible
+        .load(Ordering::Relaxed));
+    assert!(client.avatar.force_avatar_keyframe.load(Ordering::Relaxed));
+    assert!(!client.transport.connected.load(Ordering::Acquire));
+    assert!(!client.transport.in_use.load(Ordering::Acquire));
     let replacement = tests::test_client(1, server.local_addr().unwrap()).await;
     *replacement.metadata_state() = Some(ServerAvatarMetadata {
         sync_interval_ms: 20,
@@ -192,9 +202,13 @@ async fn poisoned_metadata_deactivates_and_replacement_can_refresh() {
     });
     replacement.refresh_shared_receive_eligibility();
     assert!(replacement.metadata_state().is_some());
-    assert!(replacement.shared_receive_eligible.load(Ordering::Acquire));
+    assert!(replacement
+        .transport
+        .shared_receive_eligible
+        .load(Ordering::Acquire));
     let metadata = replacement.metadata_state().unwrap();
     assert!(replacement
+        .avatar
         .pose
         .lock()
         .await
@@ -226,8 +240,8 @@ async fn observer_failover_survives_reconnect_without_mixing_cadence_gaps() {
     )));
     let mut first = tests::test_client(0, server.local_addr().unwrap()).await;
     let mut second = tests::test_client(1, server.local_addr().unwrap()).await;
-    Arc::get_mut(&mut first).unwrap().avatar_observer = Some(session.clone());
-    Arc::get_mut(&mut second).unwrap().avatar_observer = Some(session.clone());
+    Arc::get_mut(&mut first).unwrap().hooks.avatar_observer = Some(session.clone());
+    Arc::get_mut(&mut second).unwrap().hooks.avatar_observer = Some(session.clone());
     let baseline = vec![0; ProtocolBitQuality::High.payload_len()];
     let (channel, full) = tests::observer_full_frame(7, 1, &baseline);
     first.observe_avatar_channel(channel, &full).await;
@@ -238,8 +252,14 @@ async fn observer_failover_survives_reconnect_without_mixing_cadence_gaps() {
     second.observe_avatar_channel(channel, &full).await;
     first.observe_avatar_channel(channel, &full).await;
     let mut replacement = tests::test_client(1, server.local_addr().unwrap()).await;
-    Arc::get_mut(&mut replacement).unwrap().connect_time = 1;
-    Arc::get_mut(&mut replacement).unwrap().avatar_observer = Some(session.clone());
+    Arc::get_mut(&mut replacement)
+        .unwrap()
+        .transport
+        .connect_time = 1;
+    Arc::get_mut(&mut replacement)
+        .unwrap()
+        .hooks
+        .avatar_observer = Some(session.clone());
     replacement.observe_avatar_channel(channel, &full).await;
     assert_eq!(session.lock().unwrap().observer.accepted_avatar_items, 2);
     second.deactivate();
@@ -310,9 +330,9 @@ fn observer_ambiguous_half_range_and_complete_wrap_require_full_resync() {
 async fn nonzero_observer_candidate_receives_unreliable_after_connect_accept() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut client = tests::test_client(1, server.local_addr().unwrap()).await;
-    Arc::get_mut(&mut client).unwrap().avatar_observer = Some(Arc::new(ObserverSession::new(
-        AvatarObserver::new(40.0, 1, None, Duration::from_secs(60)),
-    )));
+    Arc::get_mut(&mut client).unwrap().hooks.avatar_observer = Some(Arc::new(
+        ObserverSession::new(AvatarObserver::new(40.0, 1, None, Duration::from_secs(60))),
+    ));
     let mut accept = [0u8; 15];
     accept[0] = PacketProperty::ConnectAccept as u8;
     client.handle_packet(&accept).await.unwrap();
@@ -321,17 +341,21 @@ async fn nonzero_observer_candidate_receives_unreliable_after_connect_accept() {
     let mut packet = vec![PacketProperty::Unreliable as u8, channel];
     packet.extend_from_slice(&full);
     server
-        .send_to(&packet, client.socket.local_addr().unwrap())
+        .send_to(&packet, client.transport.socket.local_addr().unwrap())
         .await
         .unwrap();
     let mut bytes = [0; 1024];
-    let len = time::timeout(Duration::from_secs(1), client.socket.recv(&mut bytes))
-        .await
-        .unwrap()
-        .unwrap();
+    let len = time::timeout(
+        Duration::from_secs(1),
+        client.transport.socket.recv(&mut bytes),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     client.handle_packet(&bytes[..len]).await.unwrap();
     assert_eq!(
         client
+            .hooks
             .avatar_observer
             .as_ref()
             .unwrap()
@@ -443,14 +467,14 @@ async fn observer_candidates_are_bounded_and_reconnect_uses_same_session() {
             .unwrap();
         if index < OBSERVER_CANDIDATE_COUNT {
             assert!(Arc::ptr_eq(
-                client.avatar_observer.as_ref().unwrap(),
+                client.hooks.avatar_observer.as_ref().unwrap(),
                 &session
             ));
         } else {
-            assert!(client.avatar_observer.is_none());
+            assert!(client.hooks.avatar_observer.is_none());
         }
-        assert_eq!(client.local_peer_id, index as i32);
-        assert_eq!(client.connection_number, 0);
+        assert_eq!(client.transport.local_peer_id, index as i32);
+        assert_eq!(client.transport.connection_number, 0);
         client.deactivate();
     }
 }

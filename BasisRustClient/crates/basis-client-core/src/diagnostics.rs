@@ -43,11 +43,12 @@ pub(crate) async fn client_avatar_diagnostic_snapshot(
     let clients = clients.lock().await.clone();
     let mut snapshots = Vec::with_capacity(clients.len());
     for client in clients {
-        let Some(diagnostics) = &client.avatar_diagnostics else {
+        let Some(diagnostics) = &client.hooks.avatar_diagnostics else {
             continue;
         };
-        let remote_peer_id = *client.remote_peer_id.lock().await;
+        let remote_peer_id = *client.transport.remote_peer_id.lock().await;
         let local_port = client
+            .transport
             .socket
             .local_addr()
             .ok()
@@ -56,7 +57,7 @@ pub(crate) async fn client_avatar_diagnostic_snapshot(
             index: client.index,
             remote_peer_id,
             local_port,
-            connected: client.connected.load(Ordering::Relaxed),
+            connected: client.transport.connected.load(Ordering::Relaxed),
             frame_visits: diagnostics.movement_frame_visits.load(Ordering::Relaxed),
             generated_full: diagnostics.generated_full.load(Ordering::Relaxed),
             generated_delta: diagnostics.generated_delta.load(Ordering::Relaxed),

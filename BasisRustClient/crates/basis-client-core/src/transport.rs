@@ -579,8 +579,20 @@ mod fragment_tests {
             bytes
         };
         client.handle_packet(&packet(0)).await.unwrap();
-        assert_eq!(client.fragment_reassembler.lock().unwrap().entries.len(), 1);
-        client.shared_receive.store(true, Ordering::Release);
+        assert_eq!(
+            client
+                .transport
+                .fragment_reassembler
+                .lock()
+                .unwrap()
+                .entries
+                .len(),
+            1
+        );
+        client
+            .transport
+            .shared_receive
+            .store(true, Ordering::Release);
         let last = packet(1);
         let mut compact = vec![PacketProperty::CompactMerged as u8, 0x40, last.len() as u8];
         compact.extend(&last);
@@ -591,7 +603,7 @@ mod fragment_tests {
             "a fragmented message must retain its reassembly path across handoff"
         );
         client.handle_packet(forwarded[0]).await.unwrap();
-        let mut receiver = client.fragment_reassembler.lock().unwrap();
+        let mut receiver = client.transport.fragment_reassembler.lock().unwrap();
         assert!(receiver.entries.is_empty());
         let future = Instant::now() + FRAGMENT_EXPIRY + Duration::from_secs(1);
         let mut fragment = Vec::new();
@@ -610,6 +622,6 @@ mod fragment_tests {
             receiver.push(storage, &fragment, future),
             FragmentResult::Complete(vec![9; 40])
         );
-        assert!(client.in_use.load(Ordering::Acquire));
+        assert!(client.transport.in_use.load(Ordering::Acquire));
     }
 }

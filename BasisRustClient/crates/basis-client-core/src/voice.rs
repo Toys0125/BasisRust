@@ -589,7 +589,8 @@ pub(crate) async fn voice_workers(
         let connected = snapshot
             .iter()
             .filter(|client| {
-                client.connected.load(Ordering::Relaxed) && client.metadata_state().is_some()
+                client.transport.connected.load(Ordering::Relaxed)
+                    && client.metadata_state().is_some()
             })
             .map(|client| client.index)
             .collect::<Vec<_>>();
@@ -679,7 +680,7 @@ pub(crate) async fn voice_playback_task(
         let mut playback_started = time::Instant::now();
 
         for packet in clip.packets.packets.iter() {
-            if shutdown.is_requested() || !client.connected.load(Ordering::Relaxed) {
+            if shutdown.is_requested() || !client.transport.connected.load(Ordering::Relaxed) {
                 break;
             }
 
@@ -707,7 +708,7 @@ pub(crate) async fn voice_playback_task(
             }
 
             if packet.data.len() > MAX_VOICE_PACKET_BYTES {
-                if let Some(diagnostics) = &client.voice_diagnostics { diagnostics.skipped(); }
+                if let Some(diagnostics) = &client.hooks.voice_diagnostics { diagnostics.skipped(); }
                 packets_skipped += 1;
                 warn!(
                     "skipping oversized voice packet for client {} from {}: {} bytes",
@@ -716,7 +717,7 @@ pub(crate) async fn voice_playback_task(
                     packet.data.len()
                 );
             } else if packet.duration_ms > MAX_UNITY_VOICE_FRAME_DURATION_MS {
-                if let Some(diagnostics) = &client.voice_diagnostics { diagnostics.skipped(); }
+                if let Some(diagnostics) = &client.hooks.voice_diagnostics { diagnostics.skipped(); }
                 packets_skipped += 1;
                 warn!(
                     "skipping voice packet for client {} from {}: {}ms exceeds Unity voice max {}ms",
@@ -726,10 +727,10 @@ pub(crate) async fn voice_playback_task(
                     MAX_UNITY_VOICE_FRAME_DURATION_MS
                 );
             } else {
-                let sequence = client.voice_sequence.fetch_add(1, Ordering::SeqCst);
+                let sequence = client.transport.voice_sequence.fetch_add(1, Ordering::SeqCst);
                 let payload = serialize_audio_segment(sequence, &packet.data);
                 let result = client.send_unreliable(channels::VOICE, &payload).await;
-                if let Some(diagnostics) = &client.voice_diagnostics {
+                if let Some(diagnostics) = &client.hooks.voice_diagnostics {
                     diagnostics.sent(packet.data.len(), result.is_ok());
                 }
                 result?;
@@ -791,7 +792,9 @@ pub(crate) async fn voice_exclusions_for_inverted_recipients(
     let speaker_position = speaker.current_position().await;
     let mut exclusions = Vec::new();
     for candidate in clients {
-        if candidate.index == speaker.index || !candidate.connected.load(Ordering::Relaxed) {
+        if candidate.index == speaker.index
+            || !candidate.transport.connected.load(Ordering::Relaxed)
+        {
             continue;
         }
         let Some(peer_id) = candidate.remote_peer_id().await else {

@@ -12,7 +12,6 @@ use crate::net::mtu_probe_reply;
 use crate::net::{any_local_addr, bind_udp_socket};
 use crate::observer::AvatarObserver;
 use crate::observer_session::ObserverSession;
-use crate::packet_diagnostics::PacketDiagnostics;
 use crate::population::{publish_client_batch, replace_client_if_current};
 #[cfg(target_os = "linux")]
 use crate::receiver::shared_receive_registration_matches;
@@ -30,8 +29,7 @@ use crate::simulation::{cadence_seed, jittered_duration, worker_phase_offset, Sp
 #[cfg(target_os = "linux")]
 use crate::transport::LITENETLIB_MAX_MTU;
 use crate::transport::{
-    parse_packet, MaintenanceOptions, ReliableFragmentReassembler, ReliableReceiveState,
-    ReliableSend, PING_INTERVAL_TICKS,
+    parse_packet, MaintenanceOptions, ReliableReceiveState, ReliableSend, PING_INTERVAL_TICKS,
 };
 #[cfg(unix)]
 use crate::voice::VoiceLibrary;
@@ -78,7 +76,7 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime};
 use tokio::net::UdpSocket;
@@ -138,7 +136,7 @@ async fn movement_waits_for_post_login_metadata_in_both_scheduling_modes() {
                     .is_err(),
                 "movement started before admission: sync_batching={sync_batching}"
             );
-            assert_eq!(client.movement_sequence.load(Ordering::Relaxed), 0);
+            assert_eq!(client.avatar.movement_sequence.load(Ordering::Relaxed), 0);
 
             // Identity authentication is optional; metadata admits both kinds of server.
             let key = [9u8; 32];
@@ -230,7 +228,10 @@ async fn scene_waits_for_admission_without_delaying_first_send_by_workload_inter
         // even after the previously observed connections have all sent once.
         let replacement_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut replacement = test_client(1, replacement_server.local_addr().unwrap()).await;
-        Arc::get_mut(&mut replacement).unwrap().connect_time = 1;
+        Arc::get_mut(&mut replacement)
+            .unwrap()
+            .transport
+            .connect_time = 1;
         *replacement.metadata_state() = *client.metadata_state();
         clients.lock().await[1] = replacement;
         time::timeout(Duration::from_secs(1), replacement_server.recv(&mut packet))
@@ -659,46 +660,57 @@ async fn test_client_with_voice_diagnostics(
 ) -> Arc<BasisClient> {
     let socket = bind_udp_socket(any_local_addr(server_addr)).unwrap();
     socket.connect(server_addr).await.unwrap();
-    Arc::new(BasisClient {
+    let mut config = Config::default();
+    config.client_settings.voice_window =
+        enable_voice_diagnostics.then(|| Arc::new(AtomicBool::new(true)));
+    let client = BasisClient::new(
         index,
-        socket: Arc::new(socket),
+        &config,
+        socket,
         server_addr,
-        connect_time: 0,
-        connection_number: 0,
-        local_peer_id: index as i32,
-        remote_peer_id: Mutex::new(None),
-        connected: AtomicBool::new(true),
-        in_use: AtomicBool::new(true),
-        intentional_reconnect: AtomicBool::new(false),
-        movement_sequence: AtomicU8::new(0),
-        voice_sequence: AtomicU8::new(0),
-        reliable_sequences: std::array::from_fn(|_| AtomicU16::new(0)),
-        fragment_id: AtomicU16::new(0),
-        ping_sequence: AtomicU16::new(0),
-        pending_reliable: Mutex::new(VecDeque::new()),
-        pending_reliable_active: AtomicBool::new(false),
-        ack_pending: AtomicBool::new(false),
-        shared_receive: AtomicBool::new(false),
-        shared_receive_eligible: AtomicBool::new(false),
-        receive_shutdown: Notify::new(),
-        received_reliable: StdMutex::new(ReliableReceiveState::default()),
-        fragment_reassembler: StdMutex::new(ReliableFragmentReassembler::default()),
-        server_avatar_metadata: StdMutex::new(None),
-        force_avatar_keyframe: AtomicBool::new(false),
-        pose: Mutex::new(PoseState::new_at([0.0; 3])),
-        avatar_observer: None,
-        scene_session: None,
-        persistence_session: None,
-        image_benchmark: None,
-        image_network_id: AtomicU16::new(u16::MAX),
-        packet_diagnostics: PacketDiagnostics::default(),
-        avatar_diagnostics: None,
-        disable_sink_filter: false,
-        voice_diagnostics: enable_voice_diagnostics.then(|| {
-            crate::voice_diagnostics::VoiceDiagnostics::new(index, Arc::new(AtomicBool::new(true)))
-        }),
-        auth: crate::auth::AuthSession::new(x25519_dalek::StaticSecret::from([13u8; 32])),
-    })
+        0,
+        [0.0; 3],
+        crate::auth::AuthSession::new(x25519_dalek::StaticSecret::from([13u8; 32])),
+    );
+    client.transport.connected.store(true, Ordering::Release);
+    client.transport.in_use.store(true, Ordering::Release);
+    Arc::new(client)
+}
+
+#[tokio::test]
+async fn receive_policy_respects_observers_voice_and_filter_opt_out() {
+    use crate::net::ReceivePolicy::{Dedicated, SharedFiltered, SharedUnfiltered};
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    assert_eq!(test_client(0, addr).await.receive_policy(), Dedicated);
+    let mut sink = test_client(1, addr).await;
+    assert_eq!(
+        sink.receive_policy(),
+        SharedFiltered {
+            receive_voice: false
+        }
+    );
+    let mut voice = test_client_with_voice_diagnostics(2, addr, true).await;
+    assert_eq!(
+        voice.receive_policy(),
+        SharedFiltered {
+            receive_voice: true
+        }
+    );
+    for client in [&mut sink, &mut voice] {
+        let hooks = &mut Arc::get_mut(client).unwrap().hooks;
+        hooks.disable_sink_filter = true;
+        assert_eq!(client.receive_policy(), SharedUnfiltered);
+        let hooks = &mut Arc::get_mut(client).unwrap().hooks;
+        hooks.disable_sink_filter = false;
+        hooks.avatar_observer = Some(Arc::new(ObserverSession::new(AvatarObserver::new(
+            40.0,
+            3,
+            None,
+            Duration::from_secs(1),
+        ))));
+        assert_eq!(client.receive_policy(), Dedicated);
+    }
 }
 
 #[tokio::test]
@@ -756,8 +768,8 @@ async fn duplicate_start_preserves_active_connection_state() {
             *client.auth.legacy_retry_payload.lock().unwrap(),
             Some(vec![42])
         );
-        assert!(client.connected.load(Ordering::Acquire));
-        assert!(client.in_use.load(Ordering::Acquire));
+        assert!(client.transport.connected.load(Ordering::Acquire));
+        assert!(client.transport.in_use.load(Ordering::Acquire));
         let packet = [PacketProperty::Ping as u8, 0, 0];
         let sealed = client.auth.seal_connected(&packet).unwrap().unwrap();
         assert_eq!(
@@ -811,6 +823,7 @@ async fn reliable_voice_diagnostics_skip_duplicates_on_direct_merged_and_compact
         client.handle_packet(&ingress).await.unwrap();
         assert_eq!(
             client
+                .hooks
                 .voice_diagnostics
                 .as_ref()
                 .unwrap()
@@ -825,9 +838,9 @@ async fn reliable_voice_diagnostics_skip_duplicates_on_direct_merged_and_compact
             .reliable_receive_state()
             .unwrap()
             .take_dirty_channels();
-        client.ack_pending.store(false, Ordering::Relaxed);
+        client.transport.ack_pending.store(false, Ordering::Relaxed);
         client.handle_packet(&ingress).await.unwrap();
-        assert!(client.ack_pending.load(Ordering::Relaxed));
+        assert!(client.transport.ack_pending.load(Ordering::Relaxed));
         assert_eq!(
             client
                 .reliable_receive_state()
@@ -837,6 +850,7 @@ async fn reliable_voice_diagnostics_skip_duplicates_on_direct_merged_and_compact
         );
         assert_eq!(
             client
+                .hooks
                 .voice_diagnostics
                 .as_ref()
                 .unwrap()
@@ -876,7 +890,7 @@ async fn reliable_sequenced_acks_latest_once_per_flush_across_direct_and_merged_
         if let Some(ingress) = ingress {
             client.handle_packet(ingress).await.unwrap();
         }
-        assert!(client.ack_pending.swap(false, Ordering::Relaxed));
+        assert!(client.transport.ack_pending.swap(false, Ordering::Relaxed));
         client.flush_acks().await.unwrap();
         let mut buffer = [0; 32];
         let len = time::timeout(Duration::from_secs(1), server.recv(&mut buffer))
@@ -886,6 +900,7 @@ async fn reliable_sequenced_acks_latest_once_per_flush_across_direct_and_merged_
         assert_eq!(&buffer[..len], &[PacketProperty::Ack as u8, 3, 0, channel]);
         assert_eq!(
             client
+                .hooks
                 .voice_diagnostics
                 .as_ref()
                 .unwrap()
@@ -921,18 +936,19 @@ async fn shared_sink_reliable_sequenced_acks_through_receive_handoff() {
         .reliable_receive_state()
         .unwrap()
         .take_dirty_channels();
-    client.ack_pending.store(false, Ordering::Relaxed);
+    client.transport.ack_pending.store(false, Ordering::Relaxed);
 
     let mut classic = vec![PacketProperty::Merged as u8, 4, 0];
     classic.extend_from_slice(&packet);
     assert!(
-        shared_receiver_process_merged(&client, client.socket.as_raw_fd(), &classic).is_empty()
+        shared_receiver_process_merged(&client, client.transport.socket.as_raw_fd(), &classic)
+            .is_empty()
     );
-    assert!(client.ack_pending.swap(false, Ordering::Relaxed));
+    assert!(client.transport.ack_pending.swap(false, Ordering::Relaxed));
     let mut compact = vec![PacketProperty::CompactMerged as u8, 0x40, 4];
     compact.extend_from_slice(&[PacketProperty::Channeled as u8, 3, 0, channel]);
     assert!(shared_receiver_process_compact(&client, &compact).is_empty());
-    assert!(client.ack_pending.swap(false, Ordering::Relaxed));
+    assert!(client.transport.ack_pending.swap(false, Ordering::Relaxed));
     client.flush_acks().await.unwrap();
     let mut buffer = [0; 32];
     let len = time::timeout(Duration::from_secs(1), server.recv(&mut buffer))
@@ -943,14 +959,14 @@ async fn shared_sink_reliable_sequenced_acks_through_receive_handoff() {
 
     let plain = DeliveryMethod::channel_id(channels::VOICE, DeliveryMethod::Sequenced);
     shared_receiver_mark_reliable(&client, &[PacketProperty::Channeled as u8, 4, 0, plain]);
-    assert!(!client.ack_pending.load(Ordering::Relaxed));
+    assert!(!client.transport.ack_pending.load(Ordering::Relaxed));
 }
 
 #[tokio::test]
 async fn ordinary_receive_rejects_nested_merged_containers_before_dispatch() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = test_client(0, server.local_addr().unwrap()).await;
-    let initial_drops = client.packet_diagnostics.snapshot()[4];
+    let initial_drops = client.hooks.packet_diagnostics.snapshot()[4];
 
     for property in [PacketProperty::Merged, PacketProperty::CompactMerged] {
         // Header connection bits are valid LiteNetLib flags and must not hide
@@ -972,8 +988,11 @@ async fn ordinary_receive_rejects_nested_merged_containers_before_dispatch() {
         deep = outer;
     }
     client.handle_packet(&deep).await.unwrap();
-    assert_eq!(client.packet_diagnostics.snapshot()[4] - initial_drops, 3);
-    assert!(!client.ack_pending.load(Ordering::Relaxed));
+    assert_eq!(
+        client.hooks.packet_diagnostics.snapshot()[4] - initial_drops,
+        3
+    );
+    assert!(!client.transport.ack_pending.load(Ordering::Relaxed));
 }
 
 #[cfg(target_os = "linux")]
@@ -983,19 +1002,25 @@ async fn shared_receive_rejects_nested_merged_containers() {
 
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = test_client(1, server.local_addr().unwrap()).await;
-    let initial_drops = client.packet_diagnostics.snapshot()[4];
+    let initial_drops = client.hooks.packet_diagnostics.snapshot()[4];
 
     for property in [PacketProperty::Merged, PacketProperty::CompactMerged] {
         let nested = [property as u8 | 0x20, 0];
         let mut outer = vec![PacketProperty::Merged as u8];
         outer.extend_from_slice(&(nested.len() as u16).to_le_bytes());
         outer.extend_from_slice(&nested);
-        assert!(
-            shared_receiver_process_merged(&client, client.socket.as_raw_fd(), &outer).is_empty()
-        );
+        assert!(shared_receiver_process_merged(
+            &client,
+            client.transport.socket.as_raw_fd(),
+            &outer
+        )
+        .is_empty());
     }
-    assert_eq!(client.packet_diagnostics.snapshot()[4] - initial_drops, 2);
-    assert!(!client.ack_pending.load(Ordering::Relaxed));
+    assert_eq!(
+        client.hooks.packet_diagnostics.snapshot()[4] - initial_drops,
+        2
+    );
+    assert!(!client.transport.ack_pending.load(Ordering::Relaxed));
 }
 
 #[cfg(target_os = "linux")]
@@ -1006,8 +1031,12 @@ async fn linux_voice_sink_preserves_standalone_and_merged_voice() {
 
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = test_client_with_voice_diagnostics(4, server.local_addr().unwrap(), true).await;
-    let addr = ("127.0.0.1", client.socket.local_addr().unwrap().port());
-    crate::net::configure_load_sink_socket(&client.socket, true).unwrap();
+    let addr = (
+        "127.0.0.1",
+        client.transport.socket.local_addr().unwrap().port(),
+    );
+    crate::net::configure_load_sink_socket(&client.transport.socket, client.receive_policy())
+        .unwrap();
     let bare = [
         PacketProperty::Unreliable as u8,
         channels::VOICE,
@@ -1040,17 +1069,22 @@ async fn linux_voice_sink_preserves_standalone_and_merged_voice() {
     for frame in [bare.as_slice(), classic.as_slice(), compact.as_slice()] {
         server.send_to(frame, addr).await.unwrap();
         let mut buf = [0u8; 32];
-        let len = time::timeout(Duration::from_secs(1), client.socket.recv(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
+        let len = time::timeout(
+            Duration::from_secs(1),
+            client.transport.socket.recv(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(&buf[..len], frame);
         match PacketProperty::from_byte(frame[0]).unwrap() {
             PacketProperty::Merged => {
-                assert!(
-                    shared_receiver_process_merged(&client, client.socket.as_raw_fd(), frame)
-                        .is_empty()
+                assert!(shared_receiver_process_merged(
+                    &client,
+                    client.transport.socket.as_raw_fd(),
+                    frame
                 )
+                .is_empty())
             }
             PacketProperty::CompactMerged => {
                 assert!(shared_receiver_process_compact(&client, frame).is_empty())
@@ -1060,6 +1094,7 @@ async fn linux_voice_sink_preserves_standalone_and_merged_voice() {
     }
     assert_eq!(
         client
+            .hooks
             .voice_diagnostics
             .as_ref()
             .unwrap()
@@ -1088,6 +1123,7 @@ async fn unreliable_voice_repeats_remain_counted() {
 
     assert_eq!(
         client
+            .hooks
             .voice_diagnostics
             .as_ref()
             .unwrap()
@@ -1164,7 +1200,7 @@ fn version_rejection(server: u16, client: u16, kind: u8, timestamp: i64) -> Vec<
 async fn v56_client_retries_v55_only_on_matching_structured_version_rejection() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = test_client(0, server.local_addr().unwrap()).await;
-    client.connected.store(false, Ordering::Release);
+    client.transport.connected.store(false, Ordering::Release);
     let config = Config::default();
     let ready = ready_message(&config, [0.0; 3]).unwrap();
     *client.auth.legacy_retry_payload.lock().unwrap() = Some(
@@ -1180,12 +1216,12 @@ async fn v56_client_retries_v55_only_on_matching_structured_version_rejection() 
         LEGACY_SERVER_VERSION,
         SERVER_VERSION,
         channels::REJECT_KIND_VERSION_MISMATCH,
-        client.connect_time,
+        client.transport.connect_time,
     );
     assert!(is_v55_version_rejection(&rejection[9..]));
     client.handle_packet(&rejection).await.unwrap();
     assert_eq!(client.auth.protocol_version.load(Ordering::Acquire), 55);
-    assert!(client.in_use.load(Ordering::Acquire));
+    assert!(client.transport.in_use.load(Ordering::Acquire));
     assert!(client.auth.legacy_retry_payload.lock().unwrap().is_none());
     let mut buffer = [0; 4096];
     let length = time::timeout(Duration::from_secs(1), server.recv(&mut buffer))
@@ -1211,7 +1247,7 @@ async fn v56_client_retries_v55_only_on_matching_structured_version_rejection() 
     assert_eq!(reader.remaining(), 0);
     // A delayed duplicate rejection cannot send a second request or abort the retry.
     client.handle_packet(&rejection).await.unwrap();
-    assert!(client.in_use.load(Ordering::Acquire));
+    assert!(client.transport.in_use.load(Ordering::Acquire));
     assert!(
         time::timeout(Duration::from_millis(30), server.recv(&mut buffer))
             .await
@@ -1223,7 +1259,7 @@ async fn v56_client_retries_v55_only_on_matching_structured_version_rejection() 
 async fn v55_fallback_rejects_unrelated_or_malformed_reasons() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = test_client(0, server.local_addr().unwrap()).await;
-    client.connected.store(false, Ordering::Release);
+    client.transport.connected.store(false, Ordering::Release);
     let mismatches = [
         version_rejection(
             54,
@@ -1238,7 +1274,7 @@ async fn v55_fallback_rejects_unrelated_or_malformed_reasons() {
     for packet in &mismatches {
         assert!(
             !is_v55_version_rejection(&packet[9..])
-                || packet[1..9] != client.connect_time.to_le_bytes()
+                || packet[1..9] != client.transport.connect_time.to_le_bytes()
         );
     }
     assert!(!is_v55_version_rejection(&[0, 0, 0]));
@@ -1248,7 +1284,7 @@ async fn v55_fallback_rejects_unrelated_or_malformed_reasons() {
         client.auth.protocol_version.load(Ordering::Acquire),
         SERVER_VERSION
     );
-    assert!(!client.in_use.load(Ordering::Acquire));
+    assert!(!client.transport.in_use.load(Ordering::Acquire));
 }
 
 #[tokio::test]
@@ -1333,7 +1369,7 @@ async fn repeated_v56_challenges_cannot_restart_the_encryption_counter() {
     assert_eq!(first_counter, 1);
     let response = open_client_datagram(&key, &packet[..len]);
     assert_eq!(response[3], channel);
-    let pending = client.pending_reliable.lock().await.len();
+    let pending = client.transport.pending_reliable.lock().await.len();
 
     // New reliable sequence, same server key, changed nonce: the reported attack.
     client
@@ -1349,7 +1385,10 @@ async fn repeated_v56_challenges_cannot_restart_the_encryption_counter() {
         *client.auth.sealed_outbound.lock().unwrap(),
         Some((key, first_counter))
     );
-    assert_eq!(client.pending_reliable.lock().await.len(), pending);
+    assert_eq!(
+        client.transport.pending_reliable.lock().await.len(),
+        pending
+    );
     assert!(
         time::timeout(Duration::from_millis(30), server.recv(&mut packet))
             .await
@@ -2664,7 +2703,7 @@ async fn reliable_sequences_are_independent_per_channel() {
 async fn reliable_packets_are_enqueued_before_first_datagram() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = test_client(0, server.local_addr().unwrap()).await;
-    let pending_guard = client.pending_reliable.lock().await;
+    let pending_guard = client.transport.pending_reliable.lock().await;
     let sending = {
         let client = client.clone();
         tokio::spawn(async move { client.send_reliable_ordered(1, b"queued").await })
@@ -2697,15 +2736,16 @@ async fn shared_maintenance_loop_actually_flushes_pending_acks() {
     // This drives the loop that actually runs, so a flush added to the wrong one fails here.
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = test_client(0, server.local_addr().unwrap()).await;
-    client.in_use.store(true, Ordering::Relaxed);
+    client.transport.in_use.store(true, Ordering::Relaxed);
 
     // A received reliable packet arms its channel, exactly as `handle_channeled` does.
     assert!(client
+        .transport
         .received_reliable
         .lock()
         .expect("receive state mutex poisoned")
         .mark_new(9, 0));
-    client.ack_pending.store(true, Ordering::Relaxed);
+    client.transport.ack_pending.store(true, Ordering::Relaxed);
 
     let clients = Arc::new(Mutex::new(vec![Arc::clone(&client)]));
     let refresh = Arc::new(Notify::new());
@@ -2803,7 +2843,10 @@ fn windows_mtu_reply_validates_probe_and_preserves_all_bytes_except_property() {
 async fn receive_handler_echoes_valid_mtu_probe_to_connected_server() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut client = test_client(1, server.local_addr().unwrap()).await;
-    Arc::get_mut(&mut client).unwrap().connection_number = 2;
+    Arc::get_mut(&mut client)
+        .unwrap()
+        .transport
+        .connection_number = 2;
     let mut received = [0u8; 2048];
     let mut invalid = mtu_probe_fixture(1164, 2);
     invalid[13] = 1;
@@ -2834,8 +2877,11 @@ async fn receive_handler_echoes_valid_mtu_probe_to_connected_server() {
 async fn shared_receiver_echoes_only_valid_mtu_probe() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut client = test_client(1, server.local_addr().unwrap()).await;
-    Arc::get_mut(&mut client).unwrap().connection_number = 2;
-    let fd = client.socket.as_raw_fd();
+    Arc::get_mut(&mut client)
+        .unwrap()
+        .transport
+        .connection_number = 2;
+    let fd = client.transport.socket.as_raw_fd();
     let make_probe = |mtu: usize| {
         let mut packet = vec![0u8; mtu];
         packet[0] = PacketProperty::MtuCheck as u8 | (2 << 5);
@@ -2889,7 +2935,10 @@ async fn shared_receiver_echoes_only_valid_mtu_probe() {
 async fn post_login_control_replies_share_the_encrypted_counter_stream() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut client = test_client(1, server.local_addr().unwrap()).await;
-    Arc::get_mut(&mut client).unwrap().connection_number = 2;
+    Arc::get_mut(&mut client)
+        .unwrap()
+        .transport
+        .connection_number = 2;
     let key = [9u8; 32];
     *client.auth.sealed_outbound.lock().unwrap() = Some((key, 7));
     let probe = mtu_probe_fixture(1392, 2);
@@ -2911,7 +2960,7 @@ async fn post_login_control_replies_share_the_encrypted_counter_stream() {
 
     #[cfg(target_os = "linux")]
     {
-        let fd = client.socket.as_raw_fd();
+        let fd = client.transport.socket.as_raw_fd();
         shared_receiver_send_mtu_ok(&client, fd, &mut probe.clone());
         let len = time::timeout(Duration::from_secs(1), server.recv(&mut received))
             .await
@@ -2959,8 +3008,11 @@ async fn shared_receive_keeps_one_reliable_window_across_merged_and_compact_pack
     let mut merged = vec![PacketProperty::Merged as u8];
     merged.extend_from_slice(&(seq2.len() as u16).to_le_bytes());
     merged.extend_from_slice(&seq2);
-    assert!(shared_receiver_process_merged(&client, client.socket.as_raw_fd(), &merged).is_empty());
-    assert!(client.ack_pending.load(Ordering::Relaxed));
+    assert!(
+        shared_receiver_process_merged(&client, client.transport.socket.as_raw_fd(), &merged)
+            .is_empty()
+    );
+    assert!(client.transport.ack_pending.load(Ordering::Relaxed));
 
     // Compact unreliable-only traffic remains allocation-free and produces no handoff.
     let compact_unreliable = [
@@ -3021,8 +3073,8 @@ async fn shared_receive_keeps_one_reliable_window_across_merged_and_compact_pack
 
     // A duplicate CompactMerged packet is ACKed from the accumulated window.
     assert!(shared_receiver_process_compact(&client, &compact).is_empty());
-    assert!(client.ack_pending.load(Ordering::Relaxed));
-    client.ack_pending.store(false, Ordering::Relaxed);
+    assert!(client.transport.ack_pending.load(Ordering::Relaxed));
+    client.transport.ack_pending.store(false, Ordering::Relaxed);
     client.flush_acks().await.unwrap();
     let len = time::timeout(Duration::from_secs(1), server.recv(&mut buffer))
         .await
@@ -3103,20 +3155,21 @@ async fn shared_receive_hands_critical_reliable_packets_to_normal_dispatch() {
         merged.extend_from_slice(&(packet.len() as u16).to_le_bytes());
         merged.extend_from_slice(packet);
     }
-    let handoff = shared_receiver_process_merged(&client, client.socket.as_raw_fd(), &merged);
+    let handoff =
+        shared_receiver_process_merged(&client, client.transport.socket.as_raw_fd(), &merged);
     assert_eq!(handoff, vec![&ack[..], &auth[..], &metadata_packet[..]]);
     assert!(client.metadata_state().is_none());
-    assert!(!client.ack_pending.load(Ordering::Relaxed));
+    assert!(!client.transport.ack_pending.load(Ordering::Relaxed));
     client.handle_packet(handoff[0]).await.unwrap();
     assert!(
-        client.pending_reliable.lock().await.is_empty(),
+        client.transport.pending_reliable.lock().await.is_empty(),
         "the ACK handed out of Merged must release the matching send-window packet"
     );
     for packet in handoff.into_iter().skip(1) {
         client.handle_packet(packet).await.unwrap();
     }
     assert!(client.metadata_state().is_some());
-    assert!(client.ack_pending.load(Ordering::Relaxed));
+    assert!(client.transport.ack_pending.load(Ordering::Relaxed));
 
     let delta = [
         PacketProperty::Channeled as u8,
@@ -3131,7 +3184,7 @@ async fn shared_receive_hands_critical_reliable_packets_to_normal_dispatch() {
     assert_eq!(handoff, vec![&delta[..]]);
     assert!(!client.reliable_receive_state().unwrap().started[delta_channel as usize]);
     client.handle_packet(handoff[0]).await.unwrap();
-    assert!(client.force_avatar_keyframe.load(Ordering::Acquire));
+    assert!(client.avatar.force_avatar_keyframe.load(Ordering::Acquire));
 }
 
 #[cfg(target_os = "linux")]
@@ -3168,11 +3221,12 @@ async fn shared_receive_dispatches_single_and_batched_net_id_assignments() {
     let mut merged = vec![PacketProperty::Merged as u8];
     merged.extend_from_slice(&(single.len() as u16).to_le_bytes());
     merged.extend_from_slice(&single);
-    let handoff = shared_receiver_process_merged(&client, client.socket.as_raw_fd(), &merged);
+    let handoff =
+        shared_receiver_process_merged(&client, client.transport.socket.as_raw_fd(), &merged);
     assert_eq!(handoff, vec![&single[..]]);
     assert!(!client.reliable_receive_state().unwrap().started[single_channel as usize]);
     client.handle_packet(handoff[0]).await.unwrap();
-    assert_eq!(client.image_network_id.load(Ordering::Acquire), 42);
+    assert_eq!(client.hooks.image_network_id.load(Ordering::Acquire), 42);
     assert!(client.reliable_receive_state().unwrap().started[single_channel as usize]);
 
     let mut batch_payload = ProtocolNetWriter::new();
@@ -3200,7 +3254,7 @@ async fn shared_receive_dispatches_single_and_batched_net_id_assignments() {
     assert_eq!(handoff, vec![&batch[..]]);
     assert!(!client.reliable_receive_state().unwrap().started[batch_channel as usize]);
     client.handle_packet(handoff[0]).await.unwrap();
-    assert_eq!(client.image_network_id.load(Ordering::Acquire), 43);
+    assert_eq!(client.hooks.image_network_id.load(Ordering::Acquire), 43);
     assert!(client.reliable_receive_state().unwrap().started[batch_channel as usize]);
 }
 
@@ -3229,7 +3283,7 @@ async fn shared_receive_keeps_scene_reliable_only_for_scene_observers() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut observer = test_client(1, server.local_addr().unwrap()).await;
     let session = Arc::new(crate::scene::SceneSession::new(24, None, 2));
-    Arc::get_mut(&mut observer).unwrap().scene_session = Some(session.clone());
+    Arc::get_mut(&mut observer).unwrap().hooks.scene_session = Some(session.clone());
     let wire = scene_packet(1);
     let mut compact = vec![PacketProperty::CompactMerged as u8, 0x40, wire.len() as u8];
     compact.extend_from_slice(&wire);
@@ -3271,7 +3325,10 @@ async fn shared_receive_keeps_scene_reliable_only_for_scene_observers() {
     let mut merged = vec![PacketProperty::Merged as u8];
     merged.extend_from_slice(&(wire.len() as u16).to_le_bytes());
     merged.extend_from_slice(&wire);
-    assert!(shared_receiver_process_merged(&sink, sink.socket.as_raw_fd(), &merged).is_empty());
+    assert!(
+        shared_receiver_process_merged(&sink, sink.transport.socket.as_raw_fd(), &merged)
+            .is_empty()
+    );
     assert!(sink.reliable_receive_state().unwrap().started[scene_channel as usize]);
 }
 
@@ -3315,8 +3372,19 @@ async fn shared_receive_hands_fragmented_scene_and_cache_to_image_benchmark_clie
     .unwrap();
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut client = test_client(3, server.local_addr().unwrap()).await;
-    Arc::get_mut(&mut client).unwrap().image_benchmark = Some(session);
-    client.image_network_id.store(42, Ordering::Release);
+    let mut with_voice =
+        test_client_with_voice_diagnostics(3, server.local_addr().unwrap(), true).await;
+    Arc::get_mut(&mut with_voice).unwrap().hooks.image_benchmark = Some(session.clone());
+    assert_eq!(
+        with_voice.receive_policy(),
+        crate::net::ReceivePolicy::Dedicated
+    );
+    Arc::get_mut(&mut client).unwrap().hooks.image_benchmark = Some(session);
+    assert_eq!(
+        client.receive_policy(),
+        crate::net::ReceivePolicy::SharedUnfiltered
+    );
+    client.hooks.image_network_id.store(42, Ordering::Release);
 
     for channel in [channels::SCENE, channels::DIRECT_SCENE_SERVER] {
         let channel_id = DeliveryMethod::channel_id(channel, DeliveryMethod::ReliableOrdered);
@@ -3345,7 +3413,11 @@ async fn shared_receive_hands_fragmented_scene_and_cache_to_image_benchmark_clie
                 compact
             };
             let handoff = if index % 2 == 0 {
-                shared_receiver_process_merged(&client, client.socket.as_raw_fd(), &container)
+                shared_receiver_process_merged(
+                    &client,
+                    client.transport.socket.as_raw_fd(),
+                    &container,
+                )
             } else {
                 shared_receiver_process_compact(&client, &container)
             };
@@ -3357,7 +3429,7 @@ async fn shared_receive_hands_fragmented_scene_and_cache_to_image_benchmark_clie
             client.handle_packet(handoff[0]).await.unwrap();
         }
     }
-    assert!(client.in_use.load(Ordering::Acquire));
+    assert!(client.transport.in_use.load(Ordering::Acquire));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -3452,15 +3524,21 @@ async fn fragmented_reliable_matches_litenetlib_wire_and_ack_lifecycle() {
         .process_ack(channel_id, 0, &middle_ack)
         .await
         .unwrap();
-    assert_eq!(client.pending_reliable.lock().await.len(), 2);
-    assert!(client.pending_reliable_active.load(Ordering::Relaxed));
+    assert_eq!(client.transport.pending_reliable.lock().await.len(), 2);
+    assert!(client
+        .transport
+        .pending_reliable_active
+        .load(Ordering::Relaxed));
 
     let mut final_ack = vec![0u8; (DEFAULT_WINDOW_SIZE - 1) / 8 + 2];
     final_ack[0] |= 1;
     final_ack[0] |= 1 << 2;
     client.process_ack(channel_id, 0, &final_ack).await.unwrap();
-    assert!(client.pending_reliable.lock().await.is_empty());
-    assert!(!client.pending_reliable_active.load(Ordering::Relaxed));
+    assert!(client.transport.pending_reliable.lock().await.is_empty());
+    assert!(!client
+        .transport
+        .pending_reliable_active
+        .load(Ordering::Relaxed));
 }
 
 #[tokio::test]
@@ -3551,8 +3629,8 @@ async fn replacement_releases_the_old_blocked_receive_task() {
         .expect("old receive task remained blocked")
         .unwrap()
         .unwrap();
-    assert!(!old.in_use.load(Ordering::Relaxed));
-    assert!(!old.connected.load(Ordering::Relaxed));
+    assert!(!old.transport.in_use.load(Ordering::Relaxed));
+    assert!(!old.transport.connected.load(Ordering::Relaxed));
     assert!(Arc::ptr_eq(&managed.lock().await[0], &replacement));
 
     drop(old);
@@ -3606,22 +3684,28 @@ async fn connect_accept_filters_non_observers_only() {
         3,
     ];
     server
-        .send_to(&unreliable, observer.socket.local_addr().unwrap())
+        .send_to(&unreliable, observer.transport.socket.local_addr().unwrap())
         .await
         .unwrap();
     server
-        .send_to(&unreliable, load_sink.socket.local_addr().unwrap())
+        .send_to(
+            &unreliable,
+            load_sink.transport.socket.local_addr().unwrap(),
+        )
         .await
         .unwrap();
     let mut buffer = [0u8; 64];
-    let observer_len = time::timeout(Duration::from_secs(1), observer.socket.recv(&mut buffer))
-        .await
-        .unwrap()
-        .unwrap();
+    let observer_len = time::timeout(
+        Duration::from_secs(1),
+        observer.transport.socket.recv(&mut buffer),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(&buffer[..observer_len], unreliable);
     assert!(time::timeout(
         Duration::from_millis(50),
-        load_sink.socket.recv(&mut buffer)
+        load_sink.transport.socket.recv(&mut buffer)
     )
     .await
     .is_err());
@@ -3632,22 +3716,28 @@ async fn connect_accept_filters_non_observers_only() {
     let mut merged = vec![PacketProperty::Merged as u8, nested.len() as u8, 0];
     merged.extend_from_slice(&nested);
     server
-        .send_to(&merged, observer.socket.local_addr().unwrap())
+        .send_to(&merged, observer.transport.socket.local_addr().unwrap())
         .await
         .unwrap();
     server
-        .send_to(&merged, load_sink.socket.local_addr().unwrap())
+        .send_to(&merged, load_sink.transport.socket.local_addr().unwrap())
         .await
         .unwrap();
-    let observer_len = time::timeout(Duration::from_secs(1), observer.socket.recv(&mut buffer))
-        .await
-        .unwrap()
-        .unwrap();
+    let observer_len = time::timeout(
+        Duration::from_secs(1),
+        observer.transport.socket.recv(&mut buffer),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(&buffer[..observer_len], merged);
-    let load_sink_len = time::timeout(Duration::from_secs(1), load_sink.socket.recv(&mut buffer))
-        .await
-        .unwrap()
-        .unwrap();
+    let load_sink_len = time::timeout(
+        Duration::from_secs(1),
+        load_sink.transport.socket.recv(&mut buffer),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(&buffer[..load_sink_len], merged);
 
     // CompactMerged can contain raw Channeled and Ack entries alongside
@@ -3669,13 +3759,16 @@ async fn connect_accept_filters_non_observers_only() {
     ]
     .concat();
     server
-        .send_to(&compact, load_sink.socket.local_addr().unwrap())
+        .send_to(&compact, load_sink.transport.socket.local_addr().unwrap())
         .await
         .unwrap();
-    let load_sink_len = time::timeout(Duration::from_secs(1), load_sink.socket.recv(&mut buffer))
-        .await
-        .unwrap()
-        .unwrap();
+    let load_sink_len = time::timeout(
+        Duration::from_secs(1),
+        load_sink.transport.socket.recv(&mut buffer),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(
         &buffer[..load_sink_len],
         compact,
@@ -3691,8 +3784,11 @@ async fn pending_reliable_flag_tracks_enqueue_and_final_ack() {
     let channel_id = DeliveryMethod::channel_id(1, DeliveryMethod::ReliableOrdered);
 
     client.send_reliable_ordered(1, b"pending").await.unwrap();
-    assert!(client.pending_reliable_active.load(Ordering::Relaxed));
-    assert_eq!(client.pending_reliable.lock().await.len(), 1);
+    assert!(client
+        .transport
+        .pending_reliable_active
+        .load(Ordering::Relaxed));
+    assert_eq!(client.transport.pending_reliable.lock().await.len(), 1);
 
     let mut short_ack = vec![0; (DEFAULT_WINDOW_SIZE - 1) / 8 + 1];
     short_ack[0] = 1;
@@ -3707,7 +3803,7 @@ async fn pending_reliable_flag_tracks_enqueue_and_final_ack() {
         .await
         .unwrap();
     assert_eq!(
-        client.pending_reliable.lock().await.len(),
+        client.transport.pending_reliable.lock().await.len(),
         1,
         "reject wrong ACK sizes and sequence values outside 0..32768"
     );
@@ -3715,8 +3811,11 @@ async fn pending_reliable_flag_tracks_enqueue_and_final_ack() {
     let mut ack = vec![0; (DEFAULT_WINDOW_SIZE - 1) / 8 + 2];
     ack[0] = 1;
     client.process_ack(channel_id, 0, &ack).await.unwrap();
-    assert!(!client.pending_reliable_active.load(Ordering::Relaxed));
-    assert!(client.pending_reliable.lock().await.is_empty());
+    assert!(!client
+        .transport
+        .pending_reliable_active
+        .load(Ordering::Relaxed));
+    assert!(client.transport.pending_reliable.lock().await.is_empty());
 }
 
 #[tokio::test]
@@ -3746,7 +3845,7 @@ async fn reliable_window_promotion_bounds_large_queues_per_channel_and_wraps() {
         DEFAULT_WINDOW_SIZE
     );
     assert_eq!(
-        client.reliable_sequences[channel as usize].load(Ordering::Relaxed),
+        client.transport.reliable_sequences[channel as usize].load(Ordering::Relaxed),
         128
     );
 
@@ -3764,7 +3863,8 @@ async fn reliable_window_promotion_bounds_large_queues_per_channel_and_wraps() {
             last_sent: None,
         },
     ]);
-    client.reliable_sequences[channel as usize].store(MAX_SEQUENCE - 1, Ordering::Relaxed);
+    client.transport.reliable_sequences[channel as usize]
+        .store(MAX_SEQUENCE - 1, Ordering::Relaxed);
     let promoted = client.promote_reliable_window(&mut wrapped);
     assert_eq!(
         promoted
@@ -3800,7 +3900,7 @@ async fn reliable_sender_holds_seq128_until_missing_zero_is_acked() {
         assert_eq!(packet.channel_id, Some(channel_id));
     }
     assert_eq!(
-        client.pending_reliable.lock().await.len(),
+        client.transport.pending_reliable.lock().await.len(),
         DEFAULT_WINDOW_SIZE + 1
     );
 
@@ -3809,7 +3909,7 @@ async fn reliable_sender_holds_seq128_until_missing_zero_is_acked() {
         ack[sequence / 8] |= 1 << (sequence % 8);
     }
     client.process_ack(channel_id, 0, &ack).await.unwrap();
-    assert_eq!(client.pending_reliable.lock().await.len(), 2);
+    assert_eq!(client.transport.pending_reliable.lock().await.len(), 2);
     assert!(
         time::timeout(Duration::from_millis(40), server.recv(&mut received))
             .await
@@ -3828,7 +3928,7 @@ async fn reliable_sender_holds_seq128_until_missing_zero_is_acked() {
         .unwrap();
     let packet = parse_packet(&received[..len]).unwrap();
     assert_eq!(packet.sequence, Some(DEFAULT_WINDOW_SIZE as u16));
-    assert_eq!(client.pending_reliable.lock().await.len(), 1);
+    assert_eq!(client.transport.pending_reliable.lock().await.len(), 1);
 }
 
 #[tokio::test]
@@ -3837,7 +3937,7 @@ async fn delayed_ack_window_cannot_alias_newer_client_sequences() {
     let client = test_client(0, server.local_addr().unwrap()).await;
     let channel_id = DeliveryMethod::channel_id(1, DeliveryMethod::ReliableOrdered);
     {
-        let mut pending = client.pending_reliable.lock().await;
+        let mut pending = client.transport.pending_reliable.lock().await;
         for sequence in 10..=137u16 {
             pending.push_back(ReliableSend {
                 channel_id,
@@ -3852,7 +3952,7 @@ async fn delayed_ack_window_cannot_alias_newer_client_sequences() {
         old_ack[sequence / 8] |= 1 << (sequence % 8);
     }
     client.process_ack(channel_id, 0, &old_ack).await.unwrap();
-    let pending = client.pending_reliable.lock().await;
+    let pending = client.transport.pending_reliable.lock().await;
     assert!((128..=137).all(|sequence| pending
         .iter()
         .any(|item| { item.channel_id == channel_id && item.sequence == Some(sequence) })));
@@ -3864,7 +3964,7 @@ async fn reliable_resend_skips_unassigned_records_and_retries_reserved_slots() {
     let client = test_client(0, server.local_addr().unwrap()).await;
     let channel_id = DeliveryMethod::channel_id(1, DeliveryMethod::ReliableOrdered);
     {
-        let mut pending = client.pending_reliable.lock().await;
+        let mut pending = client.transport.pending_reliable.lock().await;
         pending.push_back(ReliableSend {
             channel_id,
             sequence: Some(0),

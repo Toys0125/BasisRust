@@ -311,6 +311,7 @@ impl ImageBenchmarkSession {
         for client in clients.iter().take(self.options.sharers) {
             ids.push(
                 client
+                    .transport
                     .remote_peer_id
                     .try_lock()
                     .ok()
@@ -701,7 +702,11 @@ fn ensure_image_sender_connected(
     client: &BasisClient,
     session: &ImageBenchmarkSession,
 ) -> Result<()> {
-    if !client.connected.load(std::sync::atomic::Ordering::Acquire) {
+    if !client
+        .transport
+        .connected
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
         session.metrics.lock().unwrap().send_errors += 1;
         bail!("image benchmark sender {} disconnected", client.index);
     }
@@ -731,6 +736,7 @@ async fn send_image(
     }
     let payload = event_scene_payload(
         client
+            .hooks
             .image_network_id
             .load(std::sync::atomic::Ordering::Acquire),
         &recipients,
@@ -752,7 +758,7 @@ async fn send_image(
         );
     for index in 0..session.chunks {
         ensure_image_sender_connected(&client, &session)?;
-        while client.pending_reliable.lock().await.len() >= 64 {
+        while client.transport.pending_reliable.lock().await.len() >= 64 {
             ensure_image_sender_connected(&client, &session)?;
             time::sleep(Duration::from_millis(20)).await;
         }
@@ -766,6 +772,7 @@ async fn send_image(
         chunk.extend_from_slice(&session.bytes[offset..offset + len]);
         let payload = event_scene_payload(
             client
+                .hooks
                 .image_network_id
                 .load(std::sync::atomic::Ordering::Acquire),
             &recipients,
@@ -870,6 +877,7 @@ pub async fn run_workload(
         for (receiver, owner) in session.pending_offers() {
             let client = &population[receiver];
             let recipient = client
+                .transport
                 .remote_peer_id
                 .lock()
                 .await
@@ -881,6 +889,7 @@ pub async fn run_workload(
                 .collect::<Vec<_>>();
             let payload = event_scene_payload(
                 client
+                    .hooks
                     .image_network_id
                     .load(std::sync::atomic::Ordering::Acquire),
                 &[recipient],
@@ -949,6 +958,7 @@ mod tests {
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client = crate::tests::test_client(0, server.local_addr().unwrap()).await;
         client
+            .transport
             .connected
             .store(false, std::sync::atomic::Ordering::Release);
         let session = session(4, 1, Path::new(""));

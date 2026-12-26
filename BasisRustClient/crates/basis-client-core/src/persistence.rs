@@ -254,7 +254,7 @@ impl PersistenceSession {
             } = &mut *state;
             let Some(connection) = connections
                 .get_mut(&client.index)
-                .filter(|connection| connection.generation == client.connect_time)
+                .filter(|connection| connection.generation == client.transport.connect_time)
             else {
                 return;
             };
@@ -300,8 +300,12 @@ impl PersistenceSession {
                 connection.pending = Some(pending);
                 Some((id, request(StorageOp::Get, id, &[])))
             } else {
-                let correct =
-                    parsed.value == value(client.index, client.connect_time, pending.sequence);
+                let correct = parsed.value
+                    == value(
+                        client.index,
+                        client.transport.connect_time,
+                        pending.sequence,
+                    );
                 if pending.measured {
                     metrics.gets_ok += 1;
                     if correct {
@@ -325,7 +329,7 @@ impl PersistenceSession {
                 .await
                 .is_err()
             {
-                self.send_failed(client.index, client.connect_time, id);
+                self.send_failed(client.index, client.transport.connect_time, id);
             }
         }
     }
@@ -423,13 +427,13 @@ pub(crate) async fn run(
             if shutdown.is_requested() {
                 break;
             }
-            if !client.in_use.load(Ordering::Acquire)
-                || !client.connected.load(Ordering::Acquire)
+            if !client.transport.in_use.load(Ordering::Acquire)
+                || !client.transport.connected.load(Ordering::Acquire)
                 || client.metadata_state().is_none()
             {
                 continue;
             }
-            let backpressure = client.pending_reliable.lock().await.len() >= 256;
+            let backpressure = client.transport.pending_reliable.lock().await.len() >= 256;
             let now = Instant::now();
             let send = {
                 let mut state = session.state.lock().unwrap();
@@ -439,10 +443,9 @@ pub(crate) async fn run(
                     metrics,
                     ..
                 } = &mut *state;
-                if connections
-                    .get(&client.index)
-                    .is_some_and(|connection| connection.generation != client.connect_time)
-                {
+                if connections.get(&client.index).is_some_and(|connection| {
+                    connection.generation != client.transport.connect_time
+                }) {
                     if let Some(pending) = connections
                         .remove(&client.index)
                         .and_then(|connection| connection.pending)
@@ -457,7 +460,7 @@ pub(crate) async fn run(
                 let connection = connections
                     .entry(client.index)
                     .or_insert_with(|| Connection {
-                        generation: client.connect_time,
+                        generation: client.transport.connect_time,
                         next_due: now
                             + Duration::from_micros(
                                 (cadence_seed(client.index, 91)
@@ -468,7 +471,7 @@ pub(crate) async fn run(
                         sequence: 0,
                         pending: None,
                     });
-                if connection.generation != client.connect_time {
+                if connection.generation != client.transport.connect_time {
                     continue;
                 }
                 if connection
@@ -513,7 +516,7 @@ pub(crate) async fn run(
                     request(
                         StorageOp::Set,
                         id,
-                        &value(client.index, client.connect_time, sequence),
+                        &value(client.index, client.transport.connect_time, sequence),
                     ),
                 ))
             };
@@ -523,7 +526,7 @@ pub(crate) async fn run(
                     .await
                     .is_err()
                 {
-                    session.send_failed(client.index, client.connect_time, id);
+                    session.send_failed(client.index, client.transport.connect_time, id);
                 }
             }
         }
@@ -580,7 +583,7 @@ mod tests {
         session.state.lock().unwrap().connections.insert(
             1,
             Connection {
-                generation: client.connect_time,
+                generation: client.transport.connect_time,
                 next_due: now,
                 next_id: 3,
                 sequence: 1,
@@ -613,7 +616,7 @@ mod tests {
             .await;
         response.op = StorageOp::Get;
         response.id = 4;
-        response.value = value(1, client.connect_time, 0);
+        response.value = value(1, client.transport.connect_time, 0);
         session
             .observe(&client, &write_reply(&response).unwrap())
             .await;
@@ -641,9 +644,9 @@ mod tests {
             .observe(&client, &write_reply(&response).unwrap())
             .await;
         assert_eq!(session.state.lock().unwrap().metrics.corrupt, 1);
-        session.cancel(1, client.connect_time + 1);
+        session.cancel(1, client.transport.connect_time + 1);
         assert!(session.state.lock().unwrap().connections.contains_key(&1));
-        session.cancel(1, client.connect_time);
+        session.cancel(1, client.transport.connect_time);
         assert!(!session.state.lock().unwrap().connections.contains_key(&1));
     }
     #[test]

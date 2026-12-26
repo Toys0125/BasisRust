@@ -56,7 +56,7 @@ impl ObserverSession {
         let key = self.lock()?.owner?;
         // A reconnect can replace a dense slot while we wait for the peer ID.
         let client = clients.lock().await.get(key.0)?.clone();
-        if client.connect_time != key.1 {
+        if client.transport.connect_time != key.1 {
             return None;
         }
         let peer = client.remote_peer_id().await?;
@@ -290,8 +290,8 @@ mod tests {
             Duration::from_secs(5),
         )));
         let client = crate::tests::test_client(0, "127.0.0.1:4296".parse().unwrap()).await;
-        *client.remote_peer_id.lock().await = Some(42);
-        let key = (client.index, client.connect_time);
+        *client.transport.remote_peer_id.lock().await = Some(42);
+        let key = (client.index, client.transport.connect_time);
         let clients = Arc::new(Mutex::new(vec![client]));
         let elect = || assert!(session.claim(&mut session.lock().unwrap(), key, Instant::now()));
         if warmup {

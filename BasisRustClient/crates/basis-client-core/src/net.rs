@@ -60,11 +60,23 @@ pub(crate) fn bind_udp_socket(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(socket.into())
 }
 
+/// Linux receive ownership and BPF filtering are separate decisions. An
+/// unfiltered sink can still use the shared receiver after authentication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReceivePolicy {
+    Dedicated,
+    SharedUnfiltered,
+    SharedFiltered { receive_voice: bool },
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn configure_load_sink_socket(
     socket: &UdpSocket,
-    receive_voice: bool,
+    policy: ReceivePolicy,
 ) -> std::io::Result<()> {
+    let ReceivePolicy::SharedFiltered { receive_voice } = policy else {
+        return Ok(());
+    };
     // Drop only standalone unreliable fanout for non-observer load sinks.
     // Both merged formats can also carry raw reliable messages and ACKs, so
     // userspace must retain their control entries before discarding bulk data.
@@ -141,7 +153,7 @@ pub(crate) fn configure_load_sink_socket(
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn configure_load_sink_socket(
     _socket: &UdpSocket,
-    _receive_voice: bool,
+    _policy: ReceivePolicy,
 ) -> std::io::Result<()> {
     Ok(())
 }

@@ -410,7 +410,7 @@ async fn run_internal(
             }
             .serialize(&mut writer)?;
             for client in snapshot.iter().take(session.client_count()) {
-                if client.image_network_id.load(Ordering::Acquire) == u16::MAX
+                if client.hooks.image_network_id.load(Ordering::Acquire) == u16::MAX
                     && client.metadata_state().is_some()
                 {
                     client

@@ -329,8 +329,8 @@ pub(super) async fn capture_window(
     }
     let snapshot = clients.lock().await.clone();
     for client in &snapshot {
-        if let Some(diagnostics) = &client.voice_diagnostics {
-            if let Some(peer) = *client.remote_peer_id.lock().await {
+        if let Some(diagnostics) = &client.hooks.voice_diagnostics {
+            if let Some(peer) = *client.transport.remote_peer_id.lock().await {
                 diagnostics.own_peer.store(peer as u16, Ordering::Relaxed);
             }
         }
@@ -345,7 +345,7 @@ pub(super) async fn capture_window(
     let mut csv = String::from("client_index,remote_peer_id,connected,sent_packets,sent_opus_bytes,send_errors,skipped_packets,received_packets,received_opus_bytes,malformed_packets,self_received_packets,received_unique_packets,duplicate_packets,reordered_packets,wrapped_sequence_packets,ambiguous_sequence_packets,unique_count_available\n");
     let mut totals = [0u64; 14];
     for client in &snapshot {
-        let Some(d) = &client.voice_diagnostics else {
+        let Some(d) = &client.hooks.voice_diagnostics else {
             continue;
         };
         let values = [
@@ -401,7 +401,7 @@ pub(super) async fn capture_window(
             "{},{},{},{},{}\n",
             client.index,
             d.own_peer.load(Ordering::Relaxed),
-            client.connected.load(Ordering::Relaxed),
+            client.transport.connected.load(Ordering::Relaxed),
             serialized_values,
             available
         ));
@@ -411,7 +411,7 @@ pub(super) async fn capture_window(
     }
     let mut sequence_peers = String::from("client_index,remote_peer_id,received_unique_packets,duplicates,reordered,wrapped_sequence_packets,ambiguous,unique_count_available\n");
     for client in &snapshot {
-        let Some(d) = &client.voice_diagnostics else {
+        let Some(d) = &client.hooks.voice_diagnostics else {
             continue;
         };
         let peers = d
@@ -464,7 +464,7 @@ pub(super) async fn capture_window(
     }
     if let Some(d) = snapshot
         .first()
-        .and_then(|client| client.voice_diagnostics.as_ref())
+        .and_then(|client| client.hooks.voice_diagnostics.as_ref())
     {
         if let Some(observer) = &d.observer {
             let observer = observer.lock().expect("voice observer mutex poisoned");

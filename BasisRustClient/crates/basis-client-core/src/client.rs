@@ -1,20 +1,20 @@
-use crate::observer_session::ObserverSession;
-use crate::packet_diagnostics::{DropReason, PacketDiagnostics};
-pub(crate) const OBSERVER_CANDIDATE_COUNT: usize = 3;
+mod state;
 
+use self::state::{AvatarSimState, ClientHooks, TransportState};
 use crate::auth::{AuthSession, LoginRejection};
 use crate::avatar::{
-    parse_server_avatar_metadata, shared_receive_handoff_ready, PoseState, ServerAvatarMetadata,
+    parse_server_avatar_metadata, shared_receive_handoff_ready, ServerAvatarMetadata,
 };
 use crate::config::Config;
-use crate::diagnostics::ClientAvatarDiagnostics;
 use crate::net::mtu_probe_reply;
 use crate::net::{
-    any_local_addr, bind_udp_socket, configure_load_sink_socket, resolve_addr, socket_address_bytes,
+    any_local_addr, bind_udp_socket, configure_load_sink_socket, resolve_addr,
+    socket_address_bytes, ReceivePolicy,
 };
+use crate::packet_diagnostics::DropReason;
 use crate::transport::{
-    parse_packet, FragmentResult, ReliableFragmentReassembler, ReliableReceiveState, ReliableSend,
-    ACK_FLUSH_INTERVAL, PING_INTERVAL_TICKS, RESEND_INTERVAL_TICKS,
+    parse_packet, FragmentResult, ReliableReceiveState, ReliableSend, ACK_FLUSH_INTERVAL,
+    PING_INTERVAL_TICKS, RESEND_INTERVAL_TICKS,
 };
 use anyhow::{anyhow, Result};
 use basis_protocol::channels;
@@ -29,14 +29,15 @@ use basis_transport::{
 };
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, Notify};
 use tokio::time;
 use tracing::{debug, info, trace, warn};
 use x25519_dalek::StaticSecret;
+
+pub(crate) const OBSERVER_CANDIDATE_COUNT: usize = 3;
 
 fn read_server_net_id_assignments(payload: &[u8]) -> Option<Vec<ServerNetIdMessage>> {
     let mut reader = NetReader::new(payload);
@@ -51,56 +52,41 @@ fn read_server_net_id_assignments(payload: &[u8]) -> Option<Vec<ServerNetIdMessa
 #[derive(Debug)]
 pub(crate) struct BasisClient {
     pub(crate) index: usize,
-    pub(crate) socket: Arc<UdpSocket>,
-    pub(crate) server_addr: SocketAddr,
-    pub(crate) connect_time: i64,
-    pub(crate) connection_number: u8,
-    pub(crate) local_peer_id: i32,
-    pub(crate) remote_peer_id: Mutex<Option<i32>>,
-    pub(crate) connected: AtomicBool,
-    pub(crate) in_use: AtomicBool,
-    pub(crate) intentional_reconnect: AtomicBool,
-    pub(crate) movement_sequence: AtomicU8,
-    pub(crate) voice_sequence: AtomicU8,
-    pub(crate) reliable_sequences: [AtomicU16; 256],
-    pub(crate) fragment_id: AtomicU16,
-    pub(crate) ping_sequence: AtomicU16,
-    pub(crate) pending_reliable: Mutex<VecDeque<ReliableSend>>,
-    pub(crate) pending_reliable_active: AtomicBool,
-    /// Some channel's ACK window has changed and an ACK is owed. Lets the flush tick skip the
-    /// receive-state mutex entirely when there is nothing to send, which is the common case.
-    pub(crate) ack_pending: AtomicBool,
-    pub(crate) shared_receive: AtomicBool,
-    pub(crate) shared_receive_eligible: AtomicBool,
-    pub(crate) receive_shutdown: Notify,
-    pub(crate) received_reliable: StdMutex<ReliableReceiveState>,
-    pub(crate) fragment_reassembler: StdMutex<ReliableFragmentReassembler>,
-    pub(crate) server_avatar_metadata: StdMutex<Option<ServerAvatarMetadata>>,
-    pub(crate) force_avatar_keyframe: AtomicBool,
-    pub(crate) pose: Mutex<PoseState>,
-    pub(crate) avatar_observer: Option<Arc<ObserverSession>>,
-    pub(crate) scene_session: Option<Arc<crate::scene::SceneSession>>,
-    pub(crate) persistence_session: Option<Arc<crate::persistence::PersistenceSession>>,
-    pub(crate) image_benchmark: Option<Arc<crate::image_benchmark::ImageBenchmarkSession>>,
-    pub(crate) image_network_id: AtomicU16,
-    pub(crate) packet_diagnostics: PacketDiagnostics,
-    pub(crate) avatar_diagnostics: Option<Arc<ClientAvatarDiagnostics>>,
-    pub(crate) voice_diagnostics: Option<crate::voice_diagnostics::VoiceDiagnostics>,
-    pub(crate) disable_sink_filter: bool,
+    pub(crate) transport: TransportState,
     pub(crate) auth: AuthSession,
+    pub(crate) avatar: AvatarSimState,
+    pub(crate) hooks: ClientHooks,
 }
 
 impl BasisClient {
+    pub(crate) fn new(
+        index: usize,
+        config: &Config,
+        socket: UdpSocket,
+        server_addr: SocketAddr,
+        connect_time: i64,
+        spawn_base: [f32; 3],
+        auth: AuthSession,
+    ) -> Self {
+        Self {
+            index,
+            transport: TransportState::new(index, socket, server_addr, connect_time),
+            auth,
+            avatar: AvatarSimState::new(spawn_base),
+            hooks: ClientHooks::new(index, config),
+        }
+    }
+
     fn observe_image_network_id(&self, message: ServerNetIdMessage) {
         if message.net_id_message.player_id != crate::image_benchmark::IMAGE_MANAGER_IDENTIFIER {
             return;
         }
-        let previous = self.image_network_id.swap(
+        let previous = self.hooks.image_network_id.swap(
             message.ushort_unique_id_message.unique_id_ushort,
             Ordering::AcqRel,
         );
         if previous == u16::MAX {
-            if let Some(session) = &self.image_benchmark {
+            if let Some(session) = &self.hooks.image_benchmark {
                 session.note_net_id(self.index);
             }
         }
@@ -116,60 +102,18 @@ impl BasisClient {
         let server_addr = resolve_addr(&config.ip, config.port)?;
         let socket = bind_udp_socket(any_local_addr(server_addr))?;
         socket.connect(server_addr).await?;
-        let socket = Arc::new(socket);
         let connect_time = dotnet_utc_ticks();
-        let local_peer_id = index as i32;
         let auth = AuthSession::new(StaticSecret::random());
         ready.player_meta_data_message.player_uuid = auth.identity.did_key();
-        let client = Arc::new(Self {
+        let client = Arc::new(Self::new(
             index,
+            config,
             socket,
             server_addr,
             connect_time,
-            connection_number: 0,
-            local_peer_id,
-            remote_peer_id: Mutex::new(None),
-            connected: AtomicBool::new(false),
-            in_use: AtomicBool::new(false),
-            intentional_reconnect: AtomicBool::new(false),
-            movement_sequence: AtomicU8::new(0),
-            voice_sequence: AtomicU8::new(0),
-            reliable_sequences: std::array::from_fn(|_| AtomicU16::new(0)),
-            fragment_id: AtomicU16::new(0),
-            ping_sequence: AtomicU16::new(0),
-            pending_reliable: Mutex::new(VecDeque::new()),
-            pending_reliable_active: AtomicBool::new(false),
-            ack_pending: AtomicBool::new(false),
-            shared_receive: AtomicBool::new(false),
-            shared_receive_eligible: AtomicBool::new(false),
-            receive_shutdown: Notify::new(),
-            received_reliable: StdMutex::new(ReliableReceiveState::default()),
-            fragment_reassembler: StdMutex::new(ReliableFragmentReassembler::default()),
-            server_avatar_metadata: StdMutex::new(None),
-            force_avatar_keyframe: AtomicBool::new(false),
-            pose: Mutex::new(PoseState::new_at(spawn_base)),
-            avatar_observer: (index < OBSERVER_CANDIDATE_COUNT)
-                .then(|| config.observer_session.clone())
-                .flatten(),
-            scene_session: (index == 0).then(|| config.scene_session.clone()).flatten(),
-            persistence_session: config.persistence_session.clone(),
-            image_benchmark: config
-                .image_benchmark
-                .as_ref()
-                .filter(|session| index < session.client_count())
-                .cloned(),
-            image_network_id: AtomicU16::new(u16::MAX),
-            packet_diagnostics: PacketDiagnostics::default(),
-            avatar_diagnostics: config
-                .client_settings
-                .avatar_diagnostics
-                .then(|| Arc::new(ClientAvatarDiagnostics::default())),
-            voice_diagnostics: config.client_settings.voice_window.as_ref().map(|window| {
-                crate::voice_diagnostics::VoiceDiagnostics::new(index, window.clone())
-            }),
-            disable_sink_filter: config.client_settings.disable_sink_filter,
+            spawn_base,
             auth,
-        });
+        ));
 
         client
             .start_client(config, &ready, shared_maintenance_enabled)
@@ -183,12 +127,14 @@ impl BasisClient {
         ready: &ReadyMessage,
         shared_maintenance_enabled: bool,
     ) -> Result<()> {
-        let payload = self.auth.begin_login(config, ready, &self.in_use)?;
+        let payload = self
+            .auth
+            .begin_login(config, ready, &self.transport.in_use)?;
         let request = self.make_connect_request(&payload);
         self.send_connected(&request).await?;
         debug!(
             "client {} sent connect request to {}",
-            self.index, self.server_addr
+            self.index, self.transport.server_addr
         );
 
         // Every freshly-created client starts with a dedicated receive task so reconnect/auth
@@ -215,19 +161,21 @@ impl BasisClient {
 
     pub(crate) async fn send_connected(&self, bytes: &[u8]) -> Result<()> {
         let datagram = self.auth.seal_connected(bytes)?;
-        self.socket
+        self.transport
+            .socket
             .send(datagram.as_deref().unwrap_or(bytes))
             .await?;
         Ok(())
     }
 
     pub(crate) fn make_connect_request(&self, payload: &[u8]) -> Vec<u8> {
-        let addr_bytes = socket_address_bytes(self.server_addr);
+        let addr_bytes = socket_address_bytes(self.transport.server_addr);
         let mut writer = NetWriter::with_capacity(18 + addr_bytes.len() + payload.len());
-        writer.put_u8(PacketProperty::ConnectRequest as u8 | (self.connection_number << 5));
+        writer
+            .put_u8(PacketProperty::ConnectRequest as u8 | (self.transport.connection_number << 5));
         writer.put_i32(LITENETLIB_PROTOCOL_ID);
-        writer.put_i64(self.connect_time);
-        writer.put_i32(self.local_peer_id);
+        writer.put_i64(self.transport.connect_time);
+        writer.put_i32(self.transport.local_peer_id);
         writer.put_u8(addr_bytes.len() as u8);
         writer.put_bytes(&addr_bytes);
         writer.put_bytes(payload);
@@ -237,23 +185,23 @@ impl BasisClient {
     pub(crate) fn stop_receive_loop(&self) {
         // A UDP recv future otherwise keeps this Arc (and its socket FD) alive indefinitely when
         // a connection attempt is replaced without receiving a final server packet.
-        self.receive_shutdown.notify_one();
+        self.transport.receive_shutdown.notify_one();
     }
 
     pub(crate) fn deactivate(&self) {
-        self.in_use.store(false, Ordering::SeqCst);
-        if self.connected.swap(false, Ordering::SeqCst) {
-            if let Some(session) = &self.image_benchmark {
+        self.transport.in_use.store(false, Ordering::SeqCst);
+        if self.transport.connected.swap(false, Ordering::SeqCst) {
+            if let Some(session) = &self.hooks.image_benchmark {
                 session.note_disconnect(self.index);
             }
         }
-        if let Some(session) = &self.persistence_session {
-            session.cancel(self.index, self.connect_time);
+        if let Some(session) = &self.hooks.persistence_session {
+            session.cancel(self.index, self.transport.connect_time);
         }
-        if let Some(session) = &self.avatar_observer {
-            session.release((self.index, self.connect_time));
+        if let Some(session) = &self.hooks.avatar_observer {
+            session.release((self.index, self.transport.connect_time));
         }
-        let drops = self.packet_diagnostics.snapshot();
+        let drops = self.hooks.packet_diagnostics.snapshot();
         if drops.iter().any(|count| *count != 0) {
             debug!(client = self.index, ?drops, "packet drop counts: empty, unknown_property, short_header, invalid_ack_size, invalid_merged, shared_handoff_full");
         }
@@ -264,18 +212,18 @@ impl BasisClient {
         self.deactivate();
         info!("client {} called disconnect", self.index);
         let mut packet = NetWriter::with_capacity(9);
-        packet.put_u8(PacketProperty::Disconnect as u8 | (self.connection_number << 5));
-        packet.put_i64(self.connect_time);
+        packet.put_u8(PacketProperty::Disconnect as u8 | (self.transport.connection_number << 5));
+        packet.put_i64(self.transport.connect_time);
         let _ = self.send_connected(&packet.into_vec()).await;
         info!("client {} worker thread stopped", self.index);
     }
 
     pub(crate) async fn send_unreliable(&self, channel: u8, payload: &[u8]) -> Result<()> {
-        if !self.connected.load(Ordering::Relaxed) {
+        if !self.transport.connected.load(Ordering::Relaxed) {
             return Ok(());
         }
         let mut packet = Vec::with_capacity(2 + payload.len());
-        packet.push(PacketProperty::Unreliable as u8 | (self.connection_number << 5));
+        packet.push(PacketProperty::Unreliable as u8 | (self.transport.connection_number << 5));
         packet.push(channel);
         packet.extend_from_slice(payload);
         trace!(
@@ -291,11 +239,11 @@ impl BasisClient {
     }
 
     pub(crate) async fn current_position(&self) -> [f32; 3] {
-        self.pose.lock().await.position()
+        self.avatar.pose.lock().await.position()
     }
 
     pub(crate) async fn remote_peer_id(&self) -> Option<u16> {
-        let id = *self.remote_peer_id.lock().await;
+        let id = *self.transport.remote_peer_id.lock().await;
         id.and_then(|id| {
             if (0..=u16::MAX as i32).contains(&id) {
                 Some(id as u16)
@@ -306,7 +254,7 @@ impl BasisClient {
     }
 
     pub(crate) async fn mark_reliable_sent(&self, sent: &ReliableSend, sent_at: SystemTime) {
-        let mut pending = self.pending_reliable.lock().await;
+        let mut pending = self.transport.pending_reliable.lock().await;
         if let Some(item) = pending.iter_mut().find(|item| {
             item.channel_id == sent.channel_id
                 && item.sequence == sent.sequence
@@ -341,7 +289,8 @@ impl BasisClient {
             if !queued[channel] {
                 continue;
             }
-            let sequence = self.reliable_sequences[channel].load(Ordering::Relaxed) % MAX_SEQUENCE;
+            let sequence =
+                self.transport.reliable_sequences[channel].load(Ordering::Relaxed) % MAX_SEQUENCE;
             next[channel] = sequence;
             let start = oldest[channel].unwrap_or(sequence);
             let span = relative_sequence(sequence, start);
@@ -374,26 +323,27 @@ impl BasisClient {
         }
         for channel in 0..256 {
             if changed[channel] {
-                self.reliable_sequences[channel].store(next[channel], Ordering::Relaxed);
+                self.transport.reliable_sequences[channel].store(next[channel], Ordering::Relaxed);
             }
         }
         promoted
     }
 
     pub(crate) async fn pump_reliable_window(&self) -> Result<()> {
-        if !self.connected.load(Ordering::Relaxed) {
+        if !self.transport.connected.load(Ordering::Relaxed) {
             return Ok(());
         }
         let promoted = {
-            let mut pending = self.pending_reliable.lock().await;
+            let mut pending = self.transport.pending_reliable.lock().await;
             let promoted = self.promote_reliable_window(&mut pending);
-            self.pending_reliable_active
+            self.transport
+                .pending_reliable_active
                 .store(!pending.is_empty(), Ordering::Relaxed);
             promoted
         };
         for (index, packet) in promoted.iter().enumerate() {
             if let Err(err) = self.send_connected(&packet.bytes).await {
-                let mut pending = self.pending_reliable.lock().await;
+                let mut pending = self.transport.pending_reliable.lock().await;
                 for unsent in &promoted[index..] {
                     if let Some(current) = pending.iter_mut().find(|current| {
                         current.channel_id == unsent.channel_id
@@ -411,7 +361,7 @@ impl BasisClient {
     }
 
     pub(crate) async fn send_reliable_ordered(&self, channel: u8, payload: &[u8]) -> Result<()> {
-        if !self.connected.load(Ordering::Relaxed) {
+        if !self.transport.connected.load(Ordering::Relaxed) {
             return Ok(());
         }
 
@@ -419,7 +369,7 @@ impl BasisClient {
         let mut packets = Vec::new();
         if payload.len() + LITENETLIB_CHANNELED_HEADER_SIZE <= LITENETLIB_INITIAL_MTU {
             let mut packet = Vec::with_capacity(LITENETLIB_CHANNELED_HEADER_SIZE + payload.len());
-            packet.push(PacketProperty::Channeled as u8 | (self.connection_number << 5));
+            packet.push(PacketProperty::Channeled as u8 | (self.transport.connection_number << 5));
             packet.extend_from_slice(&0u16.to_le_bytes());
             packet.push(channel_id);
             packet.extend_from_slice(payload);
@@ -439,6 +389,7 @@ impl BasisClient {
             }
 
             let fragment_id = self
+                .transport
                 .fragment_id
                 .fetch_add(1, Ordering::SeqCst)
                 .wrapping_add(1);
@@ -446,7 +397,11 @@ impl BasisClient {
             for (part, chunk) in payload.chunks(RELIABLE_FRAGMENT_PAYLOAD_SIZE).enumerate() {
                 let mut packet =
                     Vec::with_capacity(LITENETLIB_FRAGMENTED_HEADER_SIZE + chunk.len());
-                packet.push(PacketProperty::Channeled as u8 | (self.connection_number << 5) | 0x80);
+                packet.push(
+                    PacketProperty::Channeled as u8
+                        | (self.transport.connection_number << 5)
+                        | 0x80,
+                );
                 packet.extend_from_slice(&0u16.to_le_bytes());
                 packet.push(channel_id);
                 packet.extend_from_slice(&fragment_id.to_le_bytes());
@@ -465,9 +420,11 @@ impl BasisClient {
         // Record the complete message before its first datagram can elicit an ACK. If a send
         // fails, every packet remains queued (unsent entries have last_sent == None) for retry.
         {
-            let mut pending = self.pending_reliable.lock().await;
+            let mut pending = self.transport.pending_reliable.lock().await;
             pending.extend(packets.iter().cloned());
-            self.pending_reliable_active.store(true, Ordering::Relaxed);
+            self.transport
+                .pending_reliable_active
+                .store(true, Ordering::Relaxed);
         }
         self.pump_reliable_window().await
     }
@@ -475,12 +432,14 @@ impl BasisClient {
     pub(crate) async fn receive_loop(self: Arc<Self>) -> Result<()> {
         let mut buffer = vec![0u8; 65535];
         loop {
-            if !self.in_use.load(Ordering::Relaxed) || self.shared_receive.load(Ordering::Relaxed) {
+            if !self.transport.in_use.load(Ordering::Relaxed)
+                || self.transport.shared_receive.load(Ordering::Relaxed)
+            {
                 break;
             }
             let len = tokio::select! {
-                result = self.socket.recv(&mut buffer) => result?,
-                _ = self.receive_shutdown.notified() => break,
+                result = self.transport.socket.recv(&mut buffer) => result?,
+                _ = self.transport.receive_shutdown.notified() => break,
             };
             self.handle_packet(&buffer[..len]).await?;
         }
@@ -495,7 +454,7 @@ impl BasisClient {
             }
             _ => DropReason::ShortHeader,
         };
-        self.packet_diagnostics.record(self.index, reason);
+        self.hooks.packet_diagnostics.record(self.index, reason);
     }
 
     pub(crate) async fn handle_packet(&self, bytes: &[u8]) -> Result<()> {
@@ -512,27 +471,22 @@ impl BasisClient {
         match packet.property {
             PacketProperty::ConnectAccept
                 if bytes.len() == 15
-                    && i64::from_le_bytes(bytes[1..9].try_into().unwrap()) == self.connect_time =>
+                    && i64::from_le_bytes(bytes[1..9].try_into().unwrap())
+                        == self.transport.connect_time =>
             {
                 let remote_peer = i32::from_le_bytes(bytes[11..15].try_into().unwrap());
                 self.auth.accepted();
-                *self.remote_peer_id.lock().await = Some(remote_peer);
-                if self.index != 0
-                    && self.avatar_observer.is_none()
-                    && self.image_benchmark.is_none()
-                    && !self.disable_sink_filter
+                *self.transport.remote_peer_id.lock().await = Some(remote_peer);
+                if let Err(err) =
+                    configure_load_sink_socket(&self.transport.socket, self.receive_policy())
                 {
-                    if let Err(err) =
-                        configure_load_sink_socket(&self.socket, self.voice_diagnostics.is_some())
-                    {
-                        warn!(
-                            "client {} failed to enable load-sink receive filter: {err}",
-                            self.index
-                        );
-                    }
+                    warn!(
+                        "client {} failed to enable load-sink receive filter: {err}",
+                        self.index
+                    );
                 }
-                if !self.connected.swap(true, Ordering::SeqCst) {
-                    if let Some(session) = &self.image_benchmark {
+                if !self.transport.connected.swap(true, Ordering::SeqCst) {
+                    if let Some(session) = &self.hooks.image_benchmark {
                         session.note_connected(self.index);
                     }
                 }
@@ -549,13 +503,13 @@ impl BasisClient {
             | PacketProperty::PeerNotFound
             | PacketProperty::InvalidProtocol => {
                 if packet.property == PacketProperty::Disconnect
-                    && packet.connection_number == self.connection_number
-                    && bytes.get(1..9) == Some(self.connect_time.to_le_bytes().as_slice())
+                    && packet.connection_number == self.transport.connection_number
+                    && bytes.get(1..9) == Some(self.transport.connect_time.to_le_bytes().as_slice())
                 {
                     match self.auth.rejection(
                         packet.payload,
-                        self.connected.load(Ordering::Acquire),
-                        self.in_use.load(Ordering::Acquire),
+                        self.transport.connected.load(Ordering::Acquire),
+                        self.transport.in_use.load(Ordering::Acquire),
                     ) {
                         LoginRejection::Duplicate => return Ok(()),
                         LoginRejection::Retry(retry) => {
@@ -592,7 +546,7 @@ impl BasisClient {
             }
             PacketProperty::Pong => {}
             PacketProperty::MtuCheck => {
-                if let Some(reply) = mtu_probe_reply(bytes, self.connection_number) {
+                if let Some(reply) = mtu_probe_reply(bytes, self.transport.connection_number) {
                     self.send_connected(&reply).await?;
                 }
             }
@@ -617,7 +571,7 @@ impl BasisClient {
             }
             PacketProperty::Unreliable => {
                 if let (Some(channel), Some(payload)) = (bytes.get(1).copied(), bytes.get(2..)) {
-                    if let Some(diagnostics) = &self.voice_diagnostics {
+                    if let Some(diagnostics) = &self.hooks.voice_diagnostics {
                         diagnostics.receive_with_time(channel, payload, &mut observation_time);
                     }
                     self.observe_avatar_channel_with_time(channel, payload, &mut observation_time)
@@ -630,7 +584,8 @@ impl BasisClient {
                     let size = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
                     pos += 2;
                     if size == 0 || pos + size > bytes.len() {
-                        self.packet_diagnostics
+                        self.hooks
+                            .packet_diagnostics
                             .record(self.index, DropReason::InvalidMerged);
                         return Ok(());
                     }
@@ -642,7 +597,8 @@ impl BasisClient {
                             .and_then(|byte| PacketProperty::from_byte(*byte)),
                         Some(PacketProperty::Merged | PacketProperty::CompactMerged)
                     ) {
-                        self.packet_diagnostics
+                        self.hooks
+                            .packet_diagnostics
                             .record(self.index, DropReason::InvalidMerged);
                         return Ok(());
                     }
@@ -658,7 +614,8 @@ impl BasisClient {
                     Box::pin(self.handle_packet(entry)).await?;
                 }
                 if pos != bytes.len() {
-                    self.packet_diagnostics
+                    self.hooks
+                        .packet_diagnostics
                         .record(self.index, DropReason::InvalidMerged);
                 }
             }
@@ -669,7 +626,8 @@ impl BasisClient {
                 let mut pos = 1usize;
                 while pos < bytes.len() {
                     if bytes.len() - pos < 2 {
-                        self.packet_diagnostics
+                        self.hooks
+                            .packet_diagnostics
                             .record(self.index, DropReason::InvalidMerged);
                         return Ok(());
                     }
@@ -678,20 +636,23 @@ impl BasisClient {
                     let is_raw = tag & RAW_PACKET_FLAG != 0;
                     let channel = tag & CHANNEL_MASK;
                     if is_raw && channel != 0 {
-                        self.packet_diagnostics
+                        self.hooks
+                            .packet_diagnostics
                             .record(self.index, DropReason::InvalidMerged);
                         return Ok(());
                     }
                     let payload_len = if tag & LONG_LENGTH_FLAG != 0 {
                         if bytes.len() - pos < 2 {
-                            self.packet_diagnostics
+                            self.hooks
+                                .packet_diagnostics
                                 .record(self.index, DropReason::InvalidMerged);
                             return Ok(());
                         }
                         let len = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
                         pos += 2;
                         if len <= u8::MAX as usize {
-                            self.packet_diagnostics
+                            self.hooks
+                                .packet_diagnostics
                                 .record(self.index, DropReason::InvalidMerged);
                             return Ok(());
                         }
@@ -702,7 +663,8 @@ impl BasisClient {
                         len
                     };
                     if payload_len > bytes.len() - pos {
-                        self.packet_diagnostics
+                        self.hooks
+                            .packet_diagnostics
                             .record(self.index, DropReason::InvalidMerged);
                         return Ok(());
                     }
@@ -710,7 +672,8 @@ impl BasisClient {
                     pos += payload_len;
                     if is_raw {
                         if payload_len < 4 {
-                            self.packet_diagnostics
+                            self.hooks
+                                .packet_diagnostics
                                 .record(self.index, DropReason::InvalidMerged);
                             return Ok(());
                         }
@@ -719,7 +682,8 @@ impl BasisClient {
                             property,
                             Some(PacketProperty::Ack | PacketProperty::Channeled)
                         ) {
-                            self.packet_diagnostics
+                            self.hooks
+                                .packet_diagnostics
                                 .record(self.index, DropReason::InvalidMerged);
                             return Ok(());
                         }
@@ -745,10 +709,12 @@ impl BasisClient {
     /// out so merged-packet entries can run it without re-entering `handle_packet`.
     #[inline]
     fn note_received_packet(&self, observation_time: &mut Option<std::time::Instant>) {
-        if self.connected.load(Ordering::Acquire) && self.in_use.load(Ordering::Acquire) {
-            if let Some(session) = &self.avatar_observer {
+        if self.transport.connected.load(Ordering::Acquire)
+            && self.transport.in_use.load(Ordering::Acquire)
+        {
+            if let Some(session) = &self.hooks.avatar_observer {
                 let now = *observation_time.get_or_insert_with(std::time::Instant::now);
-                session.note_packet((self.index, self.connect_time), now);
+                session.note_packet((self.index, self.transport.connect_time), now);
             }
         }
     }
@@ -770,7 +736,7 @@ impl BasisClient {
             PacketProperty::Unreliable
         );
         self.note_received_packet(observation_time);
-        if let Some(diagnostics) = &self.voice_diagnostics {
+        if let Some(diagnostics) = &self.hooks.voice_diagnostics {
             diagnostics.receive_with_time(channel, payload, observation_time);
         }
         self.observe_avatar_channel_with_time(channel, payload, observation_time)
@@ -792,30 +758,32 @@ impl BasisClient {
     ) {
         let mut image_scene = false;
         if matches!(channel, channels::SCENE | channels::DIRECT_SCENE_SERVER) {
-            let image_network_id = self.image_network_id.load(Ordering::Acquire);
-            if let (Some(session), true) = (&self.image_benchmark, image_network_id != u16::MAX) {
+            let image_network_id = self.hooks.image_network_id.load(Ordering::Acquire);
+            if let (Some(session), true) =
+                (&self.hooks.image_benchmark, image_network_id != u16::MAX)
+            {
                 image_scene = payload.get(2..4) == Some(image_network_id.to_le_bytes().as_slice());
                 session.observe(self.index, image_network_id, payload);
             }
         }
         if channel == channels::SCENE && !image_scene {
-            if let Some(session) = &self.scene_session {
+            if let Some(session) = &self.hooks.scene_session {
                 session.observe(payload);
             }
         }
-        let Some(session) = &self.avatar_observer else {
+        let Some(session) = &self.hooks.avatar_observer else {
             return;
         };
         if !session.could_own(self.index) {
             return;
         }
-        let observer_position = self.pose.lock().await.position();
+        let observer_position = self.avatar.pose.lock().await.position();
         if let Some(mut state) = session.lock() {
             let now = *observation_time.get_or_insert_with(std::time::Instant::now);
             // Check after locking: a deactivated/replaced client must not reclaim ownership.
-            if self.connected.load(Ordering::Acquire)
-                && self.in_use.load(Ordering::Acquire)
-                && session.claim(&mut state, (self.index, self.connect_time), now)
+            if self.transport.connected.load(Ordering::Acquire)
+                && self.transport.in_use.load(Ordering::Acquire)
+                && session.claim(&mut state, (self.index, self.transport.connect_time), now)
             {
                 state
                     .observer
@@ -825,14 +793,18 @@ impl BasisClient {
     }
 
     pub(crate) fn metadata_state(&self) -> std::sync::MutexGuard<'_, Option<ServerAvatarMetadata>> {
-        match self.server_avatar_metadata.lock() {
+        match self.avatar.server_avatar_metadata.lock() {
             Ok(state) => state,
             Err(poisoned) => {
                 let mut state = poisoned.into_inner();
                 *state = None;
-                self.server_avatar_metadata.clear_poison();
-                self.shared_receive_eligible.store(false, Ordering::Release);
-                self.force_avatar_keyframe.store(true, Ordering::Release);
+                self.avatar.server_avatar_metadata.clear_poison();
+                self.transport
+                    .shared_receive_eligible
+                    .store(false, Ordering::Release);
+                self.avatar
+                    .force_avatar_keyframe
+                    .store(true, Ordering::Release);
                 warn!(
                     client = self.index,
                     "server metadata mutex poisoned; discarded metadata, deactivating for reconnect"
@@ -848,28 +820,49 @@ impl BasisClient {
     pub(crate) fn reliable_receive_state(
         &self,
     ) -> Option<std::sync::MutexGuard<'_, ReliableReceiveState>> {
-        match self.received_reliable.lock() {
+        match self.transport.received_reliable.lock() {
             Ok(state) => Some(state),
             Err(_) => {
                 // Resetting an ACK/replay window could acknowledge lost data or replay auth.
                 // Fail this connection closed; a replacement has fresh protocol state.
-                if self.in_use.load(Ordering::Acquire) {
+                if self.transport.in_use.load(Ordering::Acquire) {
                     warn!(
                         client = self.index,
                         "reliable receive mutex poisoned; deactivating connection without ACK"
                     );
                     self.deactivate();
                 }
-                self.ack_pending.store(false, Ordering::Relaxed);
+                self.transport.ack_pending.store(false, Ordering::Relaxed);
                 None
+            }
+        }
+    }
+
+    /// The first client and all observer candidates need full fanout. The
+    /// image receiver can share a socket worker unless it also tracks voice.
+    pub(crate) fn receive_policy(&self) -> ReceivePolicy {
+        let image = self.hooks.image_benchmark.is_some();
+        let voice = self.hooks.voice_diagnostics.is_some();
+        if self.index == 0 || self.hooks.avatar_observer.is_some() || (image && voice) {
+            ReceivePolicy::Dedicated
+        } else if image || self.hooks.disable_sink_filter {
+            ReceivePolicy::SharedUnfiltered
+        } else {
+            ReceivePolicy::SharedFiltered {
+                receive_voice: voice,
             }
         }
     }
 
     pub(crate) fn refresh_shared_receive_eligibility(&self) {
         let metadata_ready = self.metadata_state().is_some();
-        if shared_receive_handoff_ready(self.connected.load(Ordering::Acquire), metadata_ready) {
-            self.shared_receive_eligible.store(true, Ordering::Release);
+        if shared_receive_handoff_ready(
+            self.transport.connected.load(Ordering::Acquire),
+            metadata_ready,
+        ) {
+            self.transport
+                .shared_receive_eligible
+                .store(true, Ordering::Release);
         }
     }
 
@@ -903,7 +896,7 @@ impl BasisClient {
         else {
             return false;
         };
-        self.ack_pending.store(true, Ordering::Relaxed);
+        self.transport.ack_pending.store(true, Ordering::Relaxed);
         is_new
     }
 
@@ -921,7 +914,7 @@ impl BasisClient {
 
         let mut assembled = None;
         if fragmented {
-            let fragment_result = self.fragment_reassembler.lock().unwrap().push(
+            let fragment_result = self.transport.fragment_reassembler.lock().unwrap().push(
                 channel_id,
                 packet_payload,
                 std::time::Instant::now(),
@@ -930,14 +923,14 @@ impl BasisClient {
                 FragmentResult::Complete(bytes) => assembled = Some(bytes),
                 FragmentResult::Pending => return Ok(()),
                 FragmentResult::Duplicate => {
-                    if let Some(session) = &self.image_benchmark {
+                    if let Some(session) = &self.hooks.image_benchmark {
                         session.note_fragment_duplicate();
                     }
                     return Ok(());
                 }
                 FragmentResult::Invalid => {
-                    warn!(client=self.index, channel_id, sequence, reason=?self.fragment_reassembler.lock().unwrap().last_error(), header=?packet_payload.get(..6), "invalid reliable fragment assembly; deactivating connection");
-                    if let Some(session) = &self.image_benchmark {
+                    warn!(client=self.index, channel_id, sequence, reason=?self.transport.fragment_reassembler.lock().unwrap().last_error(), header=?packet_payload.get(..6), "invalid reliable fragment assembly; deactivating connection");
+                    if let Some(session) = &self.hooks.image_benchmark {
                         session.note_fragment_error();
                     }
                     // Reliable fragments have already been ACKed by this point. Dropping
@@ -952,28 +945,28 @@ impl BasisClient {
         // Count reliable voice only after its transport sequence has passed the
         // existing duplicate/window checks. Unreliable receive paths are counted
         // at their dispatch points because they have no transport deduplication.
-        if let Some(diagnostics) = &self.voice_diagnostics {
+        if let Some(diagnostics) = &self.hooks.voice_diagnostics {
             diagnostics.receive(channel, payload);
         }
 
         let mut image_scene = false;
         if matches!(channel, channels::SCENE | channels::DIRECT_SCENE_SERVER) {
             if let (Some(session), Some(network_id)) = (
-                &self.image_benchmark,
-                (self.image_network_id.load(Ordering::Acquire) != u16::MAX)
-                    .then(|| self.image_network_id.load(Ordering::Relaxed)),
+                &self.hooks.image_benchmark,
+                (self.hooks.image_network_id.load(Ordering::Acquire) != u16::MAX)
+                    .then(|| self.hooks.image_network_id.load(Ordering::Relaxed)),
             ) {
                 image_scene = payload.get(2..4) == Some(network_id.to_le_bytes().as_slice());
                 session.observe(self.index, network_id, payload);
             }
         }
         if channel == channels::SCENE && !image_scene {
-            if let Some(session) = &self.scene_session {
+            if let Some(session) = &self.hooks.scene_session {
                 session.observe(payload);
             }
         }
         if channel == channels::STORAGE {
-            if let Some(session) = &self.persistence_session {
+            if let Some(session) = &self.hooks.persistence_session {
                 session.observe(self, payload).await;
             }
         }
@@ -1000,7 +993,7 @@ impl BasisClient {
             }
             channels::META_DATA => match parse_server_avatar_metadata(payload) {
                 Ok(metadata) => {
-                    if self.avatar_observer.is_some() {
+                    if self.hooks.avatar_observer.is_some() {
                         info!(
                             "observer client {} received avatar metadata: interval_ms={} base_multiplier={} distance_increase={} slowest_seconds={} uplink_delta={}",
                             self.index,
@@ -1022,7 +1015,9 @@ impl BasisClient {
             channels::DELTA_AVATAR
                 if payload.first() == Some(&channels::DELTA_CONTROL_UPLINK_KEYFRAME_REQUEST) =>
             {
-                self.force_avatar_keyframe.store(true, Ordering::Release);
+                self.avatar
+                    .force_avatar_keyframe
+                    .store(true, Ordering::Release);
             }
             channels::DELTA_AVATAR => {}
             channels::CREATE_REMOTE_PLAYER
@@ -1071,7 +1066,7 @@ impl BasisClient {
         };
         for (channel_id, (window_start, bits)) in pending {
             let mut packet = Vec::with_capacity(4 + bits.len());
-            packet.push(PacketProperty::Ack as u8 | (self.connection_number << 5));
+            packet.push(PacketProperty::Ack as u8 | (self.transport.connection_number << 5));
             packet.extend_from_slice(&window_start.to_le_bytes());
             packet.push(channel_id);
             packet.extend_from_slice(&bits);
@@ -1082,7 +1077,7 @@ impl BasisClient {
 
     pub(crate) async fn send_pong(&self, sequence: u16) -> Result<()> {
         let mut writer = NetWriter::with_capacity(11);
-        writer.put_u8(PacketProperty::Pong as u8 | (self.connection_number << 5));
+        writer.put_u8(PacketProperty::Pong as u8 | (self.transport.connection_number << 5));
         writer.put_u16(sequence);
         writer.put_i64(dotnet_utc_ticks());
         self.send_connected(&writer.into_vec()).await?;
@@ -1090,12 +1085,12 @@ impl BasisClient {
     }
 
     pub(crate) async fn send_ping(&self) -> Result<()> {
-        if !self.connected.load(Ordering::Relaxed) {
+        if !self.transport.connected.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let sequence = self.ping_sequence.fetch_add(1, Ordering::SeqCst);
+        let sequence = self.transport.ping_sequence.fetch_add(1, Ordering::SeqCst);
         let mut writer = NetWriter::with_capacity(3);
-        writer.put_u8(PacketProperty::Ping as u8 | (self.connection_number << 5));
+        writer.put_u8(PacketProperty::Ping as u8 | (self.transport.connection_number << 5));
         writer.put_u16(sequence);
         self.send_connected(&writer.into_vec()).await?;
         Ok(())
@@ -1108,11 +1103,12 @@ impl BasisClient {
         ack_bits: &[u8],
     ) -> Result<()> {
         if ack_bits.len() != (DEFAULT_WINDOW_SIZE - 1) / 8 + 2 {
-            self.packet_diagnostics
+            self.hooks
+                .packet_diagnostics
                 .record(self.index, DropReason::InvalidAckSize);
             return Ok(());
         }
-        let mut pending = self.pending_reliable.lock().await;
+        let mut pending = self.transport.pending_reliable.lock().await;
         let Some(local_window_start) = pending
             .iter()
             .filter(|item| item.channel_id == channel_id)
@@ -1151,7 +1147,8 @@ impl BasisClient {
                     .unwrap_or(false);
             !acked
         });
-        self.pending_reliable_active
+        self.transport
+            .pending_reliable_active
             .store(!pending.is_empty(), Ordering::Relaxed);
         drop(pending);
         self.pump_reliable_window().await
@@ -1170,18 +1167,21 @@ impl BasisClient {
         let mut ticks = 0usize;
         loop {
             tick.tick().await;
-            if !self.in_use.load(Ordering::Relaxed) {
+            if !self.transport.in_use.load(Ordering::Relaxed) {
                 break;
             }
             ticks = ticks.wrapping_add(1);
 
             // One ACK per channel whose window changed, however many packets arrived since.
-            if self.ack_pending.swap(false, Ordering::Relaxed) {
+            if self.transport.ack_pending.swap(false, Ordering::Relaxed) {
                 let _ = self.flush_acks().await;
             }
 
             if ticks.is_multiple_of(RESEND_INTERVAL_TICKS)
-                && self.pending_reliable_active.load(Ordering::Relaxed)
+                && self
+                    .transport
+                    .pending_reliable_active
+                    .load(Ordering::Relaxed)
             {
                 let _ = self.resend_reliable().await;
             }
@@ -1193,7 +1193,7 @@ impl BasisClient {
     }
 
     pub(crate) async fn resend_reliable(&self) -> Result<()> {
-        if !self.connected.load(Ordering::Relaxed) {
+        if !self.transport.connected.load(Ordering::Relaxed) {
             return Ok(());
         }
 
@@ -1201,9 +1201,11 @@ impl BasisClient {
         // while holding it. This lets an ACK remove packets while a resend batch is in flight.
         let now = SystemTime::now();
         let due = {
-            let mut pending = self.pending_reliable.lock().await;
+            let mut pending = self.transport.pending_reliable.lock().await;
             if pending.is_empty() {
-                self.pending_reliable_active.store(false, Ordering::Relaxed);
+                self.transport
+                    .pending_reliable_active
+                    .store(false, Ordering::Relaxed);
                 return Ok(());
             }
 
@@ -1229,7 +1231,7 @@ impl BasisClient {
             if let Err(err) = self.send_connected(&item.bytes).await {
                 // Keep failed packets immediately eligible for the next retry. The full message
                 // remains in the queue, including fragments that were not reached yet.
-                let mut pending = self.pending_reliable.lock().await;
+                let mut pending = self.transport.pending_reliable.lock().await;
                 if let Some(current) = pending.iter_mut().find(|current| {
                     current.channel_id == item.channel_id
                         && current.sequence == item.sequence

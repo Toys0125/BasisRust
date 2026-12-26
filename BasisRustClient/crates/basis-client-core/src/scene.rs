@@ -245,8 +245,8 @@ pub(crate) async fn run(
         let snapshot = clients.lock().await.clone();
         let active_connections = snapshot
             .iter()
-            .filter(|client| client.in_use.load(Ordering::Acquire))
-            .map(|client| (client.index, client.connect_time))
+            .filter(|client| client.transport.in_use.load(Ordering::Acquire))
+            .map(|client| (client.index, client.transport.connect_time))
             .collect::<HashSet<_>>();
         first_sent.retain(|connection| active_connections.contains(connection));
         pending_first_send = false;
@@ -256,19 +256,21 @@ pub(crate) async fn run(
             }
             // ConnectAccept precedes DID authentication and the v56 uplink key.
             // Metadata confirms admission, including servers with DID auth disabled.
-            if !client.in_use.load(Ordering::Acquire) {
+            if !client.transport.in_use.load(Ordering::Acquire) {
                 continue;
             }
-            let connection = (client.index, client.connect_time);
+            let connection = (client.index, client.transport.connect_time);
             let already_sent = first_sent.contains(&connection);
             if already_sent && !regular_send {
                 continue;
             }
-            if !client.connected.load(Ordering::Acquire) || client.metadata_state().is_none() {
+            if !client.transport.connected.load(Ordering::Acquire)
+                || client.metadata_state().is_none()
+            {
                 pending_first_send |= !already_sent;
                 continue;
             }
-            if reliable && client.pending_reliable.lock().await.len() >= 256 {
+            if reliable && client.transport.pending_reliable.lock().await.len() >= 256 {
                 session.metrics.lock().unwrap().backpressure += 1;
                 pending_first_send |= !already_sent;
                 continue;

@@ -165,18 +165,22 @@ pub(crate) async fn failure_reconnect_loop(
                 break;
             }
 
-            if client.connected.load(Ordering::Relaxed) {
+            if client.transport.connected.load(Ordering::Relaxed) {
                 reconnect_state.connected(idx);
                 continue;
             }
-            if client.intentional_reconnect.load(Ordering::Relaxed) {
+            if client
+                .transport
+                .intentional_reconnect
+                .load(Ordering::Relaxed)
+            {
                 reconnect_state.cancel_pending(idx);
                 continue;
             }
 
             match reconnect_state.observe(
                 idx,
-                client.in_use.load(Ordering::Relaxed),
+                client.transport.in_use.load(Ordering::Relaxed),
                 time::Instant::now(),
                 connect_timeout,
             ) {
@@ -232,7 +236,7 @@ pub(crate) async fn wait_for_full_population(
         let snapshot = clients.lock().await.clone();
         let connected = snapshot
             .iter()
-            .filter(|client| client.connected.load(Ordering::Relaxed))
+            .filter(|client| client.transport.connected.load(Ordering::Relaxed))
             .count();
         if (snapshot.len() == expected_population && connected == expected_population)
             || shutdown.is_requested()
@@ -283,7 +287,9 @@ pub(crate) async fn random_reconnect_loop(
             population[rand::thread_rng().gen_range(0..population.len())].clone()
         };
         let idx = old.index;
-        old.intentional_reconnect.store(true, Ordering::Relaxed);
+        old.transport
+            .intentional_reconnect
+            .store(true, Ordering::Relaxed);
         old.disconnect().await;
         shutdown.sleep_or_shutdown(Duration::from_secs(3)).await;
         if shutdown.is_requested() {
@@ -302,7 +308,9 @@ pub(crate) async fn random_reconnect_loop(
             Ok(true) => info!("reconnected client {idx}"),
             Ok(false) => {}
             Err(err) => {
-                old.intentional_reconnect.store(false, Ordering::Relaxed);
+                old.transport
+                    .intentional_reconnect
+                    .store(false, Ordering::Relaxed);
                 warn!("failed to reconnect client {idx}: {err}");
             }
         }
@@ -393,7 +401,7 @@ pub(crate) async fn wait_for_batch_connected(
     loop {
         let connected = clients
             .iter()
-            .filter(|client| client.connected.load(Ordering::Relaxed))
+            .filter(|client| client.transport.connected.load(Ordering::Relaxed))
             .count();
         if connected == clients.len() || shutdown.is_requested() || time::Instant::now() >= deadline
         {
@@ -488,7 +496,7 @@ pub(crate) async fn add_clients(
             wait_for_batch_connected(&batch_clients, connect.timeout, shutdown).await;
         if connected_in_batch < batch_clients.len() {
             for client in &batch_clients {
-                if !client.connected.load(Ordering::Relaxed) {
+                if !client.transport.connected.load(Ordering::Relaxed) {
                     if shutdown.is_requested() {
                         break;
                     }

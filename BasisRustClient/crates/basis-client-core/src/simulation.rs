@@ -164,18 +164,21 @@ pub(crate) fn jittered_duration(base: Duration, jitter_percent: u8, state: &mut 
 async fn send_random_movement(client: &BasisClient, start: SystemTime, cadence: CadenceOptions) {
     // Transport acceptance precedes the optional DID challenge. Both synthetic
     // schedulers must wait for post-login metadata before emitting movement.
-    if !client.connected.load(Ordering::Relaxed) || client.metadata_state().is_none() {
+    if !client.transport.connected.load(Ordering::Relaxed) || client.metadata_state().is_none() {
         return;
     }
-    let sequence = client.movement_sequence.fetch_add(1, Ordering::Relaxed);
-    let mut pose = client.pose.lock().await;
+    let sequence = client
+        .avatar
+        .movement_sequence
+        .fetch_add(1, Ordering::Relaxed);
+    let mut pose = client.avatar.pose.lock().await;
     let datagram = pose.write_movement_datagram_with_additional(
         sequence,
         start,
         cadence.allow_position_drift,
         cadence.additional_avatar_bytes,
     );
-    if let Some(diagnostics) = &client.avatar_diagnostics {
+    if let Some(diagnostics) = &client.hooks.avatar_diagnostics {
         diagnostics
             .movement_frame_visits
             .fetch_add(1, Ordering::Relaxed);
@@ -189,10 +192,10 @@ async fn send_unity_movement(
     elapsed: f64,
     cadence: CadenceOptions,
 ) {
-    if !client.connected.load(Ordering::Relaxed) {
+    if !client.transport.connected.load(Ordering::Relaxed) {
         return;
     }
-    if let Some(diagnostics) = &client.avatar_diagnostics {
+    if let Some(diagnostics) = &client.hooks.avatar_diagnostics {
         diagnostics
             .movement_frame_visits
             .fetch_add(1, Ordering::Relaxed);
@@ -200,8 +203,8 @@ async fn send_unity_movement(
     let Some(metadata) = *client.metadata_state() else {
         return;
     };
-    let force = client.force_avatar_keyframe.load(Ordering::Acquire);
-    let mut pose = client.pose.lock().await;
+    let force = client.avatar.force_avatar_keyframe.load(Ordering::Acquire);
+    let mut pose = client.avatar.pose.lock().await;
     let Some(datagram) = pose.write_unity_avatar_datagram_with_additional(
         frame_delta,
         elapsed,
@@ -216,7 +219,10 @@ async fn send_unity_movement(
     let sequence = match channel {
         channels::PLAYER_AVATAR_HIGH | channels::PLAYER_AVATAR_HIGH_ADDITIONAL => {
             if force {
-                client.force_avatar_keyframe.store(false, Ordering::Release);
+                client
+                    .avatar
+                    .force_avatar_keyframe
+                    .store(false, Ordering::Release);
             }
             datagram.get(2).copied()
         }
@@ -241,7 +247,7 @@ async fn send_movement(
     sequence: Option<u8>,
     label: &str,
 ) {
-    if let (Some(d), Some(sequence)) = (&client.avatar_diagnostics, sequence) {
+    if let (Some(d), Some(sequence)) = (&client.hooks.avatar_diagnostics, sequence) {
         d.last_sequence.store(sequence, Ordering::Relaxed);
         let generated = if delta {
             &d.generated_delta
@@ -251,7 +257,7 @@ async fn send_movement(
         generated.fetch_add(1, Ordering::Relaxed);
     }
     let result = client.send_connected(datagram).await;
-    if let Some(d) = &client.avatar_diagnostics {
+    if let Some(d) = &client.hooks.avatar_diagnostics {
         let counter = if result.is_err() {
             &d.send_errors
         } else if delta {
@@ -429,18 +435,21 @@ mod tests {
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut client = crate::tests::test_client(1, server.local_addr().unwrap()).await;
         let counters = Arc::new(ClientAvatarDiagnostics::default());
-        Arc::get_mut(&mut client).unwrap().avatar_diagnostics = Some(counters.clone());
+        Arc::get_mut(&mut client).unwrap().hooks.avatar_diagnostics = Some(counters.clone());
         let cadence = CadenceOptions::from(&ClientOptions {
             unity_avatar_policy: true,
             no_spread: true,
             additional_avatar_bytes: 2,
             ..ClientOptions::default()
         });
-        client.force_avatar_keyframe.store(true, Ordering::Release);
+        client
+            .avatar
+            .force_avatar_keyframe
+            .store(true, Ordering::Release);
         send_unity_movement(&client, 0.02, 0.0, cadence).await;
         assert_eq!(counters.movement_frame_visits.load(Ordering::Relaxed), 1);
         assert_eq!(counters.generated_full.load(Ordering::Relaxed), 0);
-        assert!(client.force_avatar_keyframe.load(Ordering::Acquire));
+        assert!(client.avatar.force_avatar_keyframe.load(Ordering::Acquire));
         *client.metadata_state() = Some(ServerAvatarMetadata {
             sync_interval_ms: 20,
             base_multiplier: 1.0,
@@ -451,7 +460,7 @@ mod tests {
         for frame in 1..=10 {
             send_unity_movement(&client, 0.02, frame as f64 * 0.02, cadence).await;
         }
-        assert!(!client.force_avatar_keyframe.load(Ordering::Acquire));
+        assert!(!client.avatar.force_avatar_keyframe.load(Ordering::Acquire));
         assert_eq!(counters.movement_frame_visits.load(Ordering::Relaxed), 11);
         assert_eq!(counters.generated_full.load(Ordering::Relaxed), 1);
         assert_eq!(counters.socket_sent_full.load(Ordering::Relaxed), 1);
