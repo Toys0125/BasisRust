@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
 
 from harness import server as script_server
-from avatar_benchmark import mixed_client_options
+from harness.workload import mixed_client_options
 from harness.server import population_matches, server_population
 
 

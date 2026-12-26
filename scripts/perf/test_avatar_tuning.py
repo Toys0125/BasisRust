@@ -1,11 +1,9 @@
 """Focused settings validation, sectioned parsing, ranking and tree cleanup tests."""
 import argparse
 import copy
-import importlib.util
 import json
 import os
 import pathlib
-import signal
 import socket
 import subprocess
 import sys
@@ -16,11 +14,10 @@ from unittest import mock
 
 from harness.process import ProcessTree, cpu_list
 from harness.server import select_port
-from avatar_tuning import delta, interpolate, observer_metrics, rank, run_order, validate_series, xml_values
-
-SPEC = importlib.util.spec_from_file_location('tune_avatar', pathlib.Path(__file__).with_name('tune-avatar-settings.py'))
-CLI = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(CLI)
+from harness import settings as CLI
+from harness.analysis import delta, interpolate, xml_values
+from harness.observer import observer_metrics
+from harness.ranking import rank, run_order, validate_series
 
 
 def measured_runs():
@@ -85,7 +82,7 @@ class ValidationTests(unittest.TestCase):
     def test_host_lock_rejects_second_owner(self):
         with CLI.experiment_lock():
             result = subprocess.run([sys.executable, '-c',
-                                     "import importlib.util; s=importlib.util.spec_from_file_location('t', 'scripts/perf/tune-avatar-settings.py'); m=importlib.util.module_from_spec(s); s.loader.exec_module(m);\nwith m.experiment_lock(): pass"],
+                                     "from harness.settings import experiment_lock\nwith experiment_lock(): pass"],
                                     cwd=CLI.ROOT, env=dict(os.environ, PYTHONPATH=str(pathlib.Path(__file__).parent.resolve())),
                                     capture_output=True, text=True, timeout=10)
         self.assertNotEqual(result.returncode, 0)

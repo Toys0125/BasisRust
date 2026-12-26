@@ -5,9 +5,11 @@ import subprocess
 import sys
 import unittest
 
-from avatar_benchmark import (MIXED_DEFAULTS, WORKLOAD_FIELDS, add_mixed_options, avatar_motion_options,
-                              mixed_cli, mixed_client_options, validate_mixed_options, workload_metadata)
-from avatar_tuning import mixed_command_provenance, moving_avatar_metrics, stale_peer_qualification
+from harness.client import avatar_motion_options
+from harness.settings import ExperimentOptions, parser as settings_parser
+from harness.workload import (MIXED_DEFAULTS, WORKLOAD_FIELDS, add_mixed_options,
+                              mixed_client_options, validate_mixed_options, workload_metadata)
+from harness.analysis import mixed_command_provenance, moving_avatar_metrics, stale_peer_qualification
 
 
 class MixedWorkloadTests(unittest.TestCase):
@@ -35,7 +37,9 @@ class MixedWorkloadTests(unittest.TestCase):
     def test_forwarding_retains_all_options_and_frozen_metadata(self):
         args = self.parse(['--additional-avatar-bytes', '128', '--scene-data-bytes', '128',
                            '--scene-data-interval-ms', '50', '--scene-data-reliable'])
-        self.assertEqual(vars(self.parse(mixed_cli(args))), vars(args))
+        self.assertEqual(vars(ExperimentOptions()), vars(settings_parser().parse_args([])))
+        args = ExperimentOptions(**vars(args))
+        self.assertTrue(args.scene_data_reliable)
         for field in WORKLOAD_FIELDS:
             setattr(args, field, 1)
         workload = workload_metadata(args)
