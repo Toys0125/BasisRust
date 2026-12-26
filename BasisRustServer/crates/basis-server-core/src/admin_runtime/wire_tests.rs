@@ -2816,7 +2816,8 @@ async fn replacement_session_releases_old_ordered_admissions_before_new_lane_pro
     let worker_limit = std::thread::available_parallelism()
         .map(|count| (count.get() * 4).clamp(8, 256))
         .unwrap_or(32);
-    let ordinary_workers = Arc::new(Semaphore::new(worker_limit));
+    let mut dispatcher = crate::OrderedDispatcher::new(worker_limit);
+    let ordinary_workers = dispatcher.workers.clone();
     let mut held_workers = Vec::with_capacity(worker_limit);
     for _ in 0..worker_limit {
         held_workers.push(ordinary_workers.clone().acquire_owned().await.unwrap());
@@ -2826,19 +2827,7 @@ async fn replacement_session_releases_old_ordered_admissions_before_new_lane_pro
     let mut old_client = Client::connect(&state, "ordered-admission-old").await;
     let (peer, old_session) = session_for_uuid(&state, "ordered-admission-old");
     let base = (peer, channels::REGISTRY_CONTROL);
-    let mut ordered_queue = crate::OrderedHandlerQueue::<basis_transport::OrderedEvent>::default();
-    let mut critical_queue = crate::OrderedHandlerQueue::<basis_transport::OrderedEvent>::default();
-    let mut ordered_sessions = HashMap::new();
-    let mut next_generation = 1;
-    let old_generation = crate::ordered_lane_generation(
-        base,
-        &old_session,
-        &mut next_generation,
-        &mut ordered_sessions,
-        &mut ordered_queue,
-        &mut critical_queue,
-    );
-    let old_key = (peer, channels::REGISTRY_CONTROL, old_generation);
+    let old_key = dispatcher.lane_key(base, &old_session);
 
     for sequence in 0..2u8 {
         old_client
@@ -2854,9 +2843,9 @@ async fn replacement_session_releases_old_ordered_admissions_before_new_lane_pro
             ServerEvent::Message { peer: event_peer, session, .. }
                 if *event_peer == peer && session.same_connection(&old_session)
         ));
-        ordered_queue.enqueue(old_key, envelope);
+        dispatcher.ordered.enqueue(old_key, envelope);
     }
-    assert_eq!(ordered_queue.pending(), 2);
+    assert_eq!(dispatcher.ordered.pending(), 2);
 
     assert!(transport
         .disconnect_session(&old_session, "replace ordered lane")
@@ -2881,25 +2870,18 @@ async fn replacement_session_releases_old_ordered_admissions_before_new_lane_pro
         .expect("replacement lane head gets the remaining global permit")
         .expect("ordered ingress remains open");
     assert!(first_new.admission.is_some());
-    let new_generation = crate::ordered_lane_generation(
-        base,
-        &new_session,
-        &mut next_generation,
-        &mut ordered_sessions,
-        &mut ordered_queue,
-        &mut critical_queue,
-    );
-    assert_ne!(new_generation, old_generation);
-    let new_key = (new_peer, channels::REGISTRY_CONTROL, new_generation);
-    assert!(!ordered_queue.contains(old_key));
-    assert_eq!(ordered_queue.pending(), 0);
-    assert!(ordered_sessions
+    let new_key = dispatcher.lane_key(base, &new_session);
+    assert_ne!(new_key, old_key);
+    assert!(!dispatcher.ordered.contains(old_key));
+    assert_eq!(dispatcher.ordered.pending(), 0);
+    assert!(dispatcher
+        .sessions
         .get(&base)
         .is_some_and(
             |(session, generation)| session.same_connection(&new_session)
-                && *generation == new_generation
+                && *generation == new_key.2
         ));
-    ordered_queue.enqueue(new_key, first_new);
+    dispatcher.ordered.enqueue(new_key, first_new);
 
     // If the old generation still held its two ACKed admissions, these two packets
     // would remain unacknowledged at the transport's three-event global limit.
@@ -2917,13 +2899,13 @@ async fn replacement_session_releases_old_ordered_admissions_before_new_lane_pro
             ServerEvent::Message { peer: event_peer, session, .. }
                 if *event_peer == new_peer && session.same_connection(&new_session)
         ));
-        ordered_queue.enqueue(new_key, envelope);
+        dispatcher.ordered.enqueue(new_key, envelope);
     }
-    assert_eq!(ordered_queue.pending(), 3);
-    assert_eq!(critical_queue.pending(), 0);
+    assert_eq!(dispatcher.ordered.pending(), 3);
+    assert_eq!(dispatcher.critical.pending(), 0);
 
     drop(held_workers);
-    drop(ordered_queue);
+    drop(dispatcher);
     let _ = stop_connections.send(());
     tokio::time::timeout(Duration::from_secs(3), connection_dispatcher)
         .await

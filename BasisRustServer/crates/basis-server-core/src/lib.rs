@@ -1579,9 +1579,9 @@ async fn event_loop(
 
 async fn event_loop_with_handler<F, Fut>(
     state: ServerState,
-    mut events: mpsc::Receiver<ServerEvent>,
-    mut ordered_events: mpsc::Receiver<OrderedEvent>,
-    mut critical_events: mpsc::Receiver<OrderedEvent>,
+    events: mpsc::Receiver<ServerEvent>,
+    ordered_events: mpsc::Receiver<OrderedEvent>,
+    critical_events: mpsc::Receiver<OrderedEvent>,
     lifecycle_events: basis_transport::LifecycleEventReceivers,
     mut shutdown: oneshot::Receiver<()>,
     handle: F,
@@ -1595,25 +1595,23 @@ async fn event_loop_with_handler<F, Fut>(
     let worker_limit = std::thread::available_parallelism()
         .map(|count| (count.get() * 4).clamp(8, 256))
         .unwrap_or(32);
-    let workers = Arc::new(Semaphore::new(worker_limit));
-    // Authentication cannot wait for ordinary handlers to release all worker slots.
-    let critical_workers = Arc::new(Semaphore::new(2));
-    let diagnostics = event_diagnostics::EventDiagnostics::start_from_env(&state, worker_limit + 6);
+    let mut ingress = IngressChannels::new(events, ordered_events, critical_events);
+    let mut dispatcher = OrderedDispatcher::new(worker_limit);
+    let handler = EventHandler {
+        diagnostics: event_diagnostics::EventDiagnostics::start_from_env(
+            &state,
+            worker_limit + CRITICAL_WORKERS + 2 * LIFECYCLE_WORKERS_PER_CLASS,
+        ),
+        state,
+        handle,
+    };
+    let state = &handler.state;
     let (lifecycle_stop, lifecycle_shutdown) = oneshot::channel();
     let lifecycle = tokio::spawn(lifecycle_loop(
-        state.clone(),
+        handler.clone(),
         lifecycle_events,
         lifecycle_shutdown,
-        diagnostics.clone(),
-        handle.clone(),
     ));
-    let mut handlers = tokio::task::JoinSet::<()>::new();
-    let mut ordered_task_keys = HashMap::<tokio::task::Id, OrderedLaneKey>::new();
-    let mut ordered_sessions = HashMap::<(PeerId, u8), (PeerSession, u64)>::new();
-    let mut next_session_generation = 1u64;
-    let mut ordered_queue = OrderedHandlerQueue::default();
-    let mut critical_queue = OrderedHandlerQueue::default();
-    let mut ingress_open = [true, true, true];
     let mut join_flush = tokio::time::interval(JOIN_BATCH_FLUSH_INTERVAL);
     join_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     join_flush.tick().await;
@@ -1621,236 +1619,73 @@ async fn event_loop_with_handler<F, Fut>(
     let stopped = stopping.wait();
     tokio::pin!(stopped);
     while !state.shutdown.load(Ordering::Acquire) {
-        if !ingress_open.iter().any(|open| *open) {
-            break;
-        }
-        let ordered_has_capacity = ordered_queue.pending() < MAX_PENDING_ORDERED_EVENTS;
+        let capacity = dispatcher.capacity();
         let envelope = tokio::select! {
-            completed = handlers.join_next_with_id(), if !handlers.is_empty() => {
-                if let Some(completed) = completed {
-                    let id = match completed {
-                        Ok((id, ())) => id,
-                        Err(err) => { warn!("event handler failed to join: {err}"); err.id() },
-                    };
-                    if let Some(key) = ordered_task_keys.remove(&id) {
-                        let queue = if key.1 == channels::AUTH_IDENTITY {
-                            &mut critical_queue
-                        } else {
-                            &mut ordered_queue
-                        };
-                        queue.complete(key);
-                        if !queue.contains(key)
-                            && ordered_sessions
-                                .get(&(key.0, key.1))
-                                .is_some_and(|(_, generation)| *generation == key.2)
-                        {
-                            ordered_sessions.remove(&(key.0, key.1));
-                        }
-                    }
-                }
-                spawn_ready_ordered(
-                    &mut ordered_queue,
-                    &mut handlers,
-                    &mut ordered_task_keys,
-                    workers.clone(),
-                    &state,
-                    diagnostics.as_ref(),
-                    handle.clone(),
-                );
-                spawn_ready_ordered(
-                    &mut critical_queue,
-                    &mut handlers,
-                    &mut ordered_task_keys,
-                    critical_workers.clone(),
-                    &state,
-                    diagnostics.as_ref(),
-                    handle.clone(),
-                );
+            _ = &mut shutdown => break,
+            _ = &mut stopped => break,
+            Some(result) = dispatcher.handlers.join_next_with_id(), if !dispatcher.handlers.is_empty() => {
+                dispatcher.complete(result);
+                dispatcher.spawn_ready(|event, permit| handler.task(event, permit));
                 continue;
             }
             _ = join_flush.tick() => {
-                prune_ordered_sessions(
-                    &state.transport,
-                    &mut ordered_queue,
-                    &mut critical_queue,
-                    &mut ordered_sessions,
-                );
-                if let Err(err) = flush_join_batches(&state).await {
+                dispatcher.prune(&state.transport);
+                if let Err(err) = flush_join_batches(state).await {
                     error!("join batch serialization failed: {err:#}");
                 }
                 continue;
             }
-            _ = &mut shutdown => break,
-            _ = &mut stopped => break,
-            event = events.recv(), if ingress_open[0] && workers.available_permits() > 0 => {
-                match event {
-                    Some(event) => event.into(),
-                    None => {
-                        ingress_open[0] = false;
-                        continue;
-                    }
-                }
+            event = ingress.recv(capacity) => match event {
+                Some(event) => event,
+                None => break,
             }
-            event = ordered_events.recv(), if ingress_open[1] && ordered_has_capacity => {
-                match event {
-                    Some(event) => event,
-                    None => {
-                        ingress_open[1] = false;
-                        continue;
-                    }
-                }
-            }
-            event = critical_events.recv(), if ingress_open[2] && critical_queue.pending() < MAX_CRITICAL_ORDERED_EVENTS => {
-                match event {
-                    Some(event) => event,
-                    None => {
-                        ingress_open[2] = false;
-                        continue;
-                    }
-                }
-            }
-
         };
-        if let Some(diagnostics) = &diagnostics {
-            diagnostics.record_queue_depth(events.len());
+        if let Some(diagnostics) = &handler.diagnostics {
+            diagnostics.record_queue_depth(ingress.regular.len());
         }
-        let event = &envelope.event;
-        if let ServerEvent::PeerDisconnected { session, .. } = event {
-            discard_ordered_session(&mut ordered_queue, &mut ordered_sessions, session);
-            discard_ordered_session(&mut critical_queue, &mut ordered_sessions, session);
-        }
-        if is_high_frequency_inline_event(event)
-            && !matches!(
-                event,
-                ServerEvent::Message {
-                    delivery: DeliveryMethod::ReliableOrdered,
-                    ..
+        match &envelope.event {
+            ServerEvent::Message {
+                peer,
+                session,
+                channel,
+                delivery: DeliveryMethod::ReliableOrdered,
+                ..
+            } => {
+                if !state.transport.is_current_session(session) {
+                    dispatcher.discard_session(session);
+                    continue;
                 }
-            )
-        {
-            if let Err(err) = handle(state.clone(), envelope.event).await {
-                error!("server event failed: {err:#}");
-            }
-            continue;
-        }
-        if let ServerEvent::Message {
-            peer,
-            session,
-            channel,
-            delivery: DeliveryMethod::ReliableOrdered,
-            ..
-        } = event
-        {
-            if !state.transport.is_current_session(session) {
-                discard_ordered_session(&mut ordered_queue, &mut ordered_sessions, session);
-                discard_ordered_session(&mut critical_queue, &mut ordered_sessions, session);
+                let key = dispatcher.lane_key((*peer, *channel), session);
+                // Each envelope holds its transport admission from before ACK
+                // until the handler finishes or this connection is retired.
+                dispatcher.queue(*channel).enqueue(key, envelope);
+                dispatcher.spawn_ready(|event, permit| handler.task(event, permit));
                 continue;
             }
-            let base = (*peer, *channel);
-            let generation = ordered_lane_generation(
-                base,
-                session,
-                &mut next_session_generation,
-                &mut ordered_sessions,
-                &mut ordered_queue,
-                &mut critical_queue,
-            );
-            let key = (base.0, base.1, generation);
-            if *channel == channels::AUTH_IDENTITY {
-                // Admission is reserved before ACK and retained through handler
-                // completion. Temporary overload leaves packets for retry.
-                critical_queue.enqueue(key, envelope);
-                spawn_ready_ordered(
-                    &mut critical_queue,
-                    &mut handlers,
-                    &mut ordered_task_keys,
-                    critical_workers.clone(),
-                    &state,
-                    diagnostics.as_ref(),
-                    handle.clone(),
-                );
-            } else {
-                // Admission is reserved before ACK and retained through handler
-                // completion. Temporary overload leaves packets for retry.
-                ordered_queue.enqueue(key, envelope);
-                spawn_ready_ordered(
-                    &mut ordered_queue,
-                    &mut handlers,
-                    &mut ordered_task_keys,
-                    workers.clone(),
-                    &state,
-                    diagnostics.as_ref(),
-                    handle.clone(),
-                );
+            ServerEvent::PeerDisconnected { session, .. } => dispatcher.discard_session(session),
+            event if is_high_frequency_inline_event(event) => {
+                if let Err(err) = (handler.handle)(state.clone(), envelope.event).await {
+                    error!("server event failed: {err:#}");
+                }
+                continue;
             }
-            continue;
+            _ => {}
         }
-        // Ordinary ingress is selected only when its worker class has capacity.
-        let permit = workers
+        let permit = dispatcher
+            .workers
             .clone()
             .try_acquire_owned()
             .expect("ordinary ingress selected with worker capacity");
-        spawn_event_handler(
-            &mut handlers,
-            &state,
-            diagnostics.as_ref(),
-            handle.clone(),
-            envelope,
-            permit,
-        );
+        dispatcher.handlers.spawn(handler.task(envelope, permit));
     }
     // Stop admission, then finish accepted handlers before final persistence.
-    events.close();
-    ordered_events.close();
-    critical_events.close();
+    ingress.close();
     let _ = lifecycle_stop.send(());
-    while !handlers.is_empty() || ordered_queue.pending() > 0 || critical_queue.pending() > 0 {
-        prune_ordered_sessions(
-            &state.transport,
-            &mut ordered_queue,
-            &mut critical_queue,
-            &mut ordered_sessions,
-        );
-        spawn_ready_ordered(
-            &mut ordered_queue,
-            &mut handlers,
-            &mut ordered_task_keys,
-            workers.clone(),
-            &state,
-            diagnostics.as_ref(),
-            handle.clone(),
-        );
-        spawn_ready_ordered(
-            &mut critical_queue,
-            &mut handlers,
-            &mut ordered_task_keys,
-            critical_workers.clone(),
-            &state,
-            diagnostics.as_ref(),
-            handle.clone(),
-        );
-        if let Some(result) = handlers.join_next_with_id().await {
-            match result {
-                Ok((id, ())) => {
-                    if let Some(key) = ordered_task_keys.remove(&id) {
-                        if key.1 == channels::AUTH_IDENTITY {
-                            critical_queue.complete(key);
-                        } else {
-                            ordered_queue.complete(key);
-                        }
-                    }
-                }
-                Err(err) => {
-                    if let Some(key) = ordered_task_keys.remove(&err.id()) {
-                        if key.1 == channels::AUTH_IDENTITY {
-                            critical_queue.complete(key);
-                        } else {
-                            ordered_queue.complete(key);
-                        }
-                    }
-                    warn!("event handler failed to join: {err}");
-                }
-            }
+    while !dispatcher.is_empty() {
+        dispatcher.prune(&state.transport);
+        dispatcher.spawn_ready(|event, permit| handler.task(event, permit));
+        if let Some(result) = dispatcher.handlers.join_next_with_id().await {
+            dispatcher.complete(result);
         }
     }
     if let Err(err) = lifecycle.await {
@@ -1859,15 +1694,14 @@ async fn event_loop_with_handler<F, Fut>(
 }
 
 async fn lifecycle_loop<F, Fut>(
-    state: Arc<ServerState>,
+    handler: EventHandler<F>,
     mut events: basis_transport::LifecycleEventReceivers,
     mut shutdown: oneshot::Receiver<()>,
-    diagnostics: Option<Arc<event_diagnostics::EventDiagnostics>>,
-    handle: F,
 ) where
     F: Fn(Arc<ServerState>, ServerEvent) -> Fut + Clone + Send + 'static,
     Fut: std::future::Future<Output = Result<()>> + Send + 'static,
 {
+    let state = &handler.state;
     // Lease waits occupy only the disconnect class. Both live tasks and queued
     // events are bounded; no task is spawned merely to wait for a worker permit.
     let connections = Arc::new(Semaphore::new(LIFECYCLE_WORKERS_PER_CLASS));
@@ -1908,14 +1742,7 @@ async fn lifecycle_loop<F, Fut>(
             .clone()
             .try_acquire_owned()
             .expect("lifecycle capacity selected");
-        spawn_event_handler(
-            &mut handlers,
-            &state,
-            diagnostics.as_ref(),
-            handle.clone(),
-            event.into(),
-            permit,
-        );
+        handlers.spawn(handler.task(event.into(), permit));
     }
     events.connections.close();
     events.disconnects.close();
@@ -1932,14 +1759,7 @@ async fn lifecycle_loop<F, Fut>(
             // Retirement already committed; finish cleanup before persistence.
             // Closed connection ingress admits no queued new requests.
             if matches!(event, ServerEvent::PeerDisconnected { .. }) {
-                spawn_event_handler(
-                    &mut handlers,
-                    &state,
-                    diagnostics.as_ref(),
-                    handle.clone(),
-                    event.into(),
-                    permit,
-                );
+                handlers.spawn(handler.task(event.into(), permit));
             }
         }
         if let Some(Err(err)) = handlers.join_next().await {
@@ -1948,70 +1768,111 @@ async fn lifecycle_loop<F, Fut>(
     }
 }
 
-fn spawn_event_handler<F, Fut>(
-    handlers: &mut tokio::task::JoinSet<()>,
-    state: &Arc<ServerState>,
-    diagnostics: Option<&Arc<event_diagnostics::EventDiagnostics>>,
+#[derive(Clone)]
+struct EventHandler<F> {
+    state: Arc<ServerState>,
+    diagnostics: Option<Arc<event_diagnostics::EventDiagnostics>>,
     handle: F,
-    envelope: OrderedEvent,
-    permit: tokio::sync::OwnedSemaphorePermit,
-) where
+}
+
+impl<F, Fut> EventHandler<F>
+where
     F: Fn(Arc<ServerState>, ServerEvent) -> Fut + Clone + Send + 'static,
     Fut: std::future::Future<Output = Result<()>> + Send + 'static,
 {
-    let OrderedEvent { event, admission } = envelope;
-    let mut diagnostic_guard = diagnostics.map(|d| d.spawned(&event));
-    let state = state.clone();
-    let task = async move {
-        let _permit = permit;
-        let _admission = admission;
-        if let Some(guard) = &mut diagnostic_guard {
-            guard.started();
+    fn task(
+        &self,
+        envelope: OrderedEvent,
+        permit: OwnedSemaphorePermit,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let OrderedEvent { event, admission } = envelope;
+        let mut diagnostic_guard = self.diagnostics.as_ref().map(|d| d.spawned(&event));
+        let state = self.state.clone();
+        let handle = self.handle.clone();
+        let task = async move {
+            let _permit = permit;
+            let _admission = admission;
+            if let Some(guard) = &mut diagnostic_guard {
+                guard.started();
+            }
+            if let Err(err) = handle(state, event).await {
+                error!("server event failed: {err:#}");
+            }
+        };
+        if let Some(diagnostics) = &self.diagnostics {
+            diagnostics.record_task_size(std::mem::size_of_val(&task));
         }
-        if let Err(err) = handle(state, event).await {
-            error!("server event failed: {err:#}");
-        }
+        task
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct IngressAvailability {
+    regular: bool,
+    ordered: bool,
+    critical: bool,
+}
+
+impl IngressAvailability {
+    const ALL: Self = Self {
+        regular: true,
+        ordered: true,
+        critical: true,
     };
-    if let Some(diagnostics) = diagnostics {
-        diagnostics.record_task_size(std::mem::size_of_val(&task));
-    }
-    handlers.spawn(task);
 }
 
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-async fn receive_control_event(
-    events: &mut mpsc::Receiver<ServerEvent>,
-    ordered_events: &mut mpsc::Receiver<OrderedEvent>,
-    critical_events: &mut mpsc::Receiver<OrderedEvent>,
-    open: &mut [bool; 3],
-    ordered_has_capacity: bool,
-    critical_has_capacity: bool,
-    regular_has_capacity: bool,
-) -> Option<OrderedEvent> {
-    loop {
-        if !open.iter().any(|open| *open) {
-            return None;
+struct IngressChannels {
+    regular: mpsc::Receiver<ServerEvent>,
+    ordered: mpsc::Receiver<OrderedEvent>,
+    critical: mpsc::Receiver<OrderedEvent>,
+    open: IngressAvailability,
+}
+
+impl IngressChannels {
+    fn new(
+        regular: mpsc::Receiver<ServerEvent>,
+        ordered: mpsc::Receiver<OrderedEvent>,
+        critical: mpsc::Receiver<OrderedEvent>,
+    ) -> Self {
+        Self {
+            regular,
+            ordered,
+            critical,
+            open: IngressAvailability::ALL,
         }
-        tokio::select! {
-            event = events.recv(), if open[0] && regular_has_capacity => match event {
-                Some(event) => return Some(event.into()),
-                None => open[0] = false,
-            },
-            event = ordered_events.recv(), if open[1] && ordered_has_capacity => match event {
-                Some(event) => return Some(event),
-                None => open[1] = false,
-            },
-            event = critical_events.recv(), if open[2] && critical_has_capacity => match event {
-                Some(event) => return Some(event),
-                None => open[2] = false,
-            },
-            // Handler completion cancels this wait when admission is paused.
-            else => std::future::pending::<()>().await,
+    }
+
+    /// A closed class cannot stop the other two. A paused class retains its
+    /// buffered events until handler completion frees capacity and repolls us.
+    async fn recv(&mut self, capacity: IngressAvailability) -> Option<OrderedEvent> {
+        while self.open != IngressAvailability::default() {
+            tokio::select! {
+                event = self.regular.recv(), if self.open.regular && capacity.regular => match event {
+                    Some(event) => return Some(event.into()),
+                    None => self.open.regular = false,
+                },
+                event = self.ordered.recv(), if self.open.ordered && capacity.ordered => match event {
+                    Some(event) => return Some(event),
+                    None => self.open.ordered = false,
+                },
+                event = self.critical.recv(), if self.open.critical && capacity.critical => match event {
+                    Some(event) => return Some(event),
+                    None => self.open.critical = false,
+                },
+                else => std::future::pending::<()>().await,
+            }
         }
+        None
+    }
+
+    fn close(&mut self) {
+        self.regular.close();
+        self.ordered.close();
+        self.critical.close();
     }
 }
 
+const CRITICAL_WORKERS: usize = 2;
 const MAX_PENDING_ORDERED_EVENTS: usize = 4096;
 const MAX_CRITICAL_ORDERED_EVENTS: usize = 128;
 const MAX_LIFECYCLE_EVENTS: usize = 256;
@@ -2136,103 +1997,143 @@ impl<E> OrderedHandlerQueue<E> {
     }
 }
 
-fn ordered_lane_generation(
-    base: (PeerId, u8),
-    session: &PeerSession,
-    next_generation: &mut u64,
-    sessions: &mut HashMap<(PeerId, u8), (PeerSession, u64)>,
-    ordered: &mut OrderedHandlerQueue,
-    critical: &mut OrderedHandlerQueue,
-) -> u64 {
-    if let Some((old_session, generation)) = sessions.get(&base) {
-        if old_session.same_connection(session) {
-            return *generation;
-        }
-        // Retire the old pending lane before its last registry entry is replaced.
-        // A running head retains its key until completion and cannot erase the
-        // new generation when its JoinSet result is collected.
-        let old_key = (base.0, base.1, *generation);
-        if ordered.discard_lane(old_key) {
-            ordered.compact_ready();
-        }
-        if critical.discard_lane(old_key) {
-            critical.compact_ready();
-        }
-    }
-    let generation = *next_generation;
-    *next_generation = next_generation.wrapping_add(1).max(1);
-    sessions.insert(base, (session.clone(), generation));
-    generation
-}
-
-fn prune_ordered_sessions(
-    transport: &TransportHandle,
-    ordered: &mut OrderedHandlerQueue,
-    critical: &mut OrderedHandlerQueue,
-    sessions: &mut HashMap<(PeerId, u8), (PeerSession, u64)>,
-) {
-    let mut changed = false;
-    sessions.retain(|base, (session, generation)| {
-        let key = (base.0, base.1, *generation);
-        if !transport.is_current_session(session) {
-            changed |= ordered.discard_lane(key);
-            changed |= critical.discard_lane(key);
-        }
-        ordered.contains(key) || critical.contains(key)
-    });
-    if changed {
-        // Compact once per pass, so repeated retirement cannot accumulate stale
-        // ready keys while ordinary workers are blocked.
-        ordered.compact_ready();
-        critical.compact_ready();
-    }
-}
-
-fn discard_ordered_session(
-    queue: &mut OrderedHandlerQueue,
-    sessions: &mut HashMap<(PeerId, u8), (PeerSession, u64)>,
-    session: &PeerSession,
-) {
-    queue.discard_matching(|event| {
-        matches!(&event.event,
-            ServerEvent::Message { session: queued, .. } if queued.same_connection(session)
-        )
-    });
-    sessions.retain(|_, (queued, _)| !queued.same_connection(session));
-}
-
-fn spawn_ready_ordered<F, Fut>(
-    queue: &mut OrderedHandlerQueue<OrderedEvent>,
-    handlers: &mut tokio::task::JoinSet<()>,
-    task_keys: &mut HashMap<tokio::task::Id, OrderedLaneKey>,
+/// One owner for both ordered classes. Regular events share ordinary worker
+/// capacity, while authentication can progress independently under saturation.
+struct OrderedDispatcher {
+    handlers: tokio::task::JoinSet<()>,
+    task_keys: HashMap<tokio::task::Id, OrderedLaneKey>,
+    sessions: HashMap<(PeerId, u8), (PeerSession, u64)>,
+    next_generation: u64,
+    ordered: OrderedHandlerQueue,
+    critical: OrderedHandlerQueue,
     workers: Arc<Semaphore>,
-    state: &Arc<ServerState>,
-    diagnostics: Option<&Arc<event_diagnostics::EventDiagnostics>>,
-    handle: F,
-) where
-    F: Fn(Arc<ServerState>, ServerEvent) -> Fut + Clone + Send + 'static,
-    Fut: std::future::Future<Output = Result<()>> + Send + 'static,
-{
-    spawn_ready_ordered_with(queue, handlers, task_keys, workers, |envelope, permit| {
-        let OrderedEvent { event, admission } = envelope;
-        let state = state.clone();
-        let handle = handle.clone();
-        let mut diagnostic_guard = diagnostics.map(|d| d.spawned(&event));
-        let task = async move {
-            let _permit = permit;
-            let _admission = admission;
-            if let Some(guard) = &mut diagnostic_guard {
-                guard.started();
+    critical_workers: Arc<Semaphore>,
+}
+
+impl OrderedDispatcher {
+    fn new(worker_limit: usize) -> Self {
+        Self {
+            handlers: tokio::task::JoinSet::new(),
+            task_keys: HashMap::new(),
+            sessions: HashMap::new(),
+            next_generation: 1,
+            ordered: OrderedHandlerQueue::default(),
+            critical: OrderedHandlerQueue::default(),
+            workers: Arc::new(Semaphore::new(worker_limit)),
+            critical_workers: Arc::new(Semaphore::new(CRITICAL_WORKERS)),
+        }
+    }
+
+    fn capacity(&self) -> IngressAvailability {
+        IngressAvailability {
+            regular: self.workers.available_permits() > 0,
+            ordered: self.ordered.pending() < MAX_PENDING_ORDERED_EVENTS,
+            critical: self.critical.pending() < MAX_CRITICAL_ORDERED_EVENTS,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.handlers.is_empty() && self.ordered.pending() == 0 && self.critical.pending() == 0
+    }
+
+    fn queue(&mut self, channel: u8) -> &mut OrderedHandlerQueue {
+        if channel == channels::AUTH_IDENTITY {
+            &mut self.critical
+        } else {
+            &mut self.ordered
+        }
+    }
+
+    fn lane_key(&mut self, base: (PeerId, u8), session: &PeerSession) -> OrderedLaneKey {
+        if let Some((old_session, generation)) = self.sessions.get(&base) {
+            let old_key = (base.0, base.1, *generation);
+            if old_session.same_connection(session) {
+                return old_key;
             }
-            if let Err(err) = handle(state, event).await {
-                error!("server event failed: {err:#}");
+            // Drop the old followers before overwriting the last session entry.
+            // A running head keeps its key until its JoinSet result is collected.
+            let queue = self.queue(base.1);
+            if queue.discard_lane(old_key) {
+                queue.compact_ready();
+            }
+        }
+        let generation = self.next_generation;
+        self.next_generation = generation.wrapping_add(1).max(1);
+        self.sessions.insert(base, (session.clone(), generation));
+        (base.0, base.1, generation)
+    }
+
+    fn complete(&mut self, result: Result<(tokio::task::Id, ()), tokio::task::JoinError>) {
+        let id = match result {
+            Ok((id, ())) => id,
+            Err(err) => {
+                warn!("event handler failed to join: {err}");
+                err.id()
             }
         };
-        if let Some(diagnostics) = diagnostics {
-            diagnostics.record_task_size(std::mem::size_of_val(&task));
+        let Some(key) = self.task_keys.remove(&id) else {
+            return; // Unordered handler.
+        };
+        let queue = self.queue(key.1);
+        queue.complete(key);
+        // A retired head cannot remove a replacement with the same peer ID.
+        if !queue.contains(key)
+            && self
+                .sessions
+                .get(&(key.0, key.1))
+                .is_some_and(|(_, generation)| *generation == key.2)
+        {
+            self.sessions.remove(&(key.0, key.1));
         }
-        task
-    });
+    }
+
+    fn prune(&mut self, transport: &TransportHandle) {
+        let mut changed = false;
+        self.sessions.retain(|base, (session, generation)| {
+            let key = (base.0, base.1, *generation);
+            if !transport.is_current_session(session) {
+                changed |= self.ordered.discard_lane(key);
+                changed |= self.critical.discard_lane(key);
+            }
+            self.ordered.contains(key) || self.critical.contains(key)
+        });
+        if changed {
+            // Compact once per pass to bound stale keys while workers are blocked.
+            self.ordered.compact_ready();
+            self.critical.compact_ready();
+        }
+    }
+
+    fn discard_session(&mut self, session: &PeerSession) {
+        for queue in [&mut self.ordered, &mut self.critical] {
+            queue.discard_matching(|event| {
+                matches!(&event.event, ServerEvent::Message { session: queued, .. }
+                    if queued.same_connection(session))
+            });
+        }
+        self.sessions
+            .retain(|_, (queued, _)| !queued.same_connection(session));
+    }
+
+    fn spawn_ready<Fut>(&mut self, mut task: impl FnMut(OrderedEvent, OwnedSemaphorePermit) -> Fut)
+    where
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        for (queue, workers) in [
+            (&mut self.ordered, &self.workers),
+            (&mut self.critical, &self.critical_workers),
+        ] {
+            if !queue.ready.is_empty() {
+                spawn_ready_ordered_with(
+                    queue,
+                    &mut self.handlers,
+                    &mut self.task_keys,
+                    workers.clone(),
+                    &mut task,
+                );
+            }
+        }
+    }
 }
 
 // Waiting lane followers stay as event data; only runnable heads become tasks.
@@ -2247,7 +2148,7 @@ fn spawn_ready_ordered_with<E, F, Fut>(
     F: FnMut(E, OwnedSemaphorePermit) -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    while queue.pending() > 0 {
+    while !queue.ready.is_empty() {
         let Ok(permit) = workers.clone().try_acquire_owned() else {
             break;
         };
@@ -2261,28 +2162,8 @@ fn spawn_ready_ordered_with<E, F, Fut>(
 }
 
 fn is_high_frequency_inline_event(event: &ServerEvent) -> bool {
-    matches!(
-        event,
-        ServerEvent::Message {
-            channel: channels::PLAYER_AVATAR_HIGH
-                | channels::PLAYER_AVATAR_HIGH_ADDITIONAL
-                | channels::PLAYER_AVATAR_VERY_LOW
-                | channels::PLAYER_AVATAR_VERY_LOW_ADDITIONAL
-                | channels::PLAYER_AVATAR_LOW
-                | channels::PLAYER_AVATAR_LOW_ADDITIONAL
-                | channels::PLAYER_AVATAR_MEDIUM
-                | channels::PLAYER_AVATAR_MEDIUM_ADDITIONAL
-                | channels::PLAYER_AVATAR_VERY_LOW_LARGE
-                | channels::PLAYER_AVATAR_VERY_LOW_ADDITIONAL_LARGE
-                | channels::PLAYER_AVATAR_LOW_LARGE
-                | channels::PLAYER_AVATAR_LOW_ADDITIONAL_LARGE
-                | channels::PLAYER_AVATAR_MEDIUM_LARGE
-                | channels::PLAYER_AVATAR_MEDIUM_ADDITIONAL_LARGE
-                | channels::PLAYER_AVATAR_HIGH_LARGE
-                | channels::PLAYER_AVATAR_HIGH_ADDITIONAL_LARGE,
-            ..
-        }
-    )
+    matches!(event, ServerEvent::Message { channel, .. }
+        if channels::PLAYER_AVATAR_QUALITY_CHANNELS.contains(channel))
 }
 
 async fn handle_event(state: &ServerState, event: ServerEvent) -> Result<()> {
@@ -6951,46 +6832,52 @@ mod tests {
 
     #[tokio::test]
     async fn reliable_ordered_handler_panic_releases_its_lane() {
-        let mut queue = OrderedHandlerQueue::<u8>::default();
-        let lane = (17, 3, 1);
-        queue.enqueue(lane, 1);
-        queue.enqueue(lane, 2);
-        let workers = Arc::new(Semaphore::new(1));
-        let mut handlers = tokio::task::JoinSet::new();
-        let mut keys = HashMap::new();
-        let handle = |event, permit| async move {
-            let _permit = permit;
-            assert_ne!(event, 1, "deliberately failing first handler");
-        };
-        spawn_ready_ordered_with(
-            &mut queue,
-            &mut handlers,
-            &mut keys,
-            workers.clone(),
-            handle,
-        );
-        let error = tokio::time::timeout(Duration::from_secs(2), handlers.join_next_with_id())
+        for channel in [channels::REGISTRY_CONTROL, channels::AUTH_IDENTITY] {
+            let mut dispatcher = OrderedDispatcher::new(1);
+            let lane = (17, channel, 1);
+            for message in ["panic", "follower"] {
+                dispatcher
+                    .queue(channel)
+                    .enqueue(lane, ServerEvent::NetworkError(message.into()).into());
+            }
+            let handle = |envelope: OrderedEvent, permit| async move {
+                let _permit = permit;
+                if matches!(envelope.event, ServerEvent::NetworkError(message) if message == "panic")
+                {
+                    panic!("deliberately failing first handler");
+                }
+            };
+            dispatcher.spawn_ready(handle);
+            assert_eq!(dispatcher.handlers.len(), 1);
+            let error = tokio::time::timeout(
+                Duration::from_secs(2),
+                dispatcher.handlers.join_next_with_id(),
+            )
             .await
             .unwrap()
             .unwrap()
             .unwrap_err();
-        assert!(error.is_panic());
-        queue.complete(keys.remove(&error.id()).unwrap());
-        spawn_ready_ordered_with(
-            &mut queue,
-            &mut handlers,
-            &mut keys,
-            workers.clone(),
-            handle,
-        );
-        let (id, ()) = tokio::time::timeout(Duration::from_secs(2), handlers.join_next_with_id())
+            assert!(error.is_panic());
+            dispatcher.complete(Err(error));
+            dispatcher.spawn_ready(handle);
+            let completed = tokio::time::timeout(
+                Duration::from_secs(2),
+                dispatcher.handlers.join_next_with_id(),
+            )
             .await
             .unwrap()
-            .unwrap()
             .unwrap();
-        queue.complete(keys.remove(&id).unwrap());
-        assert!(queue.lanes.is_empty());
-        assert_eq!(workers.available_permits(), 1);
+            assert!(completed.is_ok());
+            dispatcher.complete(completed);
+            assert!(dispatcher.is_empty());
+            assert!(dispatcher.queue(channel).lanes.is_empty());
+            assert!(dispatcher.task_keys.is_empty());
+            assert_eq!(dispatcher.workers.available_permits(), 1);
+            assert_eq!(
+                dispatcher.critical_workers.available_permits(),
+                CRITICAL_WORKERS
+            );
+        }
     }
 
     #[test]
@@ -7014,15 +6901,19 @@ mod tests {
 
     #[tokio::test]
     async fn global_ordered_backpressure_keeps_regular_event_admission_open() {
-        let mut queue = OrderedHandlerQueue::<u8>::default();
+        let mut dispatcher = OrderedDispatcher::new(1);
         for peer in 0..(MAX_PENDING_ORDERED_EVENTS / MAX_PENDING_ORDERED_PER_LANE) {
             for _ in 0..MAX_PENDING_ORDERED_PER_LANE {
-                queue.enqueue((peer as PeerId, 3, 1), 1);
+                dispatcher.ordered.enqueue(
+                    (peer as PeerId, 3, 1),
+                    ServerEvent::NetworkError(String::new()).into(),
+                );
             }
         }
-        let (control_tx, mut control) = mpsc::channel(1);
-        let (ordered_tx, mut ordered) = mpsc::channel(1);
-        let (_critical_tx, mut critical) = mpsc::channel(1);
+        let (control_tx, control) = mpsc::channel(1);
+        let (ordered_tx, ordered) = mpsc::channel(1);
+        let (_critical_tx, critical) = mpsc::channel(1);
+        let mut ingress = IngressChannels::new(control, ordered, critical);
         ordered_tx
             .send(ServerEvent::NetworkError("ordered waiting".into()).into())
             .await
@@ -7031,41 +6922,21 @@ mod tests {
             .send(ServerEvent::NetworkError("lifecycle admitted".into()))
             .await
             .unwrap();
-        let event = tokio::time::timeout(
-            Duration::from_secs(1),
-            receive_control_event(
-                &mut control,
-                &mut ordered,
-                &mut critical,
-                &mut [true, true, true],
-                queue.pending() < MAX_PENDING_ORDERED_EVENTS,
-                true,
-                true,
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let event =
+            tokio::time::timeout(Duration::from_secs(1), ingress.recv(dispatcher.capacity()))
+                .await
+                .unwrap()
+                .unwrap();
         assert!(
             matches!(event.event, ServerEvent::NetworkError(value) if value == "lifecycle admitted")
         );
-        assert_eq!(ordered.len(), 1); // Already admitted ordered data is retained, not dropped.
-        queue.start_next().unwrap();
-        let event = tokio::time::timeout(
-            Duration::from_secs(1),
-            receive_control_event(
-                &mut control,
-                &mut ordered,
-                &mut critical,
-                &mut [true, true, true],
-                queue.pending() < MAX_PENDING_ORDERED_EVENTS,
-                true,
-                true,
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        assert_eq!(ingress.ordered.len(), 1); // Already admitted ordered data is retained, not dropped.
+        dispatcher.ordered.start_next().unwrap();
+        let event =
+            tokio::time::timeout(Duration::from_secs(1), ingress.recv(dispatcher.capacity()))
+                .await
+                .unwrap()
+                .unwrap();
         assert!(
             matches!(event.event, ServerEvent::NetworkError(value) if value == "ordered waiting")
         );
@@ -7073,9 +6944,10 @@ mod tests {
 
     #[tokio::test]
     async fn critical_ordered_ingress_survives_full_ordinary_queues_and_workers() {
-        let (control_tx, mut control) = mpsc::channel(1);
-        let (ordered_tx, mut ordered) = mpsc::channel(1);
-        let (critical_tx, mut critical) = mpsc::channel(1);
+        let (control_tx, control) = mpsc::channel(1);
+        let (ordered_tx, ordered) = mpsc::channel(1);
+        let (critical_tx, critical) = mpsc::channel(1);
+        let mut ingress = IngressChannels::new(control, ordered, critical);
         control_tx
             .send(ServerEvent::NetworkError("ordinary control".into()))
             .await
@@ -7090,30 +6962,25 @@ mod tests {
             .unwrap();
         let event = tokio::time::timeout(
             Duration::from_secs(1),
-            receive_control_event(
-                &mut control,
-                &mut ordered,
-                &mut critical,
-                &mut [true, true, true],
-                false,
-                true,
-                false,
-            ),
+            ingress.recv(IngressAvailability {
+                critical: true,
+                ..IngressAvailability::default()
+            }),
         )
         .await
         .unwrap()
         .unwrap();
         assert!(matches!(event.event, ServerEvent::NetworkError(value) if value == "identity"));
-        assert_eq!(control.len(), 1);
-        assert_eq!(ordered.len(), 1);
+        assert_eq!(ingress.regular.len(), 1);
+        assert_eq!(ingress.ordered.len(), 1);
     }
 
     #[tokio::test]
     async fn closing_one_ingress_preserves_the_other_buffered_events() {
-        let (control_tx, mut control) = mpsc::channel(1);
-        let (ordered_tx, mut ordered) = mpsc::channel(1);
-        let (critical_tx, mut critical) = mpsc::channel(1);
-        let mut open = [true, true, true];
+        let (control_tx, control) = mpsc::channel(1);
+        let (ordered_tx, ordered) = mpsc::channel(1);
+        let (critical_tx, critical) = mpsc::channel(1);
+        let mut ingress = IngressChannels::new(control, ordered, critical);
         drop(critical_tx);
         ordered_tx
             .send(ServerEvent::NetworkError("retained ordered".into()).into())
@@ -7122,31 +6989,18 @@ mod tests {
         drop(control_tx);
         assert!(tokio::time::timeout(
             Duration::from_millis(20),
-            receive_control_event(
-                &mut control,
-                &mut ordered,
-                &mut critical,
-                &mut open,
-                false,
-                true,
-                true,
-            )
+            ingress.recv(IngressAvailability {
+                ordered: false,
+                ..IngressAvailability::ALL
+            })
         )
         .await
         .is_err());
-        assert!(!open[0]);
-        assert_eq!(ordered.len(), 1);
+        assert!(!ingress.open.regular);
+        assert_eq!(ingress.ordered.len(), 1);
         let event = tokio::time::timeout(
             Duration::from_secs(1),
-            receive_control_event(
-                &mut control,
-                &mut ordered,
-                &mut critical,
-                &mut open,
-                true,
-                true,
-                true,
-            ),
+            ingress.recv(IngressAvailability::ALL),
         )
         .await
         .unwrap()
@@ -7157,20 +7011,12 @@ mod tests {
         drop(ordered_tx);
         assert!(tokio::time::timeout(
             Duration::from_secs(1),
-            receive_control_event(
-                &mut control,
-                &mut ordered,
-                &mut critical,
-                &mut open,
-                true,
-                true,
-                true,
-            )
+            ingress.recv(IngressAvailability::ALL)
         )
         .await
         .unwrap()
         .is_none());
-        assert_eq!(open, [false, false, false]);
+        assert_eq!(ingress.open, IngressAvailability::default());
     }
 
     #[tokio::test(start_paused = true)]
