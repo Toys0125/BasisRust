@@ -5,6 +5,7 @@ use crate::shutdown::Shutdown;
 use crate::simulation::{cadence_seed, jittered_duration, worker_phase_offset, SpawnLayout};
 use crate::transport::parse_packet;
 use crate::wire::ready_message;
+use basis_protocol::avatar::{read_position, WRITE_POSITION};
 use basis_protocol::channels;
 use basis_transport::PacketProperty;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -257,20 +258,24 @@ fn fixed_spawn_layout_places_exact_groups_in_distance_bands() {
 }
 
 #[test]
-fn initial_ready_pose_uses_spawn_base() {
-    let ready = ready_message(&Config::default(), [1000.0, 2.0, -3.0]).unwrap();
+fn ready_and_unity_poses_use_spawn_base_and_movement_only_offsets_height() {
+    let base = [1000.0, 2.0, -3.0];
+    let ready = ready_message(&Config::default(), base).unwrap();
     let payload = &ready.local_avatar_sync_message.array;
-    let decode_axis = |bytes: &[u8]| {
-        let raw = (bytes[0] as i32) | ((bytes[1] as i32) << 8) | ((bytes[2] as i32) << 16);
-        ((raw << 8) >> 8) as f32 * 0.001
-    };
-    let x = decode_axis(&payload[0..3]);
-    let y = decode_axis(&payload[3..6]);
-    let z = decode_axis(&payload[6..9]);
+    let mut pose = PoseState::new_at(base);
+    assert_eq!(&pose.unity.current_payload, payload);
+    for (actual, expected) in read_position(payload).unwrap().into_iter().zip(base) {
+        assert!((actual - expected).abs() < 0.0005);
+    }
 
-    assert!((999.75..=1000.25).contains(&x));
-    assert!((1.75..=2.25).contains(&y));
-    assert!((-3.25..=-2.75).contains(&z));
+    let moved = pose.high_quality_payload(std::f32::consts::FRAC_PI_2);
+    // Signed 24-bit millimetres for (1000, 2.015, -3).
+    assert_eq!(
+        &moved[..WRITE_POSITION],
+        &[0x40, 0x42, 0x0f, 0xdf, 7, 0, 0x48, 0xf4, 0xff]
+    );
+    assert_eq!(&moved[WRITE_POSITION..], &payload[WRITE_POSITION..]);
+    assert_eq!(pose.position(), base);
 }
 
 #[test]

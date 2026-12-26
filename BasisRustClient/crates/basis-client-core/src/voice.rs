@@ -6,6 +6,7 @@ use crate::simulation::{cadence_next, cadence_seed, jittered_duration, CadenceOp
 use anyhow::{anyhow, Context, Result};
 use basis_protocol::channels;
 use basis_protocol::io::NetWriter;
+use basis_protocol::messages::VoiceReceiversMessage;
 use rand::Rng;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -514,22 +515,16 @@ pub(crate) fn choose_next_speaker(
     Some(candidates[rand::thread_rng().gen_range(0..candidates.len())])
 }
 
-pub(crate) fn serialize_voice_recipients_small(recipients: &[u16]) -> Vec<u8> {
-    let mut writer = NetWriter::with_capacity(1 + recipients.len() * 2);
-    writer.put_u8(recipients.len().min(u8::MAX as usize) as u8);
-    for recipient in recipients.iter().take(u8::MAX as usize) {
-        writer.put_u16(*recipient);
-    }
-    writer.into_vec()
-}
-
-pub(crate) fn serialize_voice_recipients_large(recipients: &[u16]) -> Vec<u8> {
-    let mut writer = NetWriter::with_capacity(2 + recipients.len() * 2);
-    writer.put_u16(recipients.len().min(u16::MAX as usize) as u16);
-    for recipient in recipients.iter().take(u16::MAX as usize) {
-        writer.put_u16(*recipient);
-    }
-    writer.into_vec()
+pub(crate) fn serialize_voice_exclusions(exclusions: &[u16]) -> Result<(u8, Vec<u8>)> {
+    let large = exclusions.len() > u8::MAX as usize;
+    let channel = if large {
+        channels::AUDIO_RECIPIENTS_INVERTED_LARGE
+    } else {
+        channels::AUDIO_RECIPIENTS_INVERTED
+    };
+    let mut writer = NetWriter::with_capacity(1 + usize::from(large) + exclusions.len() * 2);
+    VoiceReceiversMessage::serialize_borrowed(&mut writer, exclusions, large)?;
+    Ok((channel, writer.into_vec()))
 }
 
 pub(crate) fn serialize_audio_segment(sequence: u8, opus_packet: &[u8]) -> Vec<u8> {
@@ -827,15 +822,6 @@ pub(crate) async fn publish_voice_recipient_exclusions(
     client: &BasisClient,
     exclusions: &[u16],
 ) -> Result<()> {
-    if exclusions.len() <= u8::MAX as usize {
-        let payload = serialize_voice_recipients_small(exclusions);
-        client
-            .send_reliable_ordered(channels::AUDIO_RECIPIENTS_INVERTED, &payload)
-            .await
-    } else {
-        let payload = serialize_voice_recipients_large(exclusions);
-        client
-            .send_reliable_ordered(channels::AUDIO_RECIPIENTS_INVERTED_LARGE, &payload)
-            .await
-    }
+    let (channel, payload) = serialize_voice_exclusions(exclusions)?;
+    client.send_reliable_ordered(channel, &payload).await
 }

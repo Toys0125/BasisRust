@@ -1,36 +1,24 @@
 use crate::wire::append_synthetic_additional_avatar_data;
 use anyhow::Result;
-use basis_protocol::avatar::{compress_scale, write_neutral_rotation_region, BitQuality};
+use basis_protocol::avatar::{
+    compress_scale, write_neutral_rotation_region, write_position, BitQuality, WRITE_POSITION,
+};
 use basis_protocol::avatar_delta::build_delta_into;
 use basis_protocol::channels;
-use basis_protocol::io::NetReader as ProtocolNetReader;
-use basis_protocol::messages::{
-    BasisDeserialize, ClientMetaDataMessage as ProtocolClientMetaDataMessage,
-};
+use basis_protocol::io::NetReader;
+use basis_protocol::messages::{BasisDeserialize, ServerMetaDataMessage};
 use basis_transport::PacketProperty;
 use rand::Rng;
 use std::time::SystemTime;
 
 pub(crate) fn parse_server_avatar_metadata(payload: &[u8]) -> Result<ServerAvatarMetadata> {
-    let mut reader = ProtocolNetReader::new(payload);
-    let _client_meta = ProtocolClientMetaDataMessage::deserialize(&mut reader)?;
-    let sync_interval_ms = reader.get_i32()?.max(1) as u32;
-    let base_multiplier = reader.get_i32()?.max(1) as f32;
-    let increase_rate = reader.get_f32()?;
-    let slowest_send_rate_secs = reader.get_f32()?;
-    let _peer_limit = reader.get_i32()?;
-    let _permission_bitset = reader.get_bytes_with_length()?;
-    let extra_permission_count = reader.get_u16()? as usize;
-    if extra_permission_count > 0 {
-        let _permission_extras = reader.get_bytes_with_length()?;
-    }
-    let uplink_delta_enabled = reader.get_u8()? != 0;
+    let metadata = ServerMetaDataMessage::deserialize(&mut NetReader::new(payload))?;
     Ok(ServerAvatarMetadata {
-        sync_interval_ms,
-        base_multiplier,
-        increase_rate,
-        slowest_send_rate_secs,
-        uplink_delta_enabled,
+        sync_interval_ms: metadata.sync_interval.max(1) as u32,
+        base_multiplier: metadata.base_multiplier.max(1) as f32,
+        increase_rate: metadata.increase_rate,
+        slowest_send_rate_secs: metadata.slowest_send_rate,
+        uplink_delta_enabled: metadata.uplink_delta_enabled,
     })
 }
 
@@ -161,9 +149,7 @@ impl PoseState {
         initialize_static_synthetic_payload(&mut datagram[3..]);
         let mut unity_payload = vec![0; BitQuality::High.payload_len()];
         initialize_static_synthetic_payload(&mut unity_payload);
-        unity_payload[0..3].copy_from_slice(&encode_axis_mm(base[0]));
-        unity_payload[3..6].copy_from_slice(&encode_axis_mm(base[1]));
-        unity_payload[6..9].copy_from_slice(&encode_axis_mm(base[2]));
+        write_position(&mut unity_payload, base).expect("High pose has a position prefix");
         Self {
             base,
             datagram,
@@ -193,10 +179,10 @@ impl PoseState {
         if allow_position_drift {
             self.drift();
         }
-        let payload = &mut self.datagram[3..];
-        payload[0..3].copy_from_slice(&encode_axis_mm(self.base[0]));
-        payload[3..6].copy_from_slice(&encode_axis_mm(self.base[1] + elapsed_secs.sin() * 0.015));
-        payload[6..9].copy_from_slice(&encode_axis_mm(self.base[2]));
+        let mut position = self.base;
+        position[1] += elapsed_secs.sin() * 0.015;
+        write_position(&mut self.datagram[3..], position)
+            .expect("movement datagram has a position prefix");
     }
 
     pub(crate) fn high_quality_payload(&mut self, elapsed_secs: f32) -> Vec<u8> {
@@ -288,7 +274,7 @@ impl PoseState {
         // Bone channel packing follows BasisBoneRotationCompression's 12-bit High layout.
         let angles = unity_synthetic_angles(elapsed_secs, pose_amplitude_radians);
         let yaw = angles[0];
-        let tail = 9 + BitQuality::High.rotation_len();
+        let tail = WRITE_POSITION + BitQuality::High.rotation_len();
         let encoded_yaw =
             smallest_three_quaternion([0.0, (yaw * 0.5).sin(), 0.0, (yaw * 0.5).cos()]);
         self.unity.current_payload[tail + 2..tail + 9].copy_from_slice(&encoded_yaw);
@@ -309,7 +295,7 @@ impl PoseState {
             let packed = encode_high_three_dof_quaternion(quaternion);
             write_packed_bits_lsb(
                 &mut self.unity.current_payload,
-                9 * 8 + slot * 38,
+                WRITE_POSITION * 8 + slot * 38,
                 packed,
                 38,
             );
@@ -411,7 +397,7 @@ pub(crate) fn initialize_static_synthetic_payload(payload: &mut [u8]) {
     write_neutral_rotation_region(payload, BitQuality::High)
         .expect("high-quality synthetic pose has the protocol-defined payload size");
 
-    let tail = 9 + BitQuality::High.rotation_len();
+    let tail = WRITE_POSITION + BitQuality::High.rotation_len();
     payload[tail..tail + 2].copy_from_slice(&compress_scale(1.0).to_le_bytes());
     let identity = smallest_three_quaternion([0.0, 0.0, 0.0, 1.0]);
     payload[tail + 2..tail + 9].copy_from_slice(&identity);
@@ -464,21 +450,6 @@ pub(crate) fn smallest_three_quaternion(q: [f32; 4]) -> [u8; 7] {
         offset += 2;
     }
     out
-}
-
-pub(crate) fn encode_axis_mm(meters: f32) -> [u8; 3] {
-    const LIMIT: i32 = (1 << 23) - 1;
-    let mm_f = meters * 1000.0;
-    let mm = if mm_f.is_nan() {
-        0
-    } else if mm_f >= LIMIT as f32 {
-        LIMIT
-    } else if mm_f <= -(LIMIT as f32) {
-        -LIMIT
-    } else {
-        mm_f.round() as i32
-    };
-    [mm as u8, (mm >> 8) as u8, (mm >> 16) as u8]
 }
 
 #[cfg(test)]

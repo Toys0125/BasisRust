@@ -438,15 +438,14 @@ impl AvatarObserver {
         now: std::time::Instant,
         tracking: bool,
     ) -> bool {
-        let (quality_index, quality) = if (channels::PLAYER_AVATAR_VERY_LOW
+        let quality_index = if (channels::PLAYER_AVATAR_VERY_LOW
             ..=channels::PLAYER_AVATAR_HIGH_ADDITIONAL)
             .contains(&channel)
             || (channels::PLAYER_AVATAR_VERY_LOW_LARGE
                 ..=channels::PLAYER_AVATAR_HIGH_ADDITIONAL_LARGE)
                 .contains(&channel)
         {
-            let quality_index = channels::quality_from_channel(channel);
-            (quality_index, observer_quality(quality_index))
+            channels::quality_from_channel(channel)
         } else if channel == channels::DELTA_AVATAR {
             if tracking {
                 self.decoded_delta_items = self.decoded_delta_items.saturating_add(1);
@@ -458,7 +457,7 @@ impl AvatarObserver {
             }
             return true;
         };
-        let Some(quality) = quality else {
+        let Some(quality) = BitQuality::from_index(quality_index) else {
             return false;
         };
         let id_len: usize = if channels::is_large_player_id_channel(channel) {
@@ -518,7 +517,7 @@ impl AvatarObserver {
         }
         let header = payload[0];
         let quality_index = header & channels::DELTA_HEADER_QUALITY_MASK;
-        let Some(quality) = observer_quality(quality_index) else {
+        let Some(quality) = BitQuality::from_index(quality_index) else {
             return false;
         };
         let id_len = if header & channels::DELTA_HEADER_LARGE_ID != 0 {
@@ -768,16 +767,6 @@ fn distance_squared(position: [f32; 3], observer_position: [f32; 3]) -> f32 {
     (0..3)
         .map(|axis| (position[axis] - observer_position[axis]).powi(2))
         .sum()
-}
-
-pub(crate) fn observer_quality(index: u8) -> Option<BitQuality> {
-    match index {
-        0 => Some(BitQuality::VeryLow),
-        1 => Some(BitQuality::Low),
-        2 => Some(BitQuality::Medium),
-        3 => Some(BitQuality::High),
-        _ => None,
-    }
 }
 
 pub(crate) fn sorted_gap_percentile(sorted_gaps_micros: &[u64], percentile: f64) -> u64 {

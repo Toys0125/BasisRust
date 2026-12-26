@@ -3,7 +3,10 @@ use crate::{
     client::BasisClient, population::ManagedClients, shutdown::Shutdown, simulation::cadence_seed,
 };
 use anyhow::Result;
-use basis_protocol::{channels, storage::StorageOp, NetReader, NetWriter};
+use basis_protocol::channels;
+use basis_protocol::storage::{
+    read_reply_borrowed, write_request_borrowed, StorageOp, StorageReply, StorageStatus,
+};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -62,7 +65,7 @@ struct Metrics {
     gets_sent: u64,
     gets_ok: u64,
     verified: u64,
-    statuses: [u64; 11],
+    statuses: [u64; StorageStatus::NotAllowed as usize + 1],
     corrupt: u64,
     malformed: u64,
     send_errors: u64,
@@ -130,45 +133,16 @@ fn value(index: usize, generation: i64, sequence: u64) -> Vec<u8> {
     bytes
 }
 fn request(op: StorageOp, id: u16, bytes: &[u8]) -> Vec<u8> {
-    let mut writer = NetWriter::with_capacity(bytes.len() + 32);
-    writer.put_u8(op as u8);
-    writer.put_u16(id);
-    writer.put_bytes_with_length(b"load-test").unwrap();
-    writer.put_bytes_with_length(b"state").unwrap();
-    if op == StorageOp::Set {
-        writer.put_bytes_with_length(bytes).unwrap();
-    }
-    writer.into_vec()
+    write_request_borrowed(op, id, "load-test", "state", bytes)
+        .expect("storage workload uses nonzero IDs, fixed names and bounded values")
 }
-struct Reply<'a> {
-    op: StorageOp,
-    id: u16,
-    status: usize,
-    value: &'a [u8],
-}
-fn reply(payload: &[u8]) -> Option<Reply<'_>> {
-    let mut reader = NetReader::new(payload);
-    let op = StorageOp::try_from(reader.get_u8().ok()?).ok()?;
-    if !matches!(op, StorageOp::Set | StorageOp::Get) {
-        return None;
+
+fn reply(payload: &[u8]) -> Option<StorageReply<&[u8]>> {
+    // Reject unrelated operations before the decoder can allocate a Keys list.
+    match StorageOp::try_from(*payload.first()?).ok()? {
+        StorageOp::Set | StorageOp::Get => read_reply_borrowed(payload),
+        _ => None,
     }
-    let id = reader.get_u16().ok()?;
-    let status = reader.get_u8().ok()? as usize;
-    if id == 0 || status > 10 || reader.get_i32().ok()? < 0 || reader.get_i32().ok()? < 0 {
-        return None;
-    }
-    let value = if status == 0 && op == StorageOp::Get {
-        let size = reader.get_u16().ok()? as usize;
-        reader.get_bytes(size).ok()?
-    } else {
-        &[]
-    };
-    (reader.remaining() == 0).then_some(Reply {
-        op,
-        id,
-        status,
-        value,
-    })
 }
 
 impl PersistenceSession {
@@ -274,7 +248,7 @@ impl PersistenceSession {
             }
             let mut pending = connection.pending.take().unwrap();
             if pending.measured {
-                metrics.statuses[parsed.status] += 1;
+                metrics.statuses[parsed.status as usize] += 1;
                 if parsed.op == StorageOp::Set {
                     metrics
                         .set_latency
@@ -284,10 +258,10 @@ impl PersistenceSession {
                         .get_latency
                         .record(now.duration_since(pending.phase));
                 }
-            } else if parsed.status != 0 {
+            } else if parsed.status != StorageStatus::Ok {
                 metrics.warmup_failures += 1;
             }
-            if parsed.status != 0 {
+            if parsed.status != StorageStatus::Ok {
                 return;
             }
             if parsed.op == StorageOp::Set {
@@ -551,7 +525,8 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use basis_protocol::storage::{read_request, write_reply, StorageReply, StorageStatus};
+    use basis_protocol::storage::{read_request, write_reply};
+
     #[test]
     fn storage_payload_is_exact_size_varies_and_uses_real_protocol() {
         let bytes = value(7, 99, 1);
@@ -562,6 +537,11 @@ mod tests {
         assert_eq!(parsed.value, bytes);
         assert_eq!(parsed.id, 12);
         assert_eq!(parsed.scope, "load-test");
+        assert_eq!(parsed.key, "state");
+        assert_eq!(
+            request(StorageOp::Get, 0x1234, &[]),
+            b"\0\x34\x12\x09\0load-test\x05\0state"
+        );
         let mut reply_bytes = write_reply(&StorageReply {
             op: StorageOp::Get,
             id: 13,
@@ -572,10 +552,47 @@ mod tests {
             keys: vec![],
         })
         .unwrap();
-        assert_eq!(reply(&reply_bytes).unwrap().value, bytes);
+        let data = reply(&reply_bytes).unwrap().value;
+        assert_eq!(data, bytes);
+        assert!(std::ptr::eq(
+            data,
+            &reply_bytes[reply_bytes.len() - VALUE_BYTES..]
+        ));
         reply_bytes.pop();
         assert!(reply(&reply_bytes).is_none());
     }
+
+    #[test]
+    fn workload_accepts_only_get_and_set_replies_including_errors() {
+        for op in [
+            StorageOp::Get,
+            StorageOp::Set,
+            StorageOp::Delete,
+            StorageOp::Keys,
+            StorageOp::Usage,
+            StorageOp::Clear,
+        ] {
+            for status in [StorageStatus::Ok, StorageStatus::NotAllowed] {
+                let payload = write_reply(&StorageReply {
+                    op,
+                    id: 1,
+                    status,
+                    used: 0,
+                    limit: 0,
+                    value: vec![],
+                    keys: vec!["state".into()],
+                })
+                .unwrap();
+                let parsed = reply(&payload);
+                if matches!(op, StorageOp::Get | StorageOp::Set) {
+                    assert_eq!(parsed.unwrap().status, status);
+                } else {
+                    assert!(parsed.is_none());
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn replies_are_correlated_and_readbacks_are_verified_before_success() {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
