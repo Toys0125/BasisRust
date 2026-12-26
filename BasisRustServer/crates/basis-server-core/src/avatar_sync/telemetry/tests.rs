@@ -1,10 +1,8 @@
 use super::*;
-#[cfg(target_os = "linux")]
 use crate::avatar_sync::{flush_receiver_groups_parallel, OutboundAvatarBatch, OutboundAvatarSend};
 use crate::avatar_sync::{tests::receiver_build_test_config, AvatarSyncConfig};
 use basis_protocol::{avatar::BitQuality, channels};
 use basis_transport::TransportHandle;
-#[cfg(target_os = "linux")]
 use bytes::Bytes;
 
 #[test]
@@ -85,7 +83,6 @@ fn late_observer_does_not_shift_the_server_capture() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn partial_flush_counts_accepted_prefix_and_only_successful_observers() {
     let (transport, mut events) = TransportHandle::bind("127.0.0.1:0".parse().unwrap())
@@ -122,7 +119,7 @@ async fn partial_flush_counts_accepted_prefix_and_only_successful_observers() {
         assert!(flush_receiver_groups_parallel(sender.clone(), groups, &system, 1, true).is_err());
         assert_eq!(
             system.counters.sendmmsg_datagrams.load(Ordering::Relaxed),
-            1
+            u64::from(cfg!(target_os = "linux"))
         );
         let counts = diagnostics.state.lock().pair_counts[&7];
         assert_eq!(counts.built_full, 1);

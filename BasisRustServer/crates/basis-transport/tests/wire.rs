@@ -1,8 +1,8 @@
 //! Exercise the same public, borrowed packet API available to the client.
 use basis_transport::{
     framing::{
-        iter_compact_merged, iter_merged, CompactEntry, COMPACT_LONG_LENGTH_FLAG,
-        COMPACT_RAW_PACKET_FLAG,
+        iter_compact_merged, iter_merged, next_compact_entry, next_merged_entry, CompactEntry,
+        COMPACT_LONG_LENGTH_FLAG, COMPACT_RAW_PACKET_FLAG,
     },
     wire::{
         build_ack_packet, build_ping_packet, build_pong_packet, build_reliable_sequenced_ack,
@@ -177,4 +177,34 @@ fn compact_entries_borrow_short_long_empty_and_raw_payloads() {
         malformed.extend_from_slice(suffix);
         assert!(iter_compact_merged(&malformed).is_none());
     }
+}
+
+#[test]
+fn streaming_readers_deliver_the_valid_prefix_and_leave_a_truncated_tail_untouched() {
+    let packet = [
+        PacketProperty::Merged as u8,
+        3,
+        0,
+        PacketProperty::Ping as u8,
+        5,
+        0,
+        4,
+        0,
+        9,
+    ];
+    assert!(iter_merged(&packet).is_none());
+    let mut entries = &packet[1..];
+    assert_eq!(next_merged_entry(&mut entries), Some(&packet[3..6]));
+    assert_eq!(next_merged_entry(&mut entries), None);
+    assert_eq!(entries, &packet[6..]);
+
+    let packet = [PacketProperty::CompactMerged as u8, 5, 2, 8, 9, 6, 3, 1];
+    assert!(iter_compact_merged(&packet).is_none());
+    let mut entries = &packet[1..];
+    assert_eq!(
+        next_compact_entry(&mut entries),
+        Some(CompactEntry::Unreliable(5, &[8, 9]))
+    );
+    assert_eq!(next_compact_entry(&mut entries), None);
+    assert_eq!(entries, &packet[5..]);
 }

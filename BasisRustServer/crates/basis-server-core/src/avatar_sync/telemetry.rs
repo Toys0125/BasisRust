@@ -89,7 +89,6 @@ impl AvatarSyncCounters {
         update_max_atomic(&self.max_tick_micros, tick_micros);
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn record_sendmmsg_datagrams(&self, count: usize) {
         self.sendmmsg_datagrams
             .fetch_add(count as u64, Ordering::Relaxed);

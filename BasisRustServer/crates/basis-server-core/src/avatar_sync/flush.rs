@@ -47,7 +47,7 @@ pub(super) fn flush_receiver_groups_parallel<'a>(
     receiver_groups: Vec<ReceiverGroup<'a>>,
     system: &AvatarSyncSystem,
     flush_lanes: usize,
-    #[cfg(target_os = "linux")] sendmmsg: bool,
+    sendmmsg: bool,
 ) -> Result<()> {
     let diagnostics = system.diagnostics.as_ref();
     let invalidate = |session: &basis_transport::PeerSession| {
@@ -62,7 +62,6 @@ pub(super) fn flush_receiver_groups_parallel<'a>(
             row.lock().senders.invalidate_delta_baselines();
         }
     };
-    #[cfg(target_os = "linux")]
     if sendmmsg && receiver_groups.len() > 1 {
         let width = if flush_lanes == 0 {
             16
@@ -89,7 +88,9 @@ pub(super) fn flush_receiver_groups_parallel<'a>(
                 },
             );
             if let Some(diagnostics) = diagnostics {
-                system.counters.record_sendmmsg_datagrams(batched);
+                if batched > 0 {
+                    system.counters.record_sendmmsg_datagrams(batched);
+                }
                 if let Some((session, batch)) = observer {
                     if transport.is_current_session(session) {
                         diagnostics.record_batch(batch.receiver, &batch.diagnostic_items, true);

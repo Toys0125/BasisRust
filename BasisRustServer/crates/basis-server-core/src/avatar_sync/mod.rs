@@ -518,7 +518,6 @@ impl AvatarSyncSystem {
             receiver_groups,
             self,
             flush_jobs,
-            #[cfg(target_os = "linux")]
             config.sendmmsg,
         );
         let flush_elapsed = flush_start.elapsed();

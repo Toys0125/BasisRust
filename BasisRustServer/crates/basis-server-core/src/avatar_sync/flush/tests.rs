@@ -113,7 +113,6 @@ async fn failed_flush_invalidates_delta_baselines_without_replaying_the_sent_pre
         vec![(session, batch)],
         &system,
         1,
-        #[cfg(target_os = "linux")]
         false,
     )
     .is_err());

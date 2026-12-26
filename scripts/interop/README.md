@@ -52,9 +52,10 @@ compile `Program.cs`'s newer C# syntax. The first-loss vectors were therefore re
 temporary Mono harness around the verbatim `ReliableChannel.cs` and its existing stubs. This is a
 direct channel test with stub transport, not a live Rust/C# socket session.
 
-The expected values live in
-`crates/basis-transport/src/lib.rs::outgoing_acks_match_golden_vectors_from_the_csharp` and
-`::decoding_matches_what_the_csharp_accepts`. If Basis changes its reliable layer, copy the
+The golden vectors live in
+[the transport ACK tests](../../BasisRustServer/crates/basis-transport/src/tests/ack.rs)
+in `outgoing_acks_match_golden_vectors_from_the_csharp` and
+`decoding_matches_what_the_csharp_accepts`. If Basis changes its reliable layer, copy the
 new `ReliableChannel.cs` over this one, re-run, and update those two tests -- they will tell
 you exactly what moved.
 
