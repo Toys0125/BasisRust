@@ -25,7 +25,7 @@ use bytes::Bytes;
 pub(super) use identity::peer_by_uuid;
 pub(super) use moderation::{is_text_muted, is_voice_muted};
 use parking_lot::{Mutex, RwLock};
-pub(super) use permissions::sync_permission_changes;
+pub(super) use permissions::spawn_permission_updates;
 use policy::Action;
 use settings::Setting;
 use std::{

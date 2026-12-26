@@ -48,7 +48,7 @@ pub(super) async fn verify_identity(
 }
 
 pub(super) async fn chat(state: &ServerState, peer: PeerId, payload: &[u8]) -> Result<()> {
-    if admin_runtime::is_text_muted(state, peer) {
+    if admin::is_text_muted(state, peer) {
         return Ok(());
     }
     if state.config.read().text_chat_locked

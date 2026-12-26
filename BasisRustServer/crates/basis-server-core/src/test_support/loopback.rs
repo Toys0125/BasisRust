@@ -6,7 +6,7 @@ use basis_protocol::{
     channels,
     io::{NetReader, NetWriter},
     messages::{
-        AdminRequestMode, BasisDeserialize, BasisSerialize, BytesMessage,
+        AdminRequest, AdminRequestMode, BasisDeserialize, BasisSerialize, BytesMessage,
         ClientAvatarChangeMessage, ClientMetaDataMessage, LocalAvatarSyncMessage, ReadyMessage,
     },
     version::{LITENETLIB_PROTOCOL_ID, SERVER_VERSION},
@@ -419,4 +419,17 @@ pub(crate) fn unpack(packet: &[u8], frames: &mut Vec<Frame>) {
 
 pub(crate) fn admin_mode(payload: &[u8], mode: AdminRequestMode) -> bool {
     payload.first() == Some(&(mode as u8))
+}
+
+impl Client {
+    pub(crate) async fn admin(
+        &mut self,
+        mode: AdminRequestMode,
+        payload: impl FnOnce(&mut NetWriter),
+    ) {
+        let mut writer = NetWriter::new();
+        AdminRequest { mode }.serialize(&mut writer).unwrap();
+        payload(&mut writer);
+        self.send(channels::ADMIN, writer.as_slice(), true).await;
+    }
 }

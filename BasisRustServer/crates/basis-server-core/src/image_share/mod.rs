@@ -4,7 +4,7 @@ mod governor;
 mod wire;
 
 use super::{
-    channels, peer_has_permission, BasisSerialize, Instant, NetReader, NetWriter, Ordering, PeerId,
+    channels, peer_has_permission, BasisSerialize, Instant, NetReader, NetWriter, PeerId,
     PeerSession, RemoteSceneDataMessage, SceneDataMessage, ServerSceneDataMessage, ServerState,
 };
 use std::time::Duration;
@@ -237,11 +237,8 @@ pub(super) fn spawn_image_replay_loop(state: ServerState) -> tokio::task::JoinHa
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(25));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            if state.shutdown.load(Ordering::Relaxed) {
-                break;
-            }
+        let mut shutdown = state.shutdown_signal();
+        while shutdown.wait_for_timer(interval.tick()).await {
             let batches = state
                 .image_governor
                 .pump(&state.config.read(), Instant::now());

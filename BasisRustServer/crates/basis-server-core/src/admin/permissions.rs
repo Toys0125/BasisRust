@@ -3,11 +3,11 @@ use super::identity::same_permission_identity;
 use super::*;
 use crate::rate_limit::RateLimit;
 use basis_protocol::messages::ServerMetaDataMessage;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(super) const QUERY_LIMIT: RateLimit = RateLimit::new(10.0, 60.0);
 
-pub(crate) async fn sync_permission_changes(state: &ServerState) -> Result<()> {
+async fn sync_permission_changes(state: &ServerState) -> Result<()> {
     let changes = state.permissions.take_changes();
     if changes.is_empty() && state.admin_runtime.permission_retries.lock().is_empty() {
         return Ok(());
@@ -220,4 +220,23 @@ pub(super) async fn send_permissions_snapshot(state: &ServerState, peer_id: Peer
     }
     send_admin_payload_to_peer(state, peer_id, writer.into_vec()).await?;
     Ok(())
+}
+
+pub(crate) fn spawn_permission_updates(state: ServerState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(50));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut shutdown = state.shutdown_signal();
+        while shutdown.wait_for_timer(interval.tick()).await {
+            if let Err(err) = sync_permission_changes(&state).await {
+                warn!("permission update failed: {err:#}");
+            }
+            if let Err(err) = state.permissions.save_if_due() {
+                warn!("permission save failed: {err:#}");
+            }
+        }
+        if let Err(err) = state.permissions.flush_pending_save() {
+            warn!("permission shutdown save failed: {err:#}");
+        }
+    })
 }

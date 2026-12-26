@@ -289,9 +289,6 @@ async fn active_old_control_lease_delays_cleanup_and_id_reuse() {
             channel,
             delivery,
             payload,
-            false,
-            false,
-            false,
         )
         .await
         .unwrap();

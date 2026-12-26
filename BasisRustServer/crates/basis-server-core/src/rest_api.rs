@@ -18,7 +18,7 @@
 //! - `POST /api/worlds/switch` -> announce + (optionally delayed) synchronized load
 //!
 
-use anyhow::Result;
+use anyhow::Context;
 use axum::{
     extract::{Path, Request, State},
     http::{
@@ -61,9 +61,21 @@ const LOAD_STRATEGY_PREDOWNLOAD: u8 = 3;
 #[derive(Clone)]
 struct RestApiRuntime {
     state: ServerState,
-    key_hash: Option<Vec<u8>>,
+    key_hash: [u8; 32],
     permits: Arc<Semaphore>,
     delayed: Arc<tokio::sync::Mutex<tokio::task::JoinSet<()>>>,
+}
+
+impl RestApiRuntime {
+    fn new(state: ServerState, api_key: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(!api_key.is_empty(), "REST API requires a nonempty key");
+        Ok(Self {
+            state,
+            key_hash: Sha256::digest(api_key.as_bytes()).into(),
+            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            delayed: Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new())),
+        })
+    }
 }
 
 /// Start the REST API listener for `state`.
@@ -71,36 +83,24 @@ struct RestApiRuntime {
 /// The server configuration is read once, matching the C# handler, which
 /// captures `ApiHost`/`ApiPort`/`ApiKey` at construction. Callers must gate on
 /// `ApiEnabled` and a nonempty `ApiKey` before starting this listener.
-pub async fn start_rest_api_server(state: ServerState) -> Result<SocketAddr> {
-    let (host, port, api_key) = {
+pub async fn start_rest_api_server(state: ServerState) -> anyhow::Result<SocketAddr> {
+    let (host, port, runtime) = {
         let config = state.config.read();
         (
             config.api_host.clone(),
             config.api_port,
-            config.api_key.clone(),
+            RestApiRuntime::new(state.clone(), &config.api_key)?,
         )
-    };
-    let key_hash = if api_key.is_empty() {
-        Vec::new()
-    } else {
-        Sha256::digest(api_key.as_bytes()).to_vec()
-    };
-
-    let runtime = RestApiRuntime {
-        state: state.clone(),
-        key_hash: Some(key_hash),
-        permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
-        delayed: Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new())),
     };
     // Resolve configured names and fail explicitly on invalid hosts. Never
     // silently expose a listener on a different interface.
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     let local_addr = listener.local_addr()?;
     let app = registration_router(runtime.clone());
-    let shutdown = state.shutdown.clone();
+    let mut shutdown = state.shutdown_signal();
     let worker = tokio::spawn(async move {
         if let Err(err) = axum::serve(listener, app)
-            .with_graceful_shutdown(wait_for_shutdown(shutdown))
+            .with_graceful_shutdown(async move { shutdown.wait().await })
             .await
         {
             tracing::warn!("REST API server stopped: {err}");
@@ -112,12 +112,6 @@ pub async fn start_rest_api_server(state: ServerState) -> Result<SocketAddr> {
     state.workers.lock().background.push(worker);
     info!("REST API listening on http://{local_addr}/api/");
     Ok(local_addr)
-}
-
-async fn wait_for_shutdown(shutdown: Arc<std::sync::atomic::AtomicBool>) {
-    while !shutdown.load(Ordering::Acquire) {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
 }
 
 fn registration_router(runtime: RestApiRuntime) -> Router {
@@ -147,10 +141,7 @@ fn registration_router(runtime: RestApiRuntime) -> Router {
         .with_state(runtime.clone());
     Router::new()
         .fallback_service(routes)
-        .layer(middleware::from_fn_with_state(
-            runtime.clone(),
-            gate_request,
-        ))
+        .layer(middleware::from_fn_with_state(runtime, gate_request))
 }
 
 /// Bearer authentication plus the shared response headers, mirroring
@@ -192,8 +183,10 @@ async fn gate_request(
         )
             .into_response()
     } else {
+        let mut shutdown = runtime.state.shutdown_signal();
         tokio::select! {
-            _ = wait_for_shutdown(runtime.state.shutdown.clone()) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            biased;
+            _ = shutdown.wait() => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             result = tokio::time::timeout(Duration::from_secs(30), next.run(request)) => {
                 result.unwrap_or_else(|_| StatusCode::REQUEST_TIMEOUT.into_response())
             }
@@ -210,10 +203,7 @@ async fn gate_request(
 }
 
 /// Constant-time Bearer comparison against the configured API key's digest.
-fn bearer_authorized(key_hash: &Option<Vec<u8>>, headers: &HeaderMap) -> bool {
-    let Some(expected) = key_hash else {
-        return false;
-    };
+fn bearer_authorized(key_hash: &[u8; 32], headers: &HeaderMap) -> bool {
     let Some(supplied) = headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -226,43 +216,39 @@ fn bearer_authorized(key_hash: &Option<Vec<u8>>, headers: &HeaderMap) -> bool {
     else {
         return false;
     };
-    let digest = Sha256::digest(supplied.as_bytes()).to_vec();
-    bool::from(digest.as_slice().ct_eq(expected))
+    let digest: [u8; 32] = Sha256::digest(supplied.as_bytes()).into();
+    bool::from(digest.ct_eq(key_hash))
 }
 
-async fn announce_all(State(runtime): State<RestApiRuntime>, request: Request) -> Response {
-    let body = match read_json_body(request).await {
-        Ok(body) => body,
-        Err(response) => return response.into_response(),
-    };
-    let message = match extract_message(&body) {
-        Ok(message) => message,
-        Err(response) => return response.into_response(),
-    };
-    server_announce_all(&runtime.state, &message).await;
-    ok_response()
+async fn announce_all(
+    State(runtime): State<RestApiRuntime>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let body = read_json_body(request).await?;
+    let message = extract_message(&body)?;
+    server_announce_all(&runtime.state, &message)
+        .await
+        .context("announce to all")?;
+    Ok(ok_response())
 }
 
 async fn announce_player(
     State(runtime): State<RestApiRuntime>,
     Path(uuid): Path<String>,
     request: Request,
-) -> Response {
-    let body = match read_json_body(request).await {
-        Ok(body) => body,
-        Err(response) => return response.into_response(),
-    };
-    let message = match extract_message(&body) {
-        Ok(message) => message,
-        Err(response) => return response.into_response(),
-    };
-    if !server_announce_player(&runtime.state, &uuid, &message).await {
-        return not_found("player not found");
+) -> Result<Response, ApiError> {
+    let body = read_json_body(request).await?;
+    let message = extract_message(&body)?;
+    if !server_announce_player(&runtime.state, &uuid, &message)
+        .await
+        .context("announce to player")?
+    {
+        return Err(not_found("player not found"));
     }
-    ok_response()
+    Ok(ok_response())
 }
 
-async fn list_players(State(runtime): State<RestApiRuntime>) -> Response {
+async fn list_players(State(runtime): State<RestApiRuntime>) -> Result<Response, ApiError> {
     let state = &runtime.state;
     let players: Vec<serde_json::Value> = state
         .authenticated_peers
@@ -279,14 +265,10 @@ async fn list_players(State(runtime): State<RestApiRuntime>) -> Response {
             })
         })
         .collect();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "players": players })),
-    )
-        .into_response()
+    Ok(Json(serde_json::json!({ "players": players })).into_response())
 }
 
-async fn list_worlds(State(runtime): State<RestApiRuntime>) -> Response {
+async fn list_worlds(State(runtime): State<RestApiRuntime>) -> Result<Response, ApiError> {
     let mut worlds: Vec<serde_json::Value> = runtime
         .state
         .resources
@@ -304,105 +286,93 @@ async fn list_worlds(State(runtime): State<RestApiRuntime>) -> Response {
         })
         .collect();
     worlds.sort_by(|a, b| a["netId"].as_str().cmp(&b["netId"].as_str()));
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "worlds": worlds })),
-    )
-        .into_response()
+    Ok(Json(serde_json::json!({ "worlds": worlds })).into_response())
 }
 
-async fn load_world(State(runtime): State<RestApiRuntime>, request: Request) -> Response {
-    let body = match read_json_body(request).await {
-        Ok(body) => body,
-        Err(response) => return response.into_response(),
-    };
-    let (url, password, persistent, strategy) = match extract_world_params(&body) {
-        Ok(params) => params,
-        Err(response) => return response.into_response(),
-    };
+async fn load_world(
+    State(runtime): State<RestApiRuntime>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let body = read_json_body(request).await?;
+    let (url, password, persistent, strategy) = extract_world_params(&body)?;
     let resource = build_world_resource(&url, &password, persistent, strategy);
     let net_id = resource.loaded_net_id.clone();
-    match server_load_world(&runtime.state, resource).await {
-        Ok(true) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "ok": true, "netId": net_id })),
-        )
-            .into_response(),
-        Ok(false) => internal_error(),
-        Err(err) => {
-            tracing::warn!("REST API load world failed: {err:#}");
-            internal_error()
-        }
+    load_world_now(&runtime.state, resource).await?;
+    Ok(world_response(net_id))
+}
+
+async fn load_world_now(state: &ServerState, resource: LocalLoadResource) -> Result<(), ApiError> {
+    if !server_load_world(state, resource)
+        .await
+        .context("load world")?
+    {
+        return Err(internal_error());
     }
+    Ok(())
 }
 
 async fn unload_world(
     State(runtime): State<RestApiRuntime>,
     Path(net_id): Path<String>,
-) -> Response {
-    match server_unload_world(&runtime.state, &net_id).await {
-        Ok(true) => ok_response(),
-        Ok(false) => not_found("world not found"),
-        Err(err) => {
-            tracing::warn!("REST API unload world failed: {err:#}");
-            internal_error()
-        }
+) -> Result<Response, ApiError> {
+    if !server_unload_world(&runtime.state, &net_id)
+        .await
+        .context("unload world")?
+    {
+        return Err(not_found("world not found"));
     }
+    Ok(ok_response())
 }
 
-async fn clear_worlds(State(runtime): State<RestApiRuntime>) -> Response {
-    match server_clear_worlds(&runtime.state).await {
-        Ok(count) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "ok": true, "unloaded": count })),
-        )
-            .into_response(),
-        Err(err) => {
-            tracing::warn!("REST API clear worlds failed: {err:#}");
-            internal_error()
-        }
-    }
+async fn clear_worlds(State(runtime): State<RestApiRuntime>) -> Result<Response, ApiError> {
+    let count = server_clear_worlds(&runtime.state)
+        .await
+        .context("clear worlds")?;
+    Ok(Json(serde_json::json!({ "ok": true, "unloaded": count })).into_response())
 }
 
-async fn switch_world(State(runtime): State<RestApiRuntime>, request: Request) -> Response {
-    let body = match read_json_body(request).await {
-        Ok(body) => body,
-        Err(response) => return response.into_response(),
-    };
-    let (url, password, persistent) = match extract_url_password(&body) {
-        Ok(params) => params,
-        Err(response) => return response.into_response(),
-    };
-    let announce = match extract_optional_message(&body, "announceMessage") {
-        Ok(announce) => announce,
-        Err(response) => return response.into_response(),
-    };
-    let delay = match extract_delay(&body) {
-        Ok(delay) => delay,
-        Err(response) => return response.into_response(),
-    };
+async fn switch_world(
+    State(runtime): State<RestApiRuntime>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let body = read_json_body(request).await?;
+    let (url, password, persistent) = extract_url_password(&body)?;
+    let announce = extract_optional_message(&body, "announceMessage")?;
+    let delay = extract_delay(&body)?;
     let resource = build_world_resource(&url, &password, persistent, LOAD_STRATEGY_SYNCHRONIZED);
     let net_id = resource.loaded_net_id.clone();
-    if delay > 0 {
-        let state = runtime.state.clone();
-        let net_id_for_task = net_id.clone();
+    // Reserve capacity before announcing a switch so a rejected request has no side effects.
+    let mut delayed = if delay > 0 {
         let mut tasks = runtime.delayed.lock().await;
         while tasks.try_join_next().is_some() {}
         if tasks.len() >= MAX_PENDING_SWITCHES {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({"error": "too many pending world switches"})),
-            )
-                .into_response();
+            return Err(ApiError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "too many pending world switches".into(),
+            });
         }
-        if !announce.is_empty() {
-            server_announce_all(&runtime.state, &announce).await;
-        }
+        Some(tasks)
+    } else {
+        None
+    };
+    if !announce.is_empty() {
+        server_announce_all(&runtime.state, &announce)
+            .await
+            .context("announce world switch")?;
+    }
+    if let Some(tasks) = &mut delayed {
+        let state = runtime.state.clone();
         tasks.spawn(async move {
-            info!("REST API switch world scheduled: {net_id_for_task} delay={delay}s");
-            tokio::select! {
-                _ = wait_for_shutdown(state.shutdown.clone()) => return,
-                _ = tokio::time::sleep(Duration::from_secs(delay as u64)) => {}
+            info!(
+                "REST API switch world scheduled: {} delay={delay}s",
+                resource.loaded_net_id
+            );
+            let mut shutdown = state.shutdown_signal();
+            if !shutdown
+                .wait_for_timer(tokio::time::sleep(Duration::from_secs(delay as u64)))
+                .await
+            {
+                return;
             }
             match server_load_world(&state, resource).await {
                 Ok(true) => {}
@@ -411,44 +381,29 @@ async fn switch_world(State(runtime): State<RestApiRuntime>, request: Request) -
             }
         });
     } else {
-        if !announce.is_empty() {
-            server_announce_all(&runtime.state, &announce).await;
-        }
-        if !matches!(server_load_world(&runtime.state, resource).await, Ok(true)) {
-            return internal_error();
-        }
+        load_world_now(&runtime.state, resource).await?;
     }
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "ok": true, "netId": net_id })),
-    )
-        .into_response()
+    Ok(world_response(net_id))
 }
 
 /// Non-`/api/**` paths 404 empty like the C# handler; unknown resources under
 /// `/api/**` answer with the structured not-found body.
-async fn fallthrough(uri: Uri) -> Response {
+async fn fallthrough(uri: Uri) -> Result<Response, ApiError> {
     match uri.path().strip_prefix("/api/") {
-        Some(resource) if !resource.is_empty() => not_found("not found"),
-        _ => (StatusCode::NOT_FOUND, "").into_response(),
+        Some(resource) if !resource.is_empty() => Err(not_found("not found")),
+        _ => Ok((StatusCode::NOT_FOUND, "").into_response()),
     }
 }
 
 /// Broadcast `AdminRequest(MessageAll)` on the admin channel; the C# control
 /// implementation (`BasisServerControl.AnnounceAll`) sends the same message.
-pub(crate) async fn server_announce_all(state: &ServerState, message: &str) {
+pub(crate) async fn server_announce_all(state: &ServerState, message: &str) -> anyhow::Result<()> {
     let mut writer = NetWriter::new();
-    if let Err(err) = (|| -> anyhow::Result<()> {
-        AdminRequest {
-            mode: AdminRequestMode::MessageAll,
-        }
-        .serialize(&mut writer)?;
-        writer.put_string(message)?;
-        Ok(())
-    })() {
-        tracing::warn!("REST API announce serialization failed: {err:#}");
-        return;
+    AdminRequest {
+        mode: AdminRequestMode::MessageAll,
     }
+    .serialize(&mut writer)?;
+    writer.put_string(message)?;
     state
         .broadcast(
             channels::ADMIN,
@@ -458,13 +413,18 @@ pub(crate) async fn server_announce_all(state: &ServerState, message: &str) {
         )
         .await;
     info!("REST API announced to all: {message}");
+    Ok(())
 }
 
 /// Resolve a UUID to its authenticated peer and deliver an admin text, the
 /// equivalent of `BasisPlayerModeration.SendBackMessage`.
-pub(crate) async fn server_announce_player(state: &ServerState, uuid: &str, message: &str) -> bool {
+pub(crate) async fn server_announce_player(
+    state: &ServerState,
+    uuid: &str,
+    message: &str,
+) -> anyhow::Result<bool> {
     if uuid.is_empty() {
-        return false;
+        return Ok(false);
     }
     let target = state
         .authenticated_peers
@@ -472,9 +432,10 @@ pub(crate) async fn server_announce_player(state: &ServerState, uuid: &str, mess
         .find(|entry| entry.value().metadata.player_uuid == uuid)
         .map(|entry| *entry.key());
     let Some(target) = target else {
-        return false;
+        return Ok(false);
     };
-    crate::send_admin_text(state, target, message).await.is_ok()
+    crate::send_admin_text(state, target, message).await?;
+    Ok(true)
 }
 
 /// Register and broadcast a server-owned world exactly like the client-initiated
@@ -482,7 +443,7 @@ pub(crate) async fn server_announce_player(state: &ServerState, uuid: &str, mess
 pub(crate) async fn server_load_world(
     state: &ServerState,
     resource: LocalLoadResource,
-) -> Result<bool> {
+) -> anyhow::Result<bool> {
     let _resource_operation = state.resource_operations.lock().await;
     if state.shutdown.load(Ordering::Acquire) {
         return Ok(false);
@@ -538,7 +499,7 @@ pub(crate) async fn server_load_world(
 
 /// Remove one mode-1 resource and broadcast the unload. Returns false when the
 /// ID is absent so the caller maps it to a structured 404.
-pub(crate) async fn server_unload_world(state: &ServerState, net_id: &str) -> Result<bool> {
+pub(crate) async fn server_unload_world(state: &ServerState, net_id: &str) -> anyhow::Result<bool> {
     let _resource_operation = state.resource_operations.lock().await;
     let Some(removed) = state
         .resources
@@ -567,7 +528,7 @@ pub(crate) async fn server_unload_world(state: &ServerState, net_id: &str) -> Re
 /// Unload every scene (mode 1) resource, then broadcast `ClearAllScenes` as the
 /// C# control does. Only removed scenes' preload sessions are cancelled;
 /// synchronized props remain registered and can still finish loading.
-pub(crate) async fn server_clear_worlds(state: &ServerState) -> Result<usize> {
+pub(crate) async fn server_clear_worlds(state: &ServerState) -> anyhow::Result<usize> {
     let _resource_operation = state.resource_operations.lock().await;
     let unloads = state.resources.all_scene_unloads();
     let count = unloads.len();
@@ -634,14 +595,10 @@ fn build_world_resource(
 }
 
 /// Read the request body as object JSON; an empty body is `{}`.
-async fn read_json_body(request: Request) -> std::result::Result<serde_json::Value, ApiError> {
-    let bytes = match axum::body::to_bytes(request.into_body(), MAX_BODY_BYTES + 1).await {
-        Ok(bytes) => bytes,
-        Err(_) => return Err(too_large()),
-    };
-    if bytes.len() > MAX_BODY_BYTES {
-        return Err(too_large());
-    }
+async fn read_json_body(request: Request) -> Result<serde_json::Value, ApiError> {
+    let bytes = axum::body::to_bytes(request.into_body(), MAX_BODY_BYTES)
+        .await
+        .map_err(|_| too_large())?;
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(serde_json::Value::Object(serde_json::Map::new()));
     }
@@ -653,16 +610,13 @@ async fn read_json_body(request: Request) -> std::result::Result<serde_json::Val
     Ok(value)
 }
 
-fn extract_message(body: &serde_json::Value) -> std::result::Result<String, ApiError> {
+fn extract_message(body: &serde_json::Value) -> Result<String, ApiError> {
     extract_optional_message(body, "message")
 }
 
 /// Shared body-field extraction; `announceMessage` (switch world) permits an
 /// absent value while `message` (announce) requires it, matching the C# routes.
-fn extract_optional_message(
-    body: &serde_json::Value,
-    field: &str,
-) -> std::result::Result<String, ApiError> {
+fn extract_optional_message(body: &serde_json::Value, field: &str) -> Result<String, ApiError> {
     let Some(value) = body.get(field) else {
         if field == "announceMessage" {
             return Ok(String::new());
@@ -670,7 +624,7 @@ fn extract_optional_message(
         return Err(bad_request("missing message"));
     };
     let Some(message) = value.as_str() else {
-        return Err(bad_request(&format!("{field} must be a string")));
+        return Err(bad_request(format!("{field} must be a string")));
     };
     if message.is_empty() {
         if field == "announceMessage" {
@@ -679,7 +633,7 @@ fn extract_optional_message(
         return Err(bad_request("message is empty"));
     }
     if message.encode_utf16().count() > MAX_MESSAGE_LENGTH {
-        return Err(bad_request(&format!(
+        return Err(bad_request(format!(
             "{field} exceeds {MAX_MESSAGE_LENGTH} characters"
         )));
     }
@@ -690,7 +644,7 @@ fn extract_field_as_str<'a>(
     body: &'a serde_json::Value,
     field: &str,
     error: &str,
-) -> std::result::Result<&'a str, ApiError> {
+) -> Result<&'a str, ApiError> {
     let Some(value) = body.get(field) else {
         return Err(bad_request(error));
     };
@@ -699,16 +653,12 @@ fn extract_field_as_str<'a>(
 
 /// `url` must be https, `password` comes from the field or the URL fragment,
 /// `persistent` defaults false and `strategy` mirrors the C# enum names.
-fn extract_world_params(
-    body: &serde_json::Value,
-) -> std::result::Result<(String, String, bool, u8), ApiError> {
+fn extract_world_params(body: &serde_json::Value) -> Result<(String, String, bool, u8), ApiError> {
     let (url, password, persistent) = extract_url_password(body)?;
     Ok((url, password, persistent, extract_strategy(body)?))
 }
 
-fn extract_url_password(
-    body: &serde_json::Value,
-) -> std::result::Result<(String, String, bool), ApiError> {
+fn extract_url_password(body: &serde_json::Value) -> Result<(String, String, bool), ApiError> {
     let raw_url = extract_field_as_str(body, "url", "missing url")?;
     let (url, fragment) = split_url_fragment(raw_url);
 
@@ -722,7 +672,7 @@ fn extract_url_password(
 
     for (field, length) in [("url", url.len()), ("password", password.len())] {
         if length > MAX_WIRE_STRING_BYTES {
-            return Err(bad_request(&format!(
+            return Err(bad_request(format!(
                 "{field} exceeds {MAX_WIRE_STRING_BYTES} UTF-8 bytes"
             )));
         }
@@ -752,7 +702,7 @@ fn extract_url_password(
     Ok((url, password, persistent))
 }
 
-fn extract_strategy(body: &serde_json::Value) -> std::result::Result<u8, ApiError> {
+fn extract_strategy(body: &serde_json::Value) -> Result<u8, ApiError> {
     let Some(value) = body.get("strategy") else {
         return Ok(LOAD_STRATEGY_IMMEDIATE);
     };
@@ -773,7 +723,7 @@ fn extract_strategy(body: &serde_json::Value) -> std::result::Result<u8, ApiErro
     Err(bad_request("unknown strategy"))
 }
 
-fn extract_delay(body: &serde_json::Value) -> std::result::Result<i32, ApiError> {
+fn extract_delay(body: &serde_json::Value) -> Result<i32, ApiError> {
     let Some(value) = body.get("delay") else {
         return Ok(0);
     };
@@ -827,13 +777,24 @@ fn decode_fragment_password(fragment: &str) -> String {
 }
 
 fn ok_response() -> Response {
-    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+fn world_response(net_id: String) -> Response {
+    Json(serde_json::json!({ "ok": true, "netId": net_id })).into_response()
 }
 
 #[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     message: String,
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(err: anyhow::Error) -> Self {
+        tracing::warn!("REST API operation failed: {err:#}");
+        internal_error()
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -846,19 +807,18 @@ impl IntoResponse for ApiError {
     }
 }
 
-fn bad_request(message: &str) -> ApiError {
+fn bad_request(message: impl Into<String>) -> ApiError {
     ApiError {
         status: StatusCode::BAD_REQUEST,
-        message: message.to_owned(),
+        message: message.into(),
     }
 }
 
-fn not_found(message: &str) -> Response {
-    (
-        StatusCode::NOT_FOUND,
-        Json(serde_json::json!({ "error": message })),
-    )
-        .into_response()
+fn not_found(message: &str) -> ApiError {
+    ApiError {
+        status: StatusCode::NOT_FOUND,
+        message: message.to_owned(),
+    }
 }
 
 fn too_large() -> ApiError {
@@ -868,12 +828,11 @@ fn too_large() -> ApiError {
     }
 }
 
-fn internal_error() -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({ "error": "internal server error" })),
-    )
-        .into_response()
+fn internal_error() -> ApiError {
+    ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: "internal server error".into(),
+    }
 }
 
 #[cfg(test)]
@@ -899,12 +858,7 @@ mod tests {
         RestApiRuntime,
     ) {
         let (state, shutdown, _) = crate::test_support::start_test_server(config()).await;
-        let runtime = RestApiRuntime {
-            state: state.clone(),
-            key_hash: Some(Sha256::digest(b"test-key").to_vec()),
-            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
-            delayed: Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new())),
-        };
+        let runtime = RestApiRuntime::new(state.clone(), &state.config.read().api_key).unwrap();
         (state, shutdown, runtime)
     }
 
@@ -994,6 +948,99 @@ mod tests {
         );
         drop(permits);
         state.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bearer_scheme_is_case_insensitive_and_empty_keys_disable_startup() {
+        let (state, _shutdown, runtime) = fixture().await;
+        for (value, authorized) in [
+            ("bEaReR test-key", true),
+            ("Bearer TEST-KEY", false),
+            ("Bearer ", false),
+            ("Bearer  test-key", false),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(AUTHORIZATION, HeaderValue::from_static(value));
+            assert_eq!(bearer_authorized(&runtime.key_hash, &headers), authorized);
+        }
+        state.config.write().api_key.clear();
+        assert!(start_rest_api_server(state.clone()).await.is_err());
+        state.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn api_errors_preserve_status_headers_and_json_without_internal_details() {
+        let (state, _shutdown, runtime) = fixture().await;
+        for (method, path, body, status, message) in [
+            (
+                "POST",
+                "/api/announce",
+                "{",
+                StatusCode::BAD_REQUEST,
+                "invalid JSON body",
+            ),
+            (
+                "POST",
+                "/api/announce/missing",
+                r#"{"message":"hello"}"#,
+                StatusCode::NOT_FOUND,
+                "player not found",
+            ),
+            (
+                "DELETE",
+                "/api/worlds/missing",
+                "",
+                StatusCode::NOT_FOUND,
+                "world not found",
+            ),
+            (
+                "GET",
+                "/api/unknown",
+                "",
+                StatusCode::NOT_FOUND,
+                "not found",
+            ),
+        ] {
+            let (actual, headers, value) = request(&runtime, method, path, body).await;
+            assert_eq!(actual, status, "{path}");
+            assert_eq!(headers[CACHE_CONTROL], "no-store, max-age=0");
+            assert_eq!(headers[X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert_eq!(value, json!({"error":message}), "{path}");
+        }
+        let (status, _, body) = request(&runtime, "GET", "/unknown", "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, Value::Null);
+
+        state.config.write().max_loaded_resources_per_player = 1;
+        let world = r#"{"url":"https://example.com/world","password":"pw"}"#;
+        assert_eq!(
+            request(&runtime, "POST", "/api/worlds", world).await.0,
+            StatusCode::OK
+        );
+        for path in ["/api/worlds", "/api/worlds/switch"] {
+            let (status, _, body) = request(&runtime, "POST", path, world).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(body, json!({"error":"internal server error"}));
+        }
+        assert_eq!(state.resources.all_resources().len(), 1);
+        let error = ApiError::from(anyhow::anyhow!("private transport failure"));
+        assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.message, "internal server error");
+        state.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn body_limit_accepts_exactly_one_mib_and_rejects_the_next_byte() {
+        let mut body = vec![b' '; MAX_BODY_BYTES];
+        body[..2].copy_from_slice(b"{}");
+        let exact = Request::new(Body::from(body.clone()));
+        assert_eq!(read_json_body(exact).await.unwrap(), json!({}));
+
+        body.push(b' ');
+        let too_big = Request::new(Body::from(body));
+        let error = read_json_body(too_big).await.unwrap_err();
+        assert_eq!(error.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error.message, "payload too large");
     }
 
     #[tokio::test]
@@ -1239,12 +1286,9 @@ mod tests {
             );
         }
         assert_eq!(runtime.delayed.lock().await.len(), MAX_PENDING_SWITCHES);
-        assert_eq!(
-            request(&runtime, "POST", "/api/worlds/switch", body)
-                .await
-                .0,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        let (status, _, error) = request(&runtime, "POST", "/api/worlds/switch", body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error, json!({"error":"too many pending world switches"}));
         {
             let mut tasks = runtime.delayed.lock().await;
             tasks.abort_all();
@@ -1285,6 +1329,54 @@ mod tests {
         assert_eq!(resources[0].load_strategy, LOAD_STRATEGY_SYNCHRONIZED);
         assert!(resources[0].persist);
         state.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_pending_and_late_requests_and_scheduled_switches() {
+        let (state, _shutdown, runtime) = fixture().await;
+        let switch = r#"{"url":"https://example.com/world#secret!", "delay":300}"#;
+        assert_eq!(
+            request(&runtime, "POST", "/api/worlds/switch", switch)
+                .await
+                .0,
+            StatusCode::OK
+        );
+
+        let guard = state.resource_operations.lock().await;
+        let blocked = request(&runtime, "POST", "/api/worlds", switch);
+        tokio::pin!(blocked);
+        tokio::select! {
+            biased;
+            _ = &mut blocked => panic!("request should be waiting for resource operations"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(
+            runtime.permits.available_permits(),
+            MAX_CONCURRENT_REQUESTS - 1
+        );
+        state.shutdown().await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), blocked)
+                .await
+                .unwrap()
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(runtime.permits.available_permits(), MAX_CONCURRENT_REQUESTS);
+        drop(guard);
+        assert_eq!(
+            request(&runtime, "GET", "/api/players", "").await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            runtime.delayed.lock().await.join_next(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(state.resources.all_resources().is_empty());
     }
 
     #[tokio::test]

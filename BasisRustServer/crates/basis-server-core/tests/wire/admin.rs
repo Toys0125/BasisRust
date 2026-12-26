@@ -1,21 +1,10 @@
 use crate::test_support::{admin_mode, session_for_uuid, test_server, Client};
 use basis_protocol::{
     channels,
-    io::{NetReader, NetWriter},
-    messages::{
-        AdminRequest, AdminRequestMode, BasisDeserialize, BasisSerialize, ClientMetaDataMessage,
-    },
+    io::NetReader,
+    messages::{AdminRequestMode, BasisDeserialize, ClientMetaDataMessage},
 };
 use std::time::Duration;
-
-impl Client {
-    async fn admin(&mut self, mode: AdminRequestMode, payload: impl FnOnce(&mut NetWriter)) {
-        let mut writer = NetWriter::new();
-        AdminRequest { mode }.serialize(&mut writer).unwrap();
-        payload(&mut writer);
-        self.send(channels::ADMIN, writer.as_slice(), true).await;
-    }
-}
 
 #[tokio::test]
 async fn uuid_aliases_cannot_bypass_online_or_offline_moderation_protection() {
