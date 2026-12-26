@@ -1,11 +1,7 @@
 """Validity checks must reject benchmarks that appear faster by dropping work."""
-import importlib.util
-import pathlib
 import unittest
 
-spec = importlib.util.spec_from_file_location('scene_workload', pathlib.Path(__file__).with_name('run-scene-workload.py'))
-runner = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(runner)
+from harness import scene_workload as runner
 
 
 class SceneSummaryTests(unittest.TestCase):

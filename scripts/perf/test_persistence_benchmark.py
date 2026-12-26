@@ -1,4 +1,3 @@
-import importlib.util
 import contextlib
 import csv
 import io
@@ -8,9 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-spec=importlib.util.spec_from_file_location('persistence_benchmark',Path(__file__).with_name('run-persistence-benchmark.py'))
-bench=importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bench)
+from harness import persistence as bench, persistence_summary
 
 
 class PersistenceBenchmarkTests(unittest.TestCase):
@@ -51,9 +48,7 @@ class PersistenceBenchmarkTests(unittest.TestCase):
 
 
 class PublicationValidationTests(unittest.TestCase):
-    def setUp(self):
-        spec=importlib.util.spec_from_file_location('persistence_summary',Path(__file__).with_name('summarize-persistence-benchmark.py'))
-        self.report=importlib.util.module_from_spec(spec);spec.loader.exec_module(self.report)
+    report = persistence_summary
 
     def publication_fixture(self):
         settings=dict(clients=[100,1000],backends=self.report.BACKENDS,repeats=3,
