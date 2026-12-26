@@ -18,6 +18,7 @@ mod image_governor;
 #[cfg(test)]
 mod image_tests;
 pub mod memory_reclaim;
+mod message_registry;
 mod p2p;
 mod realtime;
 mod rest_api;
@@ -25,6 +26,7 @@ mod scene_relay;
 mod upload_budget;
 
 pub use avatar_sync::BsrProfilerSnapshot;
+pub use message_registry::ServerMessageRegistry;
 #[cfg(any(feature = "benchmark-validation", test))]
 pub use scene_relay::SceneRelaySnapshot;
 #[cfg(any(feature = "benchmark-validation", test))]
@@ -42,8 +44,8 @@ use basis_protocol::{
     io::{NetReader, NetWriter},
     login::{connection_payload_hash, did_login_transcript},
     messages::{
-        core_message_supply, decompress_permission_extras, AdminRequest, AdminRequestMode,
-        AvatarDataMessage, BasisDeserialize, BasisMessageSubscribe, BasisSerialize, BytesMessage,
+        decompress_permission_extras, AdminRequest, AdminRequestMode, AvatarDataMessage,
+        BasisDeserialize, BasisMessageSubscribe, BasisSerialize, BytesMessage,
         CameraCountdownMessage, CameraShutterSoundMessage, ChatMessage, ClientBodyFitMessage,
         ClientCameraCountdownMessage, ClientCameraPipPositionMessage, ClientCameraPipStateMessage,
         ClientMetaDataMessage, ContentShareCleanupMessage, ContentShareMessage, ContentShareType,
@@ -504,6 +506,8 @@ pub struct ServerState {
     // The public ID map remains a derived diagnostic view.
     voice_recipient_sessions: Arc<DashMap<PeerId, Arc<Vec<PeerSession>>>>,
     pub message_subscriptions: Arc<DashMap<PeerId, HashSet<u16>>>,
+    messages: Arc<ServerMessageRegistry>,
+    registry_supply: Bytes,
     uplink_delta_states: Arc<DashMap<PeerId, UplinkDeltaState>>,
     scene_egress: Arc<DashMap<PeerId, SceneEgressBucket>>,
     upload_budget: Arc<upload_budget::UploadBudget>,
@@ -616,12 +620,32 @@ impl ServerState {
     /// The configured backend is initialized once at startup. Initialization
     /// failures stop startup so enabled storage is never silently unavailable.
     pub async fn start_with_config_path_and_storage_registry(
-        mut config: ServerConfig,
+        config: ServerConfig,
         base_dir: &Path,
         config_path: &Path,
         registry: StorageBackendRegistry,
     ) -> Result<(Self, oneshot::Sender<()>)> {
+        Self::start_with_registries(
+            config,
+            base_dir,
+            config_path,
+            registry,
+            ServerMessageRegistry::default(),
+        )
+        .await
+    }
+
+    /// Bind application handlers and storage backends before accepting the first peer.
+    /// The message table stays fixed for the lifetime of this server.
+    pub async fn start_with_registries(
+        mut config: ServerConfig,
+        base_dir: &Path,
+        config_path: &Path,
+        registry: StorageBackendRegistry,
+        messages: ServerMessageRegistry,
+    ) -> Result<(Self, oneshot::Sender<()>)> {
         config.validate_startup()?;
+        let registry_supply = messages.encode_supply()?;
         // RejoinOnly's captured population is session-only; a restart unlocks it.
         if config.basis_user_restriction_mode == BasisUserRestrictionMode::RejoinOnly {
             config.basis_user_restriction_mode = BasisUserRestrictionMode::Normal;
@@ -732,6 +756,8 @@ impl ServerState {
             voice_recipients: Arc::new(DashMap::new()),
             voice_recipient_sessions: Arc::new(DashMap::new()),
             message_subscriptions: Arc::new(DashMap::new()),
+            messages: Arc::new(messages),
+            registry_supply,
             resource_operations: Arc::new(tokio::sync::Mutex::new(())),
             uplink_delta_states: Arc::new(DashMap::new()),
             scene_egress: Arc::new(DashMap::new()),
@@ -2854,16 +2880,13 @@ async fn finalize_accept(
         )
         .await?;
 
-    let mut registry_writer = NetWriter::new();
-    registry_writer.put_u8(channels::REGISTRY_SUB_SUPPLY);
-    core_message_supply().serialize(&mut registry_writer)?;
     state
         .transport
         .send(
             peer_id,
             channels::REGISTRY_CONTROL,
             DeliveryMethod::ReliableOrdered,
-            registry_writer.as_slice(),
+            &state.registry_supply,
         )
         .await?;
 
@@ -4265,8 +4288,22 @@ async fn handle_message(
                     .insert(peer, subscription.ids.into_iter().collect());
             }
         }
-        // SendServerSideMessage targets local application handlers only.
-        channels::SERVER_BOUND => {}
+        channels::SERVER_BOUND
+        | channels::PLUGIN_RELIABLE
+        | channels::PLUGIN_SEQUENCED
+        | channels::PLUGIN_UNRELIABLE => {
+            if let Some(session) = session {
+                if !state
+                    .messages
+                    .dispatch(session, channel, delivery, &payload)
+                {
+                    state
+                        .statistics
+                        .protocol_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
         _ => {
             state
                 .statistics
