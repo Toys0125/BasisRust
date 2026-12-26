@@ -269,19 +269,13 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
                         for (peer, pending) in batch.drain() {
                             for input in pending.into_inputs() {
                                 let Some(_lease) = input.session.try_read_lease() else {
-                                    avatar_state
-                                        .statistics
-                                        .avatar_rejected
-                                        .fetch_add(1, Ordering::Relaxed);
+                                    avatar_state.statistics.record_avatar_rejected(1);
                                     continue;
                                 };
                                 if !avatar_state.transport.is_current_session(&input.session)
                                     || !avatar_state.authenticated_peers.contains_key(&peer)
                                 {
-                                    avatar_state
-                                        .statistics
-                                        .avatar_rejected
-                                        .fetch_add(1, Ordering::Relaxed);
+                                    avatar_state.statistics.record_avatar_rejected(1);
                                     continue;
                                 }
                                 if let Err(error) = runtime.block_on(handle_message(
@@ -297,10 +291,7 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
                                 )) {
                                     // Handled avatar rejections return Ok; only
                                     // failures escaping processing reach this path.
-                                    avatar_state
-                                        .statistics
-                                        .avatar_rejected
-                                        .fetch_add(1, Ordering::Relaxed);
+                                    avatar_state.statistics.record_avatar_rejected(1);
                                     warn!("avatar input failed: {error:#}");
                                 }
                             }
@@ -345,10 +336,10 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
                 return false;
             }
             if is_voice || is_avatar_input(event) {
-                statistics.inbound_packets.fetch_add(1, Ordering::Relaxed);
+                statistics.record_inbound_packets(1);
             }
             if is_avatar_input(event) {
-                statistics.avatar_received.fetch_add(1, Ordering::Relaxed);
+                statistics.record_avatar_received(1);
             }
             // Do not allocate queues for unauthenticated senders.
             let Some(upload_bucket) = authenticated.get(peer).and_then(|connected| {
@@ -359,20 +350,20 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
                     .map(|_| connected.upload_bucket.clone())
             }) else {
                 if is_voice {
-                    statistics.voice_rejected.fetch_add(1, Ordering::Relaxed);
+                    statistics.record_voice_rejected(1);
                 }
                 if is_avatar_input(event) {
-                    statistics.avatar_rejected.fetch_add(1, Ordering::Relaxed);
+                    statistics.record_avatar_rejected(1);
                 }
                 return true;
             };
             if is_voice && (payload.is_empty() || payload.len() > MAX_VOICE_PAYLOAD) {
-                statistics.voice_rejected.fetch_add(1, Ordering::Relaxed);
+                statistics.record_voice_rejected(1);
                 return true;
             }
             if !upload_budget.admit(&upload_bucket, payload.len(), *delivery) {
                 if is_avatar_input(event) {
-                    statistics.avatar_rejected.fetch_add(1, Ordering::Relaxed);
+                    statistics.record_avatar_rejected(1);
                 }
                 return true;
             }
@@ -408,12 +399,8 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
                 if was_empty {
                     avatar_wake.notify_one();
                 }
-                statistics
-                    .avatar_coalesced
-                    .fetch_add(coalesced, Ordering::Relaxed);
-                statistics
-                    .avatar_rejected
-                    .fetch_add(rejected, Ordering::Relaxed);
+                statistics.record_avatar_coalesced(coalesced);
+                statistics.record_avatar_rejected(rejected);
             }
             true
         })));

@@ -135,10 +135,7 @@ pub(super) async fn flush_pending_leaves(state: &ServerState) {
                 &payload,
             ) {
                 leave_fences.push((session.clone(), generation));
-                state
-                    .statistics
-                    .outbound_packets
-                    .fetch_add(1, Ordering::Relaxed);
+                state.statistics.record_outbound_packets(1);
                 return false;
             }
             true

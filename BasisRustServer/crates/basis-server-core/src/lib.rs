@@ -22,11 +22,13 @@ mod p2p;
 mod realtime;
 mod rest_api;
 mod scene_relay;
+mod statistics;
 mod upload_budget;
 
 pub use avatar_sync::BsrProfilerSnapshot;
 #[cfg(any(feature = "benchmark-validation", test))]
 pub use scene_relay::SceneRelaySnapshot;
+pub use statistics::{Statistics, StatisticsSnapshot};
 #[cfg(any(feature = "benchmark-validation", test))]
 pub use upload_budget::UploadBudgetSnapshot;
 
@@ -361,120 +363,6 @@ struct SceneEgressBucket {
 struct JiggleTokenBucket {
     tokens: f32,
     last_refill: Instant,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct StatisticsSnapshot {
-    pub inbound_packets: u64,
-    pub outbound_packets: u64,
-    pub protocol_errors: u64,
-    /// Avatar input packets intercepted by the realtime handler.
-    pub avatar_received: u64,
-    /// Voice rejected at admission for authentication, empty, or oversize payload.
-    pub voice_rejected: u64,
-    /// Received avatar packets superseded by per-peer coalescing.
-    pub avatar_coalesced: u64,
-    /// Avatar packets discarded for authentication, session, registration, or protocol reasons.
-    pub avatar_rejected: u64,
-    /// Avatar packets accepted by avatar input processing.
-    pub avatar_processed: u64,
-}
-
-#[derive(Debug)]
-struct GatedCounter {
-    enabled: Arc<AtomicBool>,
-    value: AtomicU64,
-}
-
-impl GatedCounter {
-    fn new(enabled: Arc<AtomicBool>) -> Self {
-        Self {
-            enabled,
-            value: AtomicU64::new(0),
-        }
-    }
-
-    fn fetch_add(&self, value: u64, ordering: Ordering) -> u64 {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.value.fetch_add(value, ordering)
-        } else {
-            0
-        }
-    }
-
-    fn load(&self, ordering: Ordering) -> u64 {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.value.load(ordering)
-        } else {
-            0
-        }
-    }
-
-    fn store(&self, value: u64, ordering: Ordering) {
-        self.value.store(value, ordering);
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct Statistics {
-    enabled: Arc<AtomicBool>,
-    inbound_packets: Arc<GatedCounter>,
-    outbound_packets: Arc<GatedCounter>,
-    protocol_errors: Arc<GatedCounter>,
-    avatar_received: Arc<GatedCounter>,
-    voice_rejected: Arc<GatedCounter>,
-    avatar_coalesced: Arc<GatedCounter>,
-    avatar_rejected: Arc<GatedCounter>,
-    avatar_processed: Arc<GatedCounter>,
-}
-
-impl Statistics {
-    fn new(enabled: bool) -> Self {
-        let enabled = Arc::new(AtomicBool::new(enabled));
-        Self {
-            enabled: Arc::clone(&enabled),
-            inbound_packets: Arc::new(GatedCounter::new(Arc::clone(&enabled))),
-            outbound_packets: Arc::new(GatedCounter::new(Arc::clone(&enabled))),
-            protocol_errors: Arc::new(GatedCounter::new(Arc::clone(&enabled))),
-            avatar_received: Arc::new(GatedCounter::new(Arc::clone(&enabled))),
-            voice_rejected: Arc::new(GatedCounter::new(Arc::clone(&enabled))),
-            avatar_coalesced: Arc::new(GatedCounter::new(Arc::clone(&enabled))),
-            avatar_rejected: Arc::new(GatedCounter::new(Arc::clone(&enabled))),
-            avatar_processed: Arc::new(GatedCounter::new(Arc::clone(&enabled))),
-        }
-    }
-
-    pub fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
-    }
-
-    fn set_enabled(&self, enabled: bool) {
-        let was_enabled = self.enabled.load(Ordering::Relaxed);
-        if enabled && !was_enabled {
-            self.inbound_packets.store(0, Ordering::Relaxed);
-            self.outbound_packets.store(0, Ordering::Relaxed);
-            self.protocol_errors.store(0, Ordering::Relaxed);
-            self.avatar_received.store(0, Ordering::Relaxed);
-            self.voice_rejected.store(0, Ordering::Relaxed);
-            self.avatar_coalesced.store(0, Ordering::Relaxed);
-            self.avatar_rejected.store(0, Ordering::Relaxed);
-            self.avatar_processed.store(0, Ordering::Relaxed);
-        }
-        self.enabled.store(enabled, Ordering::Relaxed);
-    }
-
-    pub fn snapshot(&self) -> StatisticsSnapshot {
-        StatisticsSnapshot {
-            inbound_packets: self.inbound_packets.load(Ordering::Relaxed),
-            outbound_packets: self.outbound_packets.load(Ordering::Relaxed),
-            protocol_errors: self.protocol_errors.load(Ordering::Relaxed),
-            avatar_received: self.avatar_received.load(Ordering::Relaxed),
-            voice_rejected: self.voice_rejected.load(Ordering::Relaxed),
-            avatar_coalesced: self.avatar_coalesced.load(Ordering::Relaxed),
-            avatar_rejected: self.avatar_rejected.load(Ordering::Relaxed),
-            avatar_processed: self.avatar_processed.load(Ordering::Relaxed),
-        }
-    }
 }
 
 /// A clone is a single reference to the running server. Only resources that
@@ -1283,9 +1171,7 @@ impl ServerState {
                 .await
                 .is_ok()
             {
-                self.statistics
-                    .outbound_packets
-                    .fetch_add(1, Ordering::Relaxed);
+                self.statistics.record_outbound_packets(1);
             }
         }
     }
@@ -1413,10 +1299,7 @@ fn send_image_payload(
         .transport
         .queue_reliable_ordered_session(session, channels::SCENE, writer.as_slice())
     {
-        state
-            .statistics
-            .outbound_packets
-            .fetch_add(1, Ordering::Relaxed);
+        state.statistics.record_outbound_packets(1);
         None
     } else if state.transport.is_current_session(session) {
         drop(guard);
@@ -1608,10 +1491,7 @@ async fn flush_join_batches(state: &ServerState) -> Result<()> {
                 .await
                 .is_ok()
             {
-                state
-                    .statistics
-                    .outbound_packets
-                    .fetch_add(1, Ordering::Relaxed);
+                state.statistics.record_outbound_packets(1);
             }
         }
     }
@@ -3470,17 +3350,11 @@ async fn handle_message(
     upload_admitted: bool,
 ) -> Result<()> {
     if count_inbound {
-        state
-            .statistics
-            .inbound_packets
-            .fetch_add(1, Ordering::Relaxed);
+        state.statistics.record_inbound_packets(1);
     }
     if channel != channels::AUTH_IDENTITY && !state.authenticated_peers.contains_key(&peer) {
         if count_avatar {
-            state
-                .statistics
-                .avatar_rejected
-                .fetch_add(1, Ordering::Relaxed);
+            state.statistics.record_avatar_rejected(1);
         }
         return Ok(());
     }
@@ -3489,10 +3363,7 @@ async fn handle_message(
         && !state.avatar_sync.is_player_registered(peer)
     {
         if count_avatar {
-            state
-                .statistics
-                .avatar_rejected
-                .fetch_add(1, Ordering::Relaxed);
+            state.statistics.record_avatar_rejected(1);
         }
         return Ok(());
     }
@@ -3600,10 +3471,7 @@ async fn handle_message(
             };
             if ingest_payload.is_empty() {
                 if count_avatar {
-                    state
-                        .statistics
-                        .avatar_rejected
-                        .fetch_add(1, Ordering::Relaxed);
+                    state.statistics.record_avatar_rejected(1);
                 }
                 return Ok(());
             }
@@ -3617,22 +3485,13 @@ async fn handle_message(
                         capture_uplink_delta_baseline(state, peer, ingest_payload);
                     }
                     if count_avatar {
-                        state
-                            .statistics
-                            .avatar_processed
-                            .fetch_add(1, Ordering::Relaxed);
+                        state.statistics.record_avatar_processed(1);
                     }
                 }
                 Err(err) => {
-                    state
-                        .statistics
-                        .protocol_errors
-                        .fetch_add(1, Ordering::Relaxed);
+                    state.statistics.record_protocol_errors(1);
                     if count_avatar {
-                        state
-                            .statistics
-                            .avatar_rejected
-                            .fetch_add(1, Ordering::Relaxed);
+                        state.statistics.record_avatar_rejected(1);
                     }
                     warn!("invalid avatar update from peer {peer}: {err}");
                 }
@@ -3641,30 +3500,18 @@ async fn handle_message(
         channels::DELTA_AVATAR => match handle_uplink_avatar_delta(state, peer, &payload).await {
             Ok(true) => {
                 if count_avatar {
-                    state
-                        .statistics
-                        .avatar_processed
-                        .fetch_add(1, Ordering::Relaxed);
+                    state.statistics.record_avatar_processed(1);
                 }
             }
             Ok(false) => {
                 if count_avatar {
-                    state
-                        .statistics
-                        .avatar_rejected
-                        .fetch_add(1, Ordering::Relaxed);
+                    state.statistics.record_avatar_rejected(1);
                 }
             }
             Err(err) => {
-                state
-                    .statistics
-                    .protocol_errors
-                    .fetch_add(1, Ordering::Relaxed);
+                state.statistics.record_protocol_errors(1);
                 if count_avatar {
-                    state
-                        .statistics
-                        .avatar_rejected
-                        .fetch_add(1, Ordering::Relaxed);
+                    state.statistics.record_avatar_rejected(1);
                 }
                 warn!("invalid avatar delta from peer {peer}: {err}");
             }
@@ -3776,10 +3623,7 @@ async fn handle_message(
                         .await;
                 }
                 _ => {
-                    state
-                        .statistics
-                        .protocol_errors
-                        .fetch_add(1, Ordering::Relaxed);
+                    state.statistics.record_protocol_errors(1);
                     warn!("unknown avatar change kind {kind} from peer {peer}");
                 }
             }
@@ -4337,10 +4181,7 @@ async fn handle_message(
                 .await;
         }
         _ => {
-            state
-                .statistics
-                .protocol_errors
-                .fetch_add(1, Ordering::Relaxed);
+            state.statistics.record_protocol_errors(1);
             warn!("unknown channel {channel} from peer {peer}");
         }
     }
@@ -4666,10 +4507,7 @@ async fn relay_event(state: &ServerState, peer: PeerId, payload: &[u8]) -> Resul
             handle_jiggle_grab_event(state, peer, rest).await?;
         }
         _ => {
-            state
-                .statistics
-                .protocol_errors
-                .fetch_add(1, Ordering::Relaxed);
+            state.statistics.record_protocol_errors(1);
             warn!("unknown event type {event_type} from peer {peer}");
         }
     }
@@ -7551,49 +7389,6 @@ mod tests {
             .status_text_with_detail(true)
             .contains("tick_period_ms="));
         server.shutdown().await.unwrap();
-    }
-
-    #[test]
-    fn extended_statistics_do_not_count_until_enabled() {
-        let statistics = Statistics::new(false);
-        statistics.inbound_packets.fetch_add(1, Ordering::Relaxed);
-        statistics.outbound_packets.fetch_add(1, Ordering::Relaxed);
-        statistics.protocol_errors.fetch_add(1, Ordering::Relaxed);
-        statistics.avatar_received.fetch_add(1, Ordering::Relaxed);
-        statistics.avatar_coalesced.fetch_add(1, Ordering::Relaxed);
-        statistics.avatar_rejected.fetch_add(1, Ordering::Relaxed);
-        statistics.avatar_processed.fetch_add(1, Ordering::Relaxed);
-        assert_eq!(statistics.snapshot().inbound_packets, 0);
-        assert_eq!(statistics.snapshot().outbound_packets, 0);
-        assert_eq!(statistics.snapshot().protocol_errors, 0);
-        assert_eq!(statistics.snapshot().avatar_received, 0);
-
-        statistics.set_enabled(true);
-        statistics.inbound_packets.fetch_add(2, Ordering::Relaxed);
-        statistics.outbound_packets.fetch_add(3, Ordering::Relaxed);
-        statistics.protocol_errors.fetch_add(4, Ordering::Relaxed);
-        statistics.avatar_received.fetch_add(5, Ordering::Relaxed);
-        statistics.avatar_coalesced.fetch_add(2, Ordering::Relaxed);
-        statistics.avatar_rejected.fetch_add(1, Ordering::Relaxed);
-        statistics.avatar_processed.fetch_add(2, Ordering::Relaxed);
-        let snapshot = statistics.snapshot();
-        assert_eq!(snapshot.inbound_packets, 2);
-        assert_eq!(snapshot.outbound_packets, 3);
-        assert_eq!(snapshot.protocol_errors, 4);
-        assert_eq!(snapshot.avatar_received, 5);
-        assert_eq!(snapshot.avatar_coalesced, 2);
-        assert_eq!(snapshot.avatar_rejected, 1);
-        assert_eq!(snapshot.avatar_processed, 2);
-
-        statistics.set_enabled(false);
-        statistics.inbound_packets.fetch_add(10, Ordering::Relaxed);
-        statistics.set_enabled(true);
-        let reset = statistics.snapshot();
-        assert_eq!(reset.inbound_packets, 0);
-        assert_eq!(reset.avatar_received, 0);
-        assert_eq!(reset.avatar_coalesced, 0);
-        assert_eq!(reset.avatar_rejected, 0);
-        assert_eq!(reset.avatar_processed, 0);
     }
 
     fn test_ready_message() -> ReadyMessage {
