@@ -1,5 +1,6 @@
 use super::*;
-use crate::avatar_sync::tests::{connect_avatar_receiver, test_frame};
+use crate::avatar_sync::tests::test_frame;
+use crate::test_support::connect_transport;
 use std::time::{Duration, Instant};
 
 #[test]
@@ -382,8 +383,8 @@ async fn large_room_ticks_preserve_generation_order_and_retry_only_the_requested
     let (transport, mut events) = TransportHandle::bind("127.0.0.1:0".parse().unwrap())
         .await
         .unwrap();
-    let (_first_client, first) = connect_avatar_receiver(&transport, &mut events).await;
-    let (_second_client, second) = connect_avatar_receiver(&transport, &mut events).await;
+    let (_first_client, first) = connect_transport(&transport, &mut events).await;
+    let (_second_client, second) = connect_transport(&transport, &mut events).await;
     let receivers = [first.peer_id(), second.peer_id()];
 
     for colocated in [true, false] {
