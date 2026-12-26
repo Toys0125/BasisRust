@@ -370,7 +370,8 @@ def run(argv=None):
                       'workload': workload_metadata(args),
                       'workload_policy': '20ms movement, zero jitter/drift, 60FPS Unity-policy synthetic pose, dense all-near, no voice/P2P, CPU-only distances; one applied observer',
                       'source_revision': command_metadata(['git', 'rev-parse', 'HEAD']),
-                      'source_status': command_metadata(['git', 'status', '--porcelain']),
+                      # A timed-out metadata probe must not strand an index lock in the checkout.
+                      'source_status': command_metadata(['git', '--no-optional-locks', 'status', '--porcelain']),
                       'local_rustc_not_binary_attestation': command_metadata(['rustc', '-Vv']),
                       'local_cargo': command_metadata(['cargo', '-V']),
                       'tool_sha256': tool_hashes('tune-avatar-settings.py')}

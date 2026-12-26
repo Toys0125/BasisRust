@@ -132,6 +132,7 @@ class ValidationTests(unittest.TestCase):
                     self.assertEqual(summary['ranking']['status'], 'inconclusive')
                     experiment = json.loads((output / 'experiment.json').read_text())
                     self.assertEqual(meta['workload'], experiment['workload'])
+                    self.assertIn('--no-optional-locks', experiment['source_status']['command'])
                     select_port(socket.SOCK_DGRAM, experiment['workload']['port'])
                     select_port(socket.SOCK_STREAM, experiment['workload']['health_port'])
                     pid = json.loads((output / '01-lanes-0-round-1/processes.json').read_text())['server']
