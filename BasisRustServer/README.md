@@ -208,9 +208,11 @@ messages are dropped until the debt refills. This can end an over-budget image
 transfer. Setting the egress rate to 0 disables enforcement.
 
 With `ImageCacheEnabled=true` (default), completed images are offered to arriving
-players and peers who missed the original targeted share. Offers are small;
-clients request nearby images, and the server sends the cached spawn, latest
-transform, chunks, and eligible animation data in order. Each recipient's replay
+players and peers who missed the original targeted share. Unity registers the
+image manager on direct scene channel 57. Cache state, offers and replays all
+use that channel. Clients request nearby images. The server sends the cached
+spawn, latest transform, chunks and eligible animation data in order. Each
+recipient's replay
 is paced at `ImageShareDownloadMegabitsPerSecond` (default 200), with the same
 two-second burst allowance and a 25 ms pump. A download rate of 0 sends new
 replays inline; switching to 0 discards already queued replay work, matching C#.
@@ -220,16 +222,24 @@ GIF locks and their moderation bypass apply to animation uploads and cache reque
 `ImageCacheMaxMegabytes` (default 512) caps retained payload and chunk-slot bytes;
 `ImageCacheMinimumPerOwnerMegabytes` (default 32) sets the floor for each owner's
 fair share. Rust charges its actual chunk-slot size. Cached chunks are shared
-with replay queues rather than copied per recipient. Despawn, eviction, and owner
-departure invalidate replay handles and release their buffers immediately,
-including payloads already taken by the pump. Cancellation is ordered against
-transport admission so a removed card cannot be spawned by a later queued replay.
-Departure clears the peer's
-budget, queued downloads, and owned cache entries; server shutdown resets all
-image state. `ServerState::image_egress_dropped()` exposes refused message and
-fan-out byte counts, and `image_cache_stats()` exposes cache occupancy.
+with replay queues. Despawn, eviction and owner departure invalidate old replay
+handles, including payloads already taken by the pump. Cancellation is ordered
+against transport admission so a queued replay cannot resurrect a removed card.
 
-The reference implementation is BasisVR revision
+On departure, the server clears the peer's budget and queued downloads. By
+default it removes their images. Set `KeepSharedMediaOnLeave` to `true` in XML
+or the environment to hand complete cached images to the longest-connected
+remaining player on a normal departure. Clients that support media persistence can also opt
+in for their own shares with a self-addressed preference (opcode 12). This works
+even when the server-wide setting is false. Peers receive the handover or removal
+notice (opcode 11) even with caching disabled. Kicks, bans and departures without
+a successor always remove the images. Incomplete uploads never transfer.
+Server shutdown resets all image state. `ServerState::image_egress_dropped()`
+exposes refused message and fan-out byte counts, and `image_cache_stats()`
+exposes cache occupancy. See the [Unity interoperability notes](../scripts/unity-interop/README.md)
+for version limits, the plugin API and reference revisions.
+
+The original bandwidth governor and cache follow BasisVR revision
 `978a4b7202f299d20e79f4893bed11c879419f0a`, specifically
 `Basis Server/BasisNetworkServer/Networking/BasisImageBandwidthGovernor.cs` and
 `BasisNetworkImageCache.cs`. Image scene payloads remain wire-compatible and

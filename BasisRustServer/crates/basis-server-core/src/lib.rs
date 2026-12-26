@@ -15,9 +15,11 @@ mod gpu_distance_types;
 mod gpu_policy;
 mod image_cache;
 mod image_governor;
+mod image_handover;
 #[cfg(test)]
 mod image_tests;
 pub mod memory_reclaim;
+mod message_registry;
 mod p2p;
 mod realtime;
 mod rest_api;
@@ -25,6 +27,7 @@ mod scene_relay;
 mod upload_budget;
 
 pub use avatar_sync::BsrProfilerSnapshot;
+pub use message_registry::ServerMessageRegistry;
 #[cfg(any(feature = "benchmark-validation", test))]
 pub use scene_relay::SceneRelaySnapshot;
 #[cfg(any(feature = "benchmark-validation", test))]
@@ -42,8 +45,8 @@ use basis_protocol::{
     io::{NetReader, NetWriter},
     login::{connection_payload_hash, did_login_transcript},
     messages::{
-        core_message_supply, decompress_permission_extras, AdminRequest, AdminRequestMode,
-        AvatarDataMessage, BasisDeserialize, BasisMessageSubscribe, BasisSerialize, BytesMessage,
+        decompress_permission_extras, AdminRequest, AdminRequestMode, AvatarDataMessage,
+        BasisDeserialize, BasisMessageSubscribe, BasisSerialize, BytesMessage,
         CameraCountdownMessage, CameraShutterSoundMessage, ChatMessage, ClientBodyFitMessage,
         ClientCameraCountdownMessage, ClientCameraPipPositionMessage, ClientCameraPipStateMessage,
         ClientMetaDataMessage, ContentShareCleanupMessage, ContentShareMessage, ContentShareType,
@@ -504,6 +507,8 @@ pub struct ServerState {
     // The public ID map remains a derived diagnostic view.
     voice_recipient_sessions: Arc<DashMap<PeerId, Arc<Vec<PeerSession>>>>,
     pub message_subscriptions: Arc<DashMap<PeerId, HashSet<u16>>>,
+    messages: Arc<ServerMessageRegistry>,
+    registry_supply: Bytes,
     uplink_delta_states: Arc<DashMap<PeerId, UplinkDeltaState>>,
     scene_egress: Arc<DashMap<PeerId, SceneEgressBucket>>,
     upload_budget: Arc<upload_budget::UploadBudget>,
@@ -616,12 +621,32 @@ impl ServerState {
     /// The configured backend is initialized once at startup. Initialization
     /// failures stop startup so enabled storage is never silently unavailable.
     pub async fn start_with_config_path_and_storage_registry(
-        mut config: ServerConfig,
+        config: ServerConfig,
         base_dir: &Path,
         config_path: &Path,
         registry: StorageBackendRegistry,
     ) -> Result<(Self, oneshot::Sender<()>)> {
+        Self::start_with_registries(
+            config,
+            base_dir,
+            config_path,
+            registry,
+            ServerMessageRegistry::default(),
+        )
+        .await
+    }
+
+    /// Bind application handlers and storage backends before accepting the first peer.
+    /// The message table stays fixed for the lifetime of this server.
+    pub async fn start_with_registries(
+        mut config: ServerConfig,
+        base_dir: &Path,
+        config_path: &Path,
+        registry: StorageBackendRegistry,
+        messages: ServerMessageRegistry,
+    ) -> Result<(Self, oneshot::Sender<()>)> {
         config.validate_startup()?;
+        let registry_supply = messages.encode_supply()?;
         // RejoinOnly's captured population is session-only; a restart unlocks it.
         if config.basis_user_restriction_mode == BasisUserRestrictionMode::RejoinOnly {
             config.basis_user_restriction_mode = BasisUserRestrictionMode::Normal;
@@ -732,6 +757,8 @@ impl ServerState {
             voice_recipients: Arc::new(DashMap::new()),
             voice_recipient_sessions: Arc::new(DashMap::new()),
             message_subscriptions: Arc::new(DashMap::new()),
+            messages: Arc::new(messages),
+            registry_supply,
             resource_operations: Arc::new(tokio::sync::Mutex::new(())),
             uplink_delta_states: Arc::new(DashMap::new()),
             scene_egress: Arc::new(DashMap::new()),
@@ -1345,10 +1372,12 @@ fn send_image_payload(
         warn!("failed to serialize image cache replay: {err}");
         return None;
     }
-    if state
-        .transport
-        .queue_reliable_ordered_session(session, channels::SCENE, writer.as_slice())
-    {
+    // Unity registers the image manager only in its direct scene handler table.
+    if state.transport.queue_reliable_ordered_session(
+        session,
+        channels::DIRECT_SCENE_SERVER,
+        writer.as_slice(),
+    ) {
         state
             .statistics
             .outbound_packets
@@ -2752,6 +2781,13 @@ pub(crate) async fn request_disconnect(
     if !state.transport.disconnect_session(session, reason).await? {
         return Ok(());
     }
+    defer_disconnect_cleanup(state, session);
+    Ok(())
+}
+
+// A handover can retire a second connection while holding its read lease.
+// Only the independent cleanup task may wait for that lease to drain.
+fn defer_disconnect_cleanup(state: &ServerState, session: &PeerSession) {
     let disconnect_tasks = state.disconnect_tasks.clone();
     let cleanup_state = state.clone();
     let session = session.clone();
@@ -2762,7 +2798,6 @@ pub(crate) async fn request_disconnect(
     let mut tasks = disconnect_tasks.lock();
     tasks.retain(|task| !task.is_finished());
     tasks.push(task);
-    Ok(())
 }
 
 async fn finalize_accept(
@@ -2852,16 +2887,13 @@ async fn finalize_accept(
         )
         .await?;
 
-    let mut registry_writer = NetWriter::new();
-    registry_writer.put_u8(channels::REGISTRY_SUB_SUPPLY);
-    core_message_supply().serialize(&mut registry_writer)?;
     state
         .transport
         .send(
             peer_id,
             channels::REGISTRY_CONTROL,
             DeliveryMethod::ReliableOrdered,
-            registry_writer.as_slice(),
+            &state.registry_supply,
         )
         .await?;
 
@@ -3112,7 +3144,7 @@ async fn handle_disconnect(state: &ServerState, session: &PeerSession, reason: D
     state.uplink_delta_states.remove(&peer);
     state.scene_egress.remove(&peer);
     state.image_governor.remove_peer(peer, session);
-    state.image_cache.lock().remove_player(peer);
+    image_handover::on_departure(state, peer).await;
     state.jiggle_buckets.lock().remove(&peer);
     if !departed_uuid.is_empty() {
         state.error_report_hashes.remove(&departed_uuid);
@@ -4263,10 +4295,21 @@ async fn handle_message(
                     .insert(peer, subscription.ids.into_iter().collect());
             }
         }
-        channels::SERVER_BOUND => {
-            state
-                .broadcast(channel, delivery, &payload, Some(peer))
-                .await;
+        channels::SERVER_BOUND
+        | channels::PLUGIN_RELIABLE
+        | channels::PLUGIN_SEQUENCED
+        | channels::PLUGIN_UNRELIABLE => {
+            if let Some(session) = session {
+                if !state
+                    .messages
+                    .dispatch(session, channel, delivery, &payload)
+                {
+                    state
+                        .statistics
+                        .protocol_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
         _ => {
             state
@@ -4279,6 +4322,15 @@ async fn handle_message(
     Ok(())
 }
 
+// An empty recipient list requests broadcast. Explicit targets, including the
+// sender, are each charged and served once in first-seen order.
+fn unique_targets(recipients: &mut Vec<PeerId>) {
+    if recipients.len() > 1 {
+        let mut seen = HashSet::with_capacity(recipients.len());
+        recipients.retain(|id| seen.insert(*id));
+    }
+}
+
 async fn relay_avatar_generic(
     state: &ServerState,
     peer: PeerId,
@@ -4287,7 +4339,8 @@ async fn relay_avatar_generic(
     payload: &[u8],
 ) -> Result<()> {
     let mut reader = NetReader::new(payload);
-    let avatar = AvatarDataMessage::deserialize(&mut reader)?;
+    let mut avatar = AvatarDataMessage::deserialize(&mut reader)?;
+    unique_targets(&mut avatar.recipients);
     let message = ServerAvatarDataMessage {
         player_id: peer,
         avatar_data_message: RemoteAvatarDataMessage {
@@ -4339,9 +4392,19 @@ async fn relay_scene_generic(
     payload: &[u8],
 ) -> Result<()> {
     let mut reader = NetReader::new(payload);
-    let scene = SceneDataMessage::deserialize(&mut reader)?;
+    let mut scene = SceneDataMessage::deserialize(&mut reader)?;
     let is_image_traffic =
         state.net_ids.find(image_cache::IMAGE_MANAGER_IDENTIFIER) == Some(scene.message_index);
+    if is_image_traffic && scene.payload.first() == Some(&image_cache::OP_PERSISTENCE) {
+        // The sender can change only its own preference. Check the original
+        // recipient count before deduplication, even with caching disabled.
+        state
+            .image_cache
+            .lock()
+            .set_persistence(peer, &scene.recipients, &scene.payload);
+        return Ok(());
+    }
+    unique_targets(&mut scene.recipients);
     let allow_animation = !is_image_traffic
         || !matches!(scene.payload.first(), Some(6 | 7 | 10))
         || image_animation_allowed(state, peer);
@@ -4368,7 +4431,9 @@ async fn relay_scene_generic(
     // Only admitted data may populate the cache. A rejected spawn must not mark
     // recipients as delivered, and a refused chunk must not bypass upload limits
     // through a later cached replay. Requests and despawns still update the cache.
-    if cache_enabled && (allowed || matches!(scene.payload.first(), Some(4 | 10))) {
+    if (cache_enabled && (allowed || matches!(scene.payload.first(), Some(4 | 10))))
+        || (is_image_traffic && allowed && scene.payload.first() == Some(&image_cache::OP_SPAWN))
+    {
         let effects = state.image_cache.lock().observe(
             peer,
             &scene.payload,
@@ -4438,8 +4503,7 @@ async fn send_to_recipients_or_broadcast(
         return Ok(());
     }
     for recipient in recipients {
-        if *recipient == peer
-            || !state.authenticated_peers.contains_key(recipient)
+        if !state.authenticated_peers.contains_key(recipient)
             || (is_p2p_offload_channel(channel) && state.p2p_broker.is_offloaded(peer, *recipient))
         {
             continue;

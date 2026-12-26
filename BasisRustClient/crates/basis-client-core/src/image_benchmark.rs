@@ -730,7 +730,7 @@ async fn send_image(
         &spawn,
     )?;
     if let Err(err) = client
-        .send_reliable_ordered(channels::SCENE, &payload)
+        .send_reliable_ordered(channels::DIRECT_SCENE_SERVER, &payload)
         .await
     {
         session.metrics.lock().unwrap().send_errors += 1;
@@ -765,7 +765,7 @@ async fn send_image(
             &chunk,
         )?;
         if let Err(err) = client
-            .send_reliable_ordered(channels::SCENE, &payload)
+            .send_reliable_ordered(channels::DIRECT_SCENE_SERVER, &payload)
             .await
         {
             session.metrics.lock().unwrap().send_errors += 1;
@@ -876,7 +876,7 @@ pub async fn run_workload(
                 &request,
             )?;
             client
-                .send_reliable_ordered(channels::SCENE, &payload)
+                .send_reliable_ordered(channels::DIRECT_SCENE_SERVER, &payload)
                 .await?;
         }
         let progress = session.snapshot("progress");
@@ -931,6 +931,53 @@ async fn finish_image_senders(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn image_sender_and_observer_require_direct_scene() {
+        use basis_transport::DeliveryMethod;
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut client = crate::tests::test_client(3, server.local_addr().unwrap()).await;
+        let session = session(4, 1, Path::new(""));
+        Arc::get_mut(&mut client).unwrap().image_benchmark = Some(session.clone());
+        client
+            .image_network_id
+            .store(77, std::sync::atomic::Ordering::Release);
+        let mut offer = vec![103, 0, 77, 0, OP_SERVER_CACHE_OFFER];
+        offer.extend_from_slice(&session.ids[0]);
+        let channel_id =
+            |channel| DeliveryMethod::channel_id(channel, DeliveryMethod::ReliableOrdered);
+        client
+            .handle_channeled(channel_id(channels::SCENE), 0, &offer)
+            .await
+            .unwrap();
+        client.observe_avatar_channel(channels::SCENE, &offer).await;
+        assert!(session.metrics.lock().unwrap().offers.is_empty());
+        client
+            .handle_channeled(channel_id(channels::DIRECT_SCENE_SERVER), 0, &offer)
+            .await
+            .unwrap();
+        assert!(session.metrics.lock().unwrap().offers.contains(&(3, 0)));
+
+        // Capture the spawn and first chunk fragment without driving a full load test.
+        let sender = crate::tests::test_client(0, server.local_addr().unwrap()).await;
+        sender
+            .image_network_id
+            .store(77, std::sync::atomic::Ordering::Release);
+        let mut sending = Box::pin(send_image(sender, session.clone(), vec![103], 100));
+        let mut buf = [0; 2048];
+        for op in [OP_SPAWN, OP_CHUNK] {
+            tokio::select! {
+                result = &mut sending => panic!("unexpected sender completion: {result:?}"),
+                result = time::timeout(Duration::from_secs(2), server.recv(&mut buf)) => {
+                    let n = result.unwrap().unwrap();
+                    assert_eq!(buf[3], channel_id(channels::DIRECT_SCENE_SERVER));
+                    let header = if buf[0] & 0x80 != 0 { 10 } else { 4 };
+                    assert_eq!(&buf[header..n][..7], &[77, 0, 1, 0, 103, 0, op]);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&session.options.output_path);
+    }
 
     #[tokio::test]
     async fn disconnected_image_sender_reports_failure_instead_of_upload_completion() {
