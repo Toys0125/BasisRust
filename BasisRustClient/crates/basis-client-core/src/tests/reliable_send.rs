@@ -1,5 +1,6 @@
 use super::test_client;
 use crate::transport::{parse_packet, ReliableSend};
+use basis_transport::wire::{build_ack_packet, ACK_BITMAP_SIZE};
 use basis_transport::{
     DeliveryMethod, PacketProperty, DEFAULT_WINDOW_SIZE, LITENETLIB_CHANNELED_HEADER_SIZE,
     LITENETLIB_FRAGMENTED_HEADER_SIZE, LITENETLIB_FRAGMENT_HEADER_SIZE, LITENETLIB_INITIAL_MTU,
@@ -59,10 +60,10 @@ async fn fragmented_reliable_matches_litenetlib_wire_and_ack_lifecycle() {
     assert_eq!(parse_packet(&buffer[..len]).unwrap().payload, boundary);
     let boundary_channel_id =
         DeliveryMethod::channel_id(boundary_channel, DeliveryMethod::ReliableOrdered);
-    let mut boundary_ack = vec![0; (DEFAULT_WINDOW_SIZE - 1) / 8 + 2];
+    let mut boundary_ack = [0; ACK_BITMAP_SIZE];
     boundary_ack[0] = 1;
     client
-        .process_ack(boundary_channel_id, 0, &boundary_ack)
+        .handle_packet(&build_ack_packet(0, boundary_channel_id, 0, &boundary_ack))
         .await
         .unwrap();
 
@@ -123,10 +124,10 @@ async fn fragmented_reliable_matches_litenetlib_wire_and_ack_lifecycle() {
     // ACK bits are absolute, and the window start is the oldest sequence still in the
     // window -- here 0, since nothing has been acknowledged yet. A window start ahead of
     // the sender's own would be rejected outright, exactly as LiteNetLib rejects it.
-    let mut middle_ack = vec![0u8; (DEFAULT_WINDOW_SIZE - 1) / 8 + 2];
+    let mut middle_ack = [0; ACK_BITMAP_SIZE];
     middle_ack[0] |= 1 << 1;
     client
-        .process_ack(channel_id, 0, &middle_ack)
+        .handle_packet(&build_ack_packet(0, channel_id, 0, &middle_ack))
         .await
         .unwrap();
     assert_eq!(client.transport.pending_reliable.lock().await.len(), 2);
@@ -135,10 +136,13 @@ async fn fragmented_reliable_matches_litenetlib_wire_and_ack_lifecycle() {
         .pending_reliable_active
         .load(Ordering::Relaxed));
 
-    let mut final_ack = vec![0u8; (DEFAULT_WINDOW_SIZE - 1) / 8 + 2];
+    let mut final_ack = [0; ACK_BITMAP_SIZE];
     final_ack[0] |= 1;
     final_ack[0] |= 1 << 2;
-    client.process_ack(channel_id, 0, &final_ack).await.unwrap();
+    client
+        .handle_packet(&build_ack_packet(0, channel_id, 0, &final_ack))
+        .await
+        .unwrap();
     assert!(client.transport.pending_reliable.lock().await.is_empty());
     assert!(!client
         .transport
@@ -160,27 +164,29 @@ async fn pending_reliable_flag_tracks_enqueue_and_final_ack() {
         .load(Ordering::Relaxed));
     assert_eq!(client.transport.pending_reliable.lock().await.len(), 1);
 
-    let mut short_ack = vec![0; (DEFAULT_WINDOW_SIZE - 1) / 8 + 1];
-    short_ack[0] = 1;
-    client.process_ack(channel_id, 0, &short_ack).await.unwrap();
-    let mut long_ack = vec![0; (DEFAULT_WINDOW_SIZE - 1) / 8 + 3];
-    long_ack[0] = 1;
-    client.process_ack(channel_id, 0, &long_ack).await.unwrap();
-    let mut invalid_sequence_ack = vec![0; (DEFAULT_WINDOW_SIZE - 1) / 8 + 2];
-    invalid_sequence_ack[0] = 1;
+    let mut bits = [0; ACK_BITMAP_SIZE];
+    bits[0] = 1;
+    let ack = build_ack_packet(0, channel_id, 0, &bits);
+    client.handle_packet(&ack[..ack.len() - 1]).await.unwrap();
+    let mut long_ack = ack.to_vec();
+    long_ack.push(0);
+    client.handle_packet(&long_ack).await.unwrap();
     client
-        .process_ack(channel_id, MAX_SEQUENCE, &invalid_sequence_ack)
+        .handle_packet(&build_ack_packet(0, channel_id, MAX_SEQUENCE, &bits))
         .await
         .unwrap();
+    client
+        .handle_packet(&build_ack_packet(1, channel_id, 0, &bits))
+        .await
+        .unwrap();
+    assert_eq!(client.hooks.packet_diagnostics.snapshot()[3], 2);
     assert_eq!(
         client.transport.pending_reliable.lock().await.len(),
         1,
-        "reject wrong ACK sizes and sequence values outside 0..32768"
+        "reject wrong ACK sizes, invalid sequence numbers and stale connection numbers"
     );
 
-    let mut ack = vec![0; (DEFAULT_WINDOW_SIZE - 1) / 8 + 2];
-    ack[0] = 1;
-    client.process_ack(channel_id, 0, &ack).await.unwrap();
+    client.handle_packet(&ack).await.unwrap();
     assert!(!client
         .transport
         .pending_reliable_active
@@ -274,11 +280,14 @@ async fn reliable_sender_holds_seq128_until_missing_zero_is_acked() {
         DEFAULT_WINDOW_SIZE + 1
     );
 
-    let mut ack = vec![0u8; (DEFAULT_WINDOW_SIZE - 1) / 8 + 2];
+    let mut ack = [0; ACK_BITMAP_SIZE];
     for sequence in 1..DEFAULT_WINDOW_SIZE {
         ack[sequence / 8] |= 1 << (sequence % 8);
     }
-    client.process_ack(channel_id, 0, &ack).await.unwrap();
+    client
+        .handle_packet(&build_ack_packet(0, channel_id, 0, &ack))
+        .await
+        .unwrap();
     assert_eq!(client.transport.pending_reliable.lock().await.len(), 2);
     assert!(
         time::timeout(Duration::from_millis(40), server.recv(&mut received))
@@ -291,7 +300,10 @@ async fn reliable_sender_holds_seq128_until_missing_zero_is_acked() {
     for sequence in 0..DEFAULT_WINDOW_SIZE {
         ack[sequence / 8] |= 1 << (sequence % 8);
     }
-    client.process_ack(channel_id, 0, &ack).await.unwrap();
+    client
+        .handle_packet(&build_ack_packet(0, channel_id, 0, &ack))
+        .await
+        .unwrap();
     let len = time::timeout(Duration::from_secs(1), server.recv(&mut received))
         .await
         .unwrap()
@@ -317,11 +329,14 @@ async fn delayed_ack_window_cannot_alias_newer_client_sequences() {
             });
         }
     }
-    let mut old_ack = vec![0u8; (DEFAULT_WINDOW_SIZE - 1) / 8 + 2];
+    let mut old_ack = [0; ACK_BITMAP_SIZE];
     for sequence in 0..10 {
         old_ack[sequence / 8] |= 1 << (sequence % 8);
     }
-    client.process_ack(channel_id, 0, &old_ack).await.unwrap();
+    client
+        .handle_packet(&build_ack_packet(0, channel_id, 0, &old_ack))
+        .await
+        .unwrap();
     let pending = client.transport.pending_reliable.lock().await;
     assert!((128..=137).all(|sequence| pending
         .iter()

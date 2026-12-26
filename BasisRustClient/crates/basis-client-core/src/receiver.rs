@@ -5,18 +5,14 @@ use crate::environment::ReceiveOptions;
 use crate::packet_diagnostics::DropReason;
 use crate::population::ManagedClients;
 use crate::shutdown::Shutdown;
-#[cfg(target_os = "linux")]
-use crate::transport::parse_packet;
-#[cfg(target_os = "linux")]
-use crate::transport::LITENETLIB_MAX_MTU;
 use crate::transport::{
     ACK_FLUSH_INTERVAL, PING_INTERVAL_TICKS, RESEND_INTERVAL_TICKS, SHARED_SNAPSHOT_REFRESH_TICKS,
 };
 #[cfg(target_os = "linux")]
-use basis_transport::DEFAULT_WINDOW_SIZE;
+use basis_transport::framing::CompactEntry;
 #[cfg(target_os = "linux")]
-use basis_transport::{
-    dotnet_utc_ticks, PacketProperty, LITENETLIB_CHANNELED_HEADER_SIZE, LITENETLIB_INITIAL_MTU,
+use basis_transport::wire::{
+    build_pong_packet, mtu_probe_reply, PacketProperty, LITENETLIB_UNRELIABLE_HEADER_SIZE,
 };
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
@@ -110,13 +106,15 @@ fn shared_batch_requires_delivery(batch: &SharedReceiveBatch) -> bool {
             .and_then(|bytes| bytes.first())
             .is_some_and(|byte| {
                 matches!(
-                    byte & 0x1f,
-                    value if value == PacketProperty::Channeled as u8
-                        || value == PacketProperty::Ack as u8
-                        || value == PacketProperty::ConnectAccept as u8
-                        || value == PacketProperty::Disconnect as u8
-                        || value == PacketProperty::PeerNotFound as u8
-                        || value == PacketProperty::InvalidProtocol as u8
+                    PacketProperty::from_byte(*byte),
+                    Some(
+                        PacketProperty::Channeled
+                            | PacketProperty::Ack
+                            | PacketProperty::ConnectAccept
+                            | PacketProperty::Disconnect
+                            | PacketProperty::PeerNotFound
+                            | PacketProperty::InvalidProtocol
+                    )
                 )
             })
     })
@@ -133,38 +131,15 @@ pub(crate) fn shared_receive_registration_matches(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn shared_receiver_mark_reliable(client: &BasisClient, bytes: &[u8]) {
-    if bytes.len() < LITENETLIB_CHANNELED_HEADER_SIZE {
-        client.record_unparsed_packet(bytes);
-        return;
-    }
-    if bytes[0] & 0x1f != PacketProperty::Channeled as u8 {
-        return;
-    }
-    let sequence = u16::from_le_bytes([bytes[1], bytes[2]]);
-    let channel_id = bytes[3];
-    client.accept_channeled_sequence(channel_id, sequence, bytes[0] & 0x80 != 0);
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn shared_receiver_send_pong(
-    client: &BasisClient,
-    fd: RawFd,
-    first_byte: u8,
-    sequence: u16,
-) {
-    let mut packet = [0u8; 11];
-    packet[0] = PacketProperty::Pong as u8 | (first_byte & 0x60);
-    packet[1..3].copy_from_slice(&sequence.to_le_bytes());
-    packet[3..11].copy_from_slice(&dotnet_utc_ticks().to_le_bytes());
-    let packet = match client.auth.seal_connected(&packet) {
-        Ok(Some(sealed)) => sealed,
-        Ok(None) => packet.to_vec(),
+fn shared_receiver_send_control(client: &BasisClient, fd: RawFd, packet: &[u8]) {
+    let sealed = match client.auth.seal_connected(packet) {
+        Ok(sealed) => sealed,
         Err(error) => {
-            warn!(connection = client.index, %error, "failed to seal shared receiver pong");
+            warn!(connection = client.index, %error, "failed to seal shared receiver control reply");
             return;
         }
     };
+    let packet = sealed.as_deref().unwrap_or(packet);
     unsafe {
         libc::send(fd, packet.as_ptr().cast(), packet.len(), libc::MSG_DONTWAIT);
     }
@@ -172,55 +147,28 @@ pub(crate) fn shared_receiver_send_pong(
 
 #[cfg(target_os = "linux")]
 pub(crate) fn shared_receiver_send_mtu_ok(client: &BasisClient, fd: RawFd, packet: &mut [u8]) {
-    let connection_number = client.transport.connection_number;
-    if !(LITENETLIB_INITIAL_MTU..=LITENETLIB_MAX_MTU).contains(&packet.len())
-        || packet[0] != (PacketProperty::MtuCheck as u8 | (connection_number << 5))
-    {
-        return;
-    }
-    let mtu = i32::from_le_bytes(packet[1..5].try_into().unwrap());
-    if usize::try_from(mtu).ok() != Some(packet.len())
-        || packet[13..packet.len() - 4].iter().any(|&byte| byte != 0)
-        || packet[packet.len() - 4..] != packet[1..5]
-    {
-        return;
-    }
-    packet[0] = (packet[0] & 0xe0) | PacketProperty::MtuOk as u8;
-    let packet = match client.auth.seal_connected(packet) {
-        Ok(Some(sealed)) => sealed,
-        Ok(None) => packet.to_vec(),
-        Err(error) => {
-            warn!(connection = client.index, %error, "failed to seal shared receiver MTU reply");
-            return;
-        }
-    };
-    unsafe {
-        libc::send(fd, packet.as_ptr().cast(), packet.len(), libc::MSG_DONTWAIT);
+    if let Some(reply) = mtu_probe_reply(packet, client.transport.connection_number) {
+        shared_receiver_send_control(client, fd, reply);
     }
 }
 
 /// Keep control packets that must reach the async client state machine. Other reliable
 /// load-sink payloads need only the persistent receive window and ACK bookkeeping.
 #[cfg(target_os = "linux")]
-fn shared_receiver_process_raw(client: &BasisClient, bytes: &[u8]) -> bool {
-    let Some(packet) = parse_packet(bytes) else {
-        client.record_unparsed_packet(bytes);
+pub(crate) fn shared_receiver_process_raw(client: &BasisClient, bytes: &[u8]) -> bool {
+    let Some(packet) = client.parse_received_packet(bytes) else {
         return false;
     };
     match packet.property {
-        PacketProperty::Ack => {
-            if packet.payload.len() != (DEFAULT_WINDOW_SIZE - 1) / 8 + 2 {
-                client
-                    .hooks
-                    .packet_diagnostics
-                    .record(client.index, DropReason::InvalidAckSize);
-                false
-            } else {
-                true
-            }
+        PacketProperty::Ack => client.bitmap_ack(bytes).is_some(),
+        PacketProperty::Ping => {
+            let pong = build_pong_packet(packet.connection_number, packet.sequence.unwrap());
+            shared_receiver_send_control(client, client.transport.socket.as_raw_fd(), &pong);
+            false
         }
         PacketProperty::Channeled => {
-            let channel = packet.channel_id.unwrap() / 4;
+            let channel_id = packet.channel_id.unwrap();
+            let channel = channel_id / 4;
             // A message may start on the dedicated receiver and finish after
             // handoff. All fragments must reach that same reassembler, even on
             // channels whose completed application payload is intentionally ignored.
@@ -248,7 +196,7 @@ fn shared_receiver_process_raw(client: &BasisClient, bytes: &[u8]) -> bool {
                 // load-sink traffic needs the receive window and ACK bookkeeping only.
                 true
             } else {
-                shared_receiver_mark_reliable(client, bytes);
+                client.accept_channeled_sequence(channel_id, packet.sequence.unwrap(), false);
                 false
             }
         }
@@ -256,145 +204,29 @@ fn shared_receiver_process_raw(client: &BasisClient, bytes: &[u8]) -> bool {
     }
 }
 
+/// Discard bulk traffic without copying it. Only raw control entries require
+/// space in the async handoff, so unreliable-only wrappers do not allocate.
 #[cfg(target_os = "linux")]
 pub(crate) fn shared_receiver_process_merged<'a>(
     client: &BasisClient,
-    fd: RawFd,
     bytes: &'a [u8],
 ) -> Vec<&'a [u8]> {
     let mut forward = Vec::new();
+    let Some(wrapper) = client.parse_received_packet(bytes) else {
+        return forward;
+    };
     let mut observation_time = None;
-    let mut pos = 1usize;
-    while pos + 2 <= bytes.len() {
-        let size = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
-        pos += 2;
-        if size == 0 || pos + size > bytes.len() {
-            client
-                .hooks
-                .packet_diagnostics
-                .record(client.index, DropReason::InvalidMerged);
-            return forward;
-        }
-        let packet = &bytes[pos..pos + size];
-        pos += size;
-        let property = packet.first().copied().unwrap_or_default() & 0x1f;
-        if matches!(
-            PacketProperty::from_byte(packet.first().copied().unwrap_or_default()),
-            Some(PacketProperty::Merged | PacketProperty::CompactMerged)
-        ) {
-            client
-                .hooks
-                .packet_diagnostics
-                .record(client.index, DropReason::InvalidMerged);
-            return forward;
-        }
-        if property == PacketProperty::Unreliable as u8 {
-            if packet.len() < 2 {
-                client.record_unparsed_packet(packet);
-            } else if let Some(diagnostics) = &client.hooks.voice_diagnostics {
-                diagnostics.receive_with_time(packet[1], &packet[2..], &mut observation_time);
+    for entry in client.merged_entries(wrapper) {
+        match entry {
+            CompactEntry::Unreliable(channel, payload) => {
+                if let Some(diagnostics) = &client.hooks.voice_diagnostics {
+                    diagnostics.receive_with_time(channel, payload, &mut observation_time);
+                }
             }
-            continue;
-        }
-        if shared_receiver_process_raw(client, packet) {
-            forward.push(packet);
-        }
-        if property == PacketProperty::Ping as u8 && packet.len() >= 3 {
-            let sequence = u16::from_le_bytes([packet[1], packet[2]]);
-            shared_receiver_send_pong(client, fd, packet[0], sequence);
-        }
-    }
-    if pos != bytes.len() {
-        client
-            .hooks
-            .packet_diagnostics
-            .record(client.index, DropReason::InvalidMerged);
-    }
-    forward
-}
-
-/// Compact unreliable entries are discarded without allocating; raw control packets
-/// survive for async dispatch, and other raw reliable entries update the ACK window.
-#[cfg(target_os = "linux")]
-pub(crate) fn shared_receiver_process_compact<'a>(
-    client: &BasisClient,
-    bytes: &'a [u8],
-) -> Vec<&'a [u8]> {
-    const LONG_LENGTH: u8 = 0x80;
-    const RAW_PACKET: u8 = 0x40;
-    let mut forward = Vec::new();
-    let mut observation_time = None;
-    let mut pos = 1usize;
-    while pos < bytes.len() {
-        if bytes.len() - pos < 2 {
-            client
-                .hooks
-                .packet_diagnostics
-                .record(client.index, DropReason::InvalidMerged);
-            return forward;
-        }
-        let tag = bytes[pos];
-        pos += 1;
-        let raw = tag & RAW_PACKET != 0;
-        if raw && tag & 0x3f != 0 {
-            client
-                .hooks
-                .packet_diagnostics
-                .record(client.index, DropReason::InvalidMerged);
-            return forward;
-        }
-        let len = if tag & LONG_LENGTH != 0 {
-            if bytes.len() - pos < 2 {
-                client
-                    .hooks
-                    .packet_diagnostics
-                    .record(client.index, DropReason::InvalidMerged);
-                return forward;
+            CompactEntry::Raw(packet) if shared_receiver_process_raw(client, packet) => {
+                forward.push(packet)
             }
-            let len = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
-            pos += 2;
-            if len <= u8::MAX as usize {
-                client
-                    .hooks
-                    .packet_diagnostics
-                    .record(client.index, DropReason::InvalidMerged);
-                return forward;
-            }
-            len
-        } else {
-            let len = bytes[pos] as usize;
-            pos += 1;
-            len
-        };
-        if len > bytes.len() - pos {
-            client
-                .hooks
-                .packet_diagnostics
-                .record(client.index, DropReason::InvalidMerged);
-            return forward;
-        }
-        let packet = &bytes[pos..pos + len];
-        pos += len;
-        if !raw {
-            if let Some(diagnostics) = &client.hooks.voice_diagnostics {
-                diagnostics.receive_with_time(tag & 0x3f, packet, &mut observation_time);
-            }
-            continue;
-        }
-        if len < 4
-            || !matches!(
-                PacketProperty::from_byte(packet[0]),
-                Some(PacketProperty::Ack | PacketProperty::Channeled)
-            )
-        {
-            client
-                .hooks
-                .packet_diagnostics
-                .record(client.index, DropReason::InvalidMerged);
-            return forward;
-        }
-        if shared_receiver_process_raw(client, packet) {
-            forward.push(packet);
+            CompactEntry::Raw(_) => {}
         }
     }
     forward
@@ -516,15 +348,14 @@ pub(crate) fn run_shared_epoll_receiver(
                 };
                 if len > 0 {
                     let len = len as usize;
-                    let property = buffer[0] & 0x1f;
                     if profile_packet_mix {
-                        packet_mix[property as usize] += 1;
+                        packet_mix[(buffer[0] & 0x1f) as usize] += 1;
                     }
 
-                    // Forward only raw packets that change client state. Bulk compact
-                    // avatar entries never allocate/copy into the Tokio handoff.
-                    let control = match property {
-                        p if p == PacketProperty::Unreliable as u8 && len >= 2 => {
+                    match PacketProperty::from_byte(buffer[0]) {
+                        Some(PacketProperty::Unreliable)
+                            if len >= LITENETLIB_UNRELIABLE_HEADER_SIZE =>
+                        {
                             if let Some(diagnostics) = &client.hooks.voice_diagnostics {
                                 if matches!(
                                     buffer[1],
@@ -532,81 +363,57 @@ pub(crate) fn run_shared_epoll_receiver(
                                         | basis_protocol::channels::VOICE_LARGE
                                         | basis_protocol::channels::SHOUT_VOICE
                                 ) {
-                                    diagnostics.receive(buffer[1], &buffer[2..len]);
+                                    diagnostics.receive(
+                                        buffer[1],
+                                        &buffer[LITENETLIB_UNRELIABLE_HEADER_SIZE..len],
+                                    );
                                     continue;
                                 }
                             }
-                            None
                         }
-                        p if p == PacketProperty::Merged as u8 => {
-                            Some(shared_receiver_process_merged(&client, fd, &buffer[..len]))
-                        }
-                        p if p == PacketProperty::CompactMerged as u8 => {
-                            Some(shared_receiver_process_compact(&client, &buffer[..len]))
-                        }
-                        p if p == PacketProperty::Channeled as u8 => {
-                            Some(if shared_receiver_process_raw(&client, &buffer[..len]) {
-                                vec![&buffer[..len]]
-                            } else {
-                                Vec::new()
-                            })
-                        }
-                        _ => None,
-                    };
-                    if let Some(control) = control {
-                        let mut flushed = false;
-                        for packet in control {
-                            let offset = batch_data.len();
-                            batch_data.extend_from_slice(packet);
-                            batch.push(SharedReceivePacket {
-                                index,
-                                fd,
-                                client: Arc::downgrade(&client),
-                                offset,
-                                len: packet.len(),
-                            });
-                            if batch.len() >= SHARED_RECEIVE_BATCH_MAX_PACKETS
-                                || batch_data.len() >= SHARED_RECEIVE_BATCH_MAX_BYTES
-                            {
-                                flushed = true;
-                                let full = SharedReceiveBatch {
-                                    data: std::mem::take(&mut batch_data),
-                                    packets: std::mem::take(&mut batch),
-                                };
-                                if !enqueue_shared_receive_batch(&batches, full) {
-                                    unsafe { libc::close(epoll_fd) };
-                                    return;
+                        Some(PacketProperty::Merged | PacketProperty::CompactMerged) => {
+                            let mut flushed = false;
+                            for packet in shared_receiver_process_merged(&client, &buffer[..len]) {
+                                let offset = batch_data.len();
+                                batch_data.extend_from_slice(packet);
+                                batch.push(SharedReceivePacket {
+                                    index,
+                                    fd,
+                                    client: Arc::downgrade(&client),
+                                    offset,
+                                    len: packet.len(),
+                                });
+                                if batch.len() >= SHARED_RECEIVE_BATCH_MAX_PACKETS
+                                    || batch_data.len() >= SHARED_RECEIVE_BATCH_MAX_BYTES
+                                {
+                                    flushed = true;
+                                    let full = SharedReceiveBatch {
+                                        data: std::mem::take(&mut batch_data),
+                                        packets: std::mem::take(&mut batch),
+                                    };
+                                    if !enqueue_shared_receive_batch(&batches, full) {
+                                        unsafe { libc::close(epoll_fd) };
+                                        return;
+                                    }
                                 }
                             }
-                        }
-                        // Finish this datagram, then give the other ready sockets a turn.
-                        if flushed {
-                            break 'ready_events;
-                        }
-                        continue;
-                    }
-                    match property {
-                        p if p == PacketProperty::Ping as u8 => {
-                            if len >= 3 {
-                                let sequence = u16::from_le_bytes([buffer[1], buffer[2]]);
-                                shared_receiver_send_pong(&client, fd, buffer[0], sequence);
-                            } else {
-                                client.record_unparsed_packet(&buffer[..len]);
+                            // Finish this datagram, then give the other ready sockets a turn.
+                            if flushed {
+                                break 'ready_events;
                             }
                             continue;
                         }
-                        p if p == PacketProperty::MtuCheck as u8 => {
+                        Some(PacketProperty::MtuCheck) => {
                             shared_receiver_send_mtu_ok(&client, fd, &mut buffer[..len]);
                             continue;
                         }
-                        p if p == PacketProperty::Pong as u8
-                            || p == PacketProperty::MtuOk as u8 =>
-                        {
-                            if property == PacketProperty::Pong as u8 && len < 11 {
-                                client.record_unparsed_packet(&buffer[..len]);
-                            }
-                            continue;
-                        }
+                        Some(PacketProperty::MtuOk) => continue,
+                        Some(
+                            PacketProperty::Channeled
+                            | PacketProperty::Ack
+                            | PacketProperty::Ping
+                            | PacketProperty::Pong,
+                        ) if !shared_receiver_process_raw(&client, &buffer[..len]) => continue,
                         _ => {}
                     }
 
@@ -866,7 +673,7 @@ mod shared_handoff_tests {
                     let n = server.recv(&mut packet).await.unwrap();
                     if PacketProperty::from_byte(packet[0]) == Some(PacketProperty::Ack) {
                         assert_eq!(&packet[..4], &[PacketProperty::Ack as u8, 0, 0, channel]);
-                        assert_eq!(n, 4 + (DEFAULT_WINDOW_SIZE - 1) / 8 + 2);
+                        assert_eq!(n, basis_transport::wire::ACK_PACKET_SIZE);
                         // Sequence one must preserve the bit recorded by the dedicated receiver.
                         assert_eq!(packet[4], (1 << (sequence + 1)) - 1);
                         break;

@@ -1,6 +1,9 @@
-use basis_transport::{
-    relative_sequence, DeliveryMethod, PacketProperty, DEFAULT_WINDOW_SIZE, MAX_SEQUENCE,
+use basis_transport::wire::{
+    build_ack_packet, build_reliable_sequenced_ack, relative_sequence, DeliveryMethod,
+    ACK_BITMAP_SIZE, ACK_PACKET_SIZE, DEFAULT_WINDOW_SIZE, LITENETLIB_CHANNELED_HEADER_SIZE,
+    LITENETLIB_FRAGMENTED_HEADER_SIZE, LITENETLIB_FRAGMENT_HEADER_SIZE, MAX_SEQUENCE,
 };
+pub(crate) use basis_transport::wire::{parse_packet, LITENETLIB_MAX_MTU};
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -8,7 +11,6 @@ use std::{
 };
 use tokio::sync::Notify;
 
-pub(crate) const LITENETLIB_MAX_MTU: usize = 1432;
 /// LiteNetLib's `NetManager.UpdateTime` default, and so the cadence at which accumulated ACKs
 /// are flushed. This is the number that matters for throughput: it bounds how long a received
 /// packet waits to be acknowledged, and the sender's 128-deep window cannot refill faster.
@@ -24,58 +26,10 @@ pub(crate) const PING_INTERVAL_TICKS: usize = 100;
 pub(crate) const SHARED_SNAPSHOT_REFRESH_TICKS: usize = 64;
 pub(crate) const INITIAL_START_ATTEMPTS: usize = 3;
 const MAX_REASSEMBLIES: usize = DEFAULT_WINDOW_SIZE / 2;
-const MAX_REASSEMBLY_BYTES: usize = DEFAULT_WINDOW_SIZE * (LITENETLIB_MAX_MTU - 10);
+const MAX_FRAGMENT_SIZE: usize = LITENETLIB_MAX_MTU - LITENETLIB_FRAGMENTED_HEADER_SIZE;
+const MAX_REASSEMBLY_BYTES: usize = DEFAULT_WINDOW_SIZE * MAX_FRAGMENT_SIZE;
 const MAX_REASSEMBLY_PARTS: usize = 128;
 const FRAGMENT_EXPIRY: Duration = Duration::from_secs(10);
-pub(crate) const SOCKET_BUFFER_SIZE: usize = 32 * 1024 * 1024;
-pub(crate) const SOCKET_TTL: u32 = 255;
-#[derive(Debug, Clone)]
-pub(crate) struct ParsedPacket<'a> {
-    pub(crate) property: PacketProperty,
-    #[allow(dead_code)]
-    pub(crate) connection_number: u8,
-    pub(crate) sequence: Option<u16>,
-    pub(crate) channel_id: Option<u8>,
-    pub(crate) payload: &'a [u8],
-}
-
-pub(crate) fn parse_packet(bytes: &[u8]) -> Option<ParsedPacket<'_>> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let property = PacketProperty::from_byte(bytes[0])?;
-    let connection_number = (bytes[0] & 0x60) >> 5;
-    let header = match property {
-        PacketProperty::Unreliable => 2,
-        PacketProperty::Channeled | PacketProperty::Ack => 4,
-        PacketProperty::Ping => 3,
-        PacketProperty::Pong => 11,
-        PacketProperty::ConnectAccept => 15,
-        PacketProperty::Disconnect => 9,
-        _ => 1,
-    };
-    if bytes.len() < header {
-        return None;
-    }
-    let sequence = match property {
-        PacketProperty::Channeled
-        | PacketProperty::Ack
-        | PacketProperty::Ping
-        | PacketProperty::Pong => Some(u16::from_le_bytes([bytes[1], bytes[2]])),
-        _ => None,
-    };
-    let channel_id = match property {
-        PacketProperty::Channeled | PacketProperty::Ack => Some(bytes[3]),
-        _ => None,
-    };
-    Some(ParsedPacket {
-        property,
-        connection_number,
-        sequence,
-        channel_id,
-        payload: &bytes[header..],
-    })
-}
 
 #[derive(Clone)]
 pub(crate) struct MaintenanceOptions {
@@ -150,20 +104,18 @@ impl ReliableFragmentReassembler {
             // permanently incomplete message with no way to request its missing pieces.
             return self.invalid("expired assembly");
         }
-        if payload.len() <= 6 {
+        if payload.len() <= LITENETLIB_FRAGMENT_HEADER_SIZE {
             return self.invalid("short header");
         }
         let id = u16::from_le_bytes([payload[0], payload[1]]);
         let part = u16::from_le_bytes([payload[2], payload[3]]) as usize;
         let total = u16::from_le_bytes([payload[4], payload[5]]) as usize;
-        let data = &payload[6..];
+        let data = &payload[LITENETLIB_FRAGMENT_HEADER_SIZE..];
         // LiteNetLib derives fragment data length from the negotiated MTU. A peer may
         // therefore send smaller pieces than our own sender's fixed 1014-byte pieces.
-        let max_fragment_size = LITENETLIB_MAX_MTU - 10; // packet and fragment headers
         if !(2..=MAX_REASSEMBLY_PARTS).contains(&total)
             || part >= total
-            || data.is_empty()
-            || data.len() > max_fragment_size
+            || data.len() > MAX_FRAGMENT_SIZE
         {
             return self.invalid("invalid part bounds");
         }
@@ -250,6 +202,24 @@ impl ReliableFragmentReassembler {
     }
 }
 
+/// A completed ACK can outlive the receive lock without a per-packet allocation.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OutgoingAck {
+    Sequenced([u8; LITENETLIB_CHANNELED_HEADER_SIZE]),
+    Bitmap([u8; ACK_PACKET_SIZE]),
+}
+
+impl OutgoingAck {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Sequenced(bytes) => bytes,
+            Self::Bitmap(bytes) => bytes,
+        }
+    }
+}
+
+const _: () = assert!(DEFAULT_WINDOW_SIZE == u128::BITS as usize);
+
 /// Mirror of the receive side of LiteNetLib's `ReliableChannel`.
 ///
 /// Two details are load-bearing for wire compatibility, and both are easy to get wrong:
@@ -311,14 +281,25 @@ impl ReliableReceiveState {
         true
     }
 
-    pub(crate) fn ack_for_channel(&self, channel_id: u8) -> Option<(u16, Vec<u8>)> {
+    pub(crate) fn ack_for_channel(
+        &self,
+        connection_number: u8,
+        channel_id: u8,
+    ) -> Option<OutgoingAck> {
         if DeliveryMethod::from_channel_id(channel_id) == DeliveryMethod::ReliableSequenced {
-            Some((
+            Some(OutgoingAck::Sequenced(build_reliable_sequenced_ack(
+                connection_number,
+                channel_id,
                 self.latest_sequenced[usize::from(channel_id / 4)],
-                Vec::new(),
-            ))
+            )))
         } else {
-            self.ack_window(channel_id)
+            let (start, bits) = self.ack_window(channel_id)?;
+            Some(OutgoingAck::Bitmap(build_ack_packet(
+                connection_number,
+                channel_id,
+                start,
+                &bits,
+            )))
         }
     }
 
@@ -371,17 +352,16 @@ impl ReliableReceiveState {
     ///
     /// The whole window goes out every time, exactly as LiteNetLib sends its accumulated
     /// `_outgoingAcks`, so one datagram can acknowledge a whole run of packets.
-    pub(crate) fn ack_window(&self, channel_id: u8) -> Option<(u16, Vec<u8>)> {
+    pub(crate) fn ack_window(&self, channel_id: u8) -> Option<(u16, [u8; ACK_BITMAP_SIZE])> {
         let index = channel_id as usize;
         if !self.started[index] {
             return None;
         }
-        let mut bits = vec![0u8; (DEFAULT_WINDOW_SIZE - 1) / 8 + 2];
-        for offset in 0..DEFAULT_WINDOW_SIZE {
-            if self.received[index] & (1u128 << offset) != 0 {
-                bits[offset / 8] |= 1 << (offset % 8);
-            }
-        }
+        // The absolute sequence mask is already in wire bit order. Leave the
+        // trailing LiteNetLib padding byte zero.
+        let mut bits = [0; ACK_BITMAP_SIZE];
+        let mask = self.received[index].to_le_bytes();
+        bits[..mask.len()].copy_from_slice(&mask);
         Some((self.window_start[index], bits))
     }
 
@@ -406,6 +386,8 @@ impl ReliableReceiveState {
 #[cfg(test)]
 mod fragment_tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use basis_transport::wire::PacketProperty;
 
     fn packet(id: u16, part: usize, total: usize, data: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(6 + data.len());
@@ -421,7 +403,7 @@ mod fragment_tests {
         let source = (0..(16 * 1024 + 29))
             .map(|i| (i % 251) as u8)
             .collect::<Vec<_>>();
-        for (id, fragment_size) in [500, 1014, LITENETLIB_MAX_MTU - 10].into_iter().enumerate() {
+        for (id, fragment_size) in [500, 1014, MAX_FRAGMENT_SIZE].into_iter().enumerate() {
             let fragments = source.chunks(fragment_size).collect::<Vec<_>>();
             let total = fragments.len();
             let mut receiver = ReliableFragmentReassembler::default();
@@ -596,7 +578,7 @@ mod fragment_tests {
         let last = packet(1);
         let mut compact = vec![PacketProperty::CompactMerged as u8, 0x40, last.len() as u8];
         compact.extend(&last);
-        let forwarded = crate::receiver::shared_receiver_process_compact(&client, &compact);
+        let forwarded = crate::receiver::shared_receiver_process_merged(&client, &compact);
         assert_eq!(
             forwarded.len(),
             1,

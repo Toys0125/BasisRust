@@ -1,8 +1,5 @@
-use crate::transport::LITENETLIB_MAX_MTU;
-use crate::transport::{SOCKET_BUFFER_SIZE, SOCKET_TTL};
 use anyhow::{anyhow, Result};
-use basis_transport::PacketProperty;
-use basis_transport::LITENETLIB_INITIAL_MTU;
+use basis_transport::wire::{validate_mtu_probe, PacketProperty, SOCKET_BUFFER_SIZE, SOCKET_TTL};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 #[cfg(target_os = "linux")]
@@ -24,22 +21,13 @@ pub(crate) fn any_local_addr(remote: SocketAddr) -> SocketAddr {
 }
 
 pub(crate) fn mtu_probe_reply(packet: &[u8], connection_number: u8) -> Option<Vec<u8>> {
-    // Match Linux's shared receiver: only echo a complete LiteNetLib probe so
-    // the server can safely increase its per-peer datagram packing limit.
-    if !(LITENETLIB_INITIAL_MTU..=LITENETLIB_MAX_MTU).contains(&packet.len())
-        || packet[0] != (PacketProperty::MtuCheck as u8 | (connection_number << 5))
-    {
-        return None;
-    }
-    let mtu = i32::from_le_bytes(packet[1..5].try_into().ok()?);
-    if usize::try_from(mtu).ok() != Some(packet.len())
-        || packet[13..packet.len() - 4].iter().any(|&byte| byte != 0)
-        || packet[packet.len() - 4..] != packet[1..5]
-    {
+    // Async dispatch borrows the datagram, including probes inside a Merged
+    // packet. Only copy a validated probe, leaving the receive buffer intact.
+    if !validate_mtu_probe(packet, connection_number) {
         return None;
     }
     let mut reply = packet.to_vec();
-    reply[0] = (reply[0] & 0xe0) | PacketProperty::MtuOk as u8;
+    reply[0] = PacketProperty::MtuOk as u8 | (connection_number << 5);
     Some(reply)
 }
 

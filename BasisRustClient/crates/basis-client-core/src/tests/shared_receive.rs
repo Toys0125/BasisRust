@@ -1,14 +1,15 @@
 //! Linux shared UDP receive, handoff and load-sink filtering.
 use super::{test_client, test_client_with_voice_diagnostics};
 use crate::receiver::{
-    shared_maintenance_loop, shared_receive_registration_matches, shared_receiver_mark_reliable,
-    shared_receiver_process_compact, shared_receiver_process_merged, shared_receiver_send_mtu_ok,
+    shared_maintenance_loop, shared_receive_registration_matches, shared_receiver_process_merged,
+    shared_receiver_process_raw, shared_receiver_send_mtu_ok,
 };
 use crate::shutdown::Shutdown;
 use crate::transport::{parse_packet, LITENETLIB_MAX_MTU};
 use basis_protocol::channels;
 use basis_protocol::io::NetWriter;
 use basis_protocol::messages::{BasisSerialize, ClientMetaDataMessage};
+use basis_transport::wire::{build_ack_packet, ACK_BITMAP_SIZE};
 use basis_transport::{
     DeliveryMethod, PacketProperty, LITENETLIB_INITIAL_MTU, RELIABLE_FRAGMENT_PAYLOAD_SIZE,
 };
@@ -36,14 +37,11 @@ async fn shared_sink_reliable_sequenced_acks_through_receive_handoff() {
 
     let mut classic = vec![PacketProperty::Merged as u8, 4, 0];
     classic.extend_from_slice(&packet);
-    assert!(
-        shared_receiver_process_merged(&client, client.transport.socket.as_raw_fd(), &classic)
-            .is_empty()
-    );
+    assert!(shared_receiver_process_merged(&client, &classic).is_empty());
     assert!(client.transport.ack_pending.swap(false, Ordering::Relaxed));
     let mut compact = vec![PacketProperty::CompactMerged as u8, 0x40, 4];
     compact.extend_from_slice(&[PacketProperty::Channeled as u8, 3, 0, channel]);
-    assert!(shared_receiver_process_compact(&client, &compact).is_empty());
+    assert!(shared_receiver_process_merged(&client, &compact).is_empty());
     assert!(client.transport.ack_pending.swap(false, Ordering::Relaxed));
     client.flush_acks().await.unwrap();
     let mut buffer = [0; 32];
@@ -54,14 +52,15 @@ async fn shared_sink_reliable_sequenced_acks_through_receive_handoff() {
     assert_eq!(&buffer[..len], &[PacketProperty::Ack as u8, 4, 0, channel]);
 
     let plain = DeliveryMethod::channel_id(channels::VOICE, DeliveryMethod::Sequenced);
-    shared_receiver_mark_reliable(&client, &[PacketProperty::Channeled as u8, 4, 0, plain]);
+    assert!(!shared_receiver_process_raw(
+        &client,
+        &[PacketProperty::Channeled as u8, 4, 0, plain]
+    ));
     assert!(!client.transport.ack_pending.load(Ordering::Relaxed));
 }
 
 #[tokio::test]
 async fn shared_receive_rejects_nested_merged_containers() {
-    use std::os::fd::AsRawFd;
-
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = test_client(1, server.local_addr().unwrap()).await;
     let initial_drops = client.hooks.packet_diagnostics.snapshot()[4];
@@ -71,12 +70,7 @@ async fn shared_receive_rejects_nested_merged_containers() {
         let mut outer = vec![PacketProperty::Merged as u8];
         outer.extend_from_slice(&(nested.len() as u16).to_le_bytes());
         outer.extend_from_slice(&nested);
-        assert!(shared_receiver_process_merged(
-            &client,
-            client.transport.socket.as_raw_fd(),
-            &outer
-        )
-        .is_empty());
+        assert!(shared_receiver_process_merged(&client, &outer).is_empty());
     }
     assert_eq!(
         client.hooks.packet_diagnostics.snapshot()[4] - initial_drops,
@@ -87,9 +81,6 @@ async fn shared_receive_rejects_nested_merged_containers() {
 
 #[tokio::test]
 async fn linux_voice_sink_preserves_standalone_and_merged_voice() {
-    use crate::receiver::{shared_receiver_process_compact, shared_receiver_process_merged};
-    use std::os::fd::AsRawFd;
-
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = test_client_with_voice_diagnostics(4, server.local_addr().unwrap(), true).await;
     let addr = (
@@ -139,16 +130,8 @@ async fn linux_voice_sink_preserves_standalone_and_merged_voice() {
         .unwrap();
         assert_eq!(&buf[..len], frame);
         match PacketProperty::from_byte(frame[0]).unwrap() {
-            PacketProperty::Merged => {
-                assert!(shared_receiver_process_merged(
-                    &client,
-                    client.transport.socket.as_raw_fd(),
-                    frame
-                )
-                .is_empty())
-            }
-            PacketProperty::CompactMerged => {
-                assert!(shared_receiver_process_compact(&client, frame).is_empty())
+            PacketProperty::Merged | PacketProperty::CompactMerged => {
+                assert!(shared_receiver_process_merged(&client, frame).is_empty())
             }
             _ => client.handle_packet(frame).await.unwrap(),
         }
@@ -231,15 +214,12 @@ async fn shared_receive_keeps_one_reliable_window_across_merged_and_compact_pack
     // The shared epoll fast path handles Merged and CompactMerged reliably, updating
     // the same persistent window while discarding application payload for load sinks.
     let seq1 = vec![PacketProperty::Channeled as u8, 1, 0, channel_id, 0];
-    shared_receiver_mark_reliable(&client, &seq1);
+    assert!(!shared_receiver_process_raw(&client, &seq1));
     let seq2 = vec![PacketProperty::Channeled as u8, 2, 0, channel_id, 0];
     let mut merged = vec![PacketProperty::Merged as u8];
     merged.extend_from_slice(&(seq2.len() as u16).to_le_bytes());
     merged.extend_from_slice(&seq2);
-    assert!(
-        shared_receiver_process_merged(&client, client.transport.socket.as_raw_fd(), &merged)
-            .is_empty()
-    );
+    assert!(shared_receiver_process_merged(&client, &merged).is_empty());
     assert!(client.transport.ack_pending.load(Ordering::Relaxed));
 
     // Compact unreliable-only traffic remains allocation-free and produces no handoff.
@@ -249,7 +229,7 @@ async fn shared_receive_keeps_one_reliable_window_across_merged_and_compact_pack
         1,
         7,
     ];
-    assert!(shared_receiver_process_compact(&client, &compact_unreliable).is_empty());
+    assert!(shared_receiver_process_merged(&client, &compact_unreliable).is_empty());
 
     // A CompactMerged raw SCENE packet participates in the same ACK bitmap.
     let scene_channel =
@@ -257,7 +237,7 @@ async fn shared_receive_keeps_one_reliable_window_across_merged_and_compact_pack
     let seq3 = vec![PacketProperty::Channeled as u8, 3, 0, scene_channel, 0];
     let mut compact = vec![PacketProperty::CompactMerged as u8, 0x40, seq3.len() as u8];
     compact.extend_from_slice(&seq3);
-    assert!(shared_receiver_process_compact(&client, &compact).is_empty());
+    assert!(shared_receiver_process_merged(&client, &compact).is_empty());
 
     let clients = Arc::new(Mutex::new(vec![Arc::clone(&client)]));
     let refresh = Arc::new(Notify::new());
@@ -300,7 +280,7 @@ async fn shared_receive_keeps_one_reliable_window_across_merged_and_compact_pack
     assert_eq!(buffer[4] & 0b1000, 0b1000);
 
     // A duplicate CompactMerged packet is ACKed from the accumulated window.
-    assert!(shared_receiver_process_compact(&client, &compact).is_empty());
+    assert!(shared_receiver_process_merged(&client, &compact).is_empty());
     assert!(client.transport.ack_pending.load(Ordering::Relaxed));
     client.transport.ack_pending.store(false, Ordering::Relaxed);
     client.flush_acks().await.unwrap();
@@ -372,18 +352,16 @@ async fn shared_receive_hands_critical_reliable_packets_to_normal_dispatch() {
         metadata.into_vec(),
     ]
     .concat();
-    let mut ack = vec![PacketProperty::Ack as u8, 0, 0, auth_channel];
-    let mut ack_bits = vec![0; (basis_transport::DEFAULT_WINDOW_SIZE - 1) / 8 + 2];
+    let mut ack_bits = [0; ACK_BITMAP_SIZE];
     ack_bits[0] = 1;
-    ack.extend_from_slice(&ack_bits);
+    let ack = build_ack_packet(0, auth_channel, 0, &ack_bits);
 
     let mut merged = vec![PacketProperty::Merged as u8];
     for packet in [&ack[..], &auth[..], &metadata_packet[..]] {
         merged.extend_from_slice(&(packet.len() as u16).to_le_bytes());
         merged.extend_from_slice(packet);
     }
-    let handoff =
-        shared_receiver_process_merged(&client, client.transport.socket.as_raw_fd(), &merged);
+    let handoff = shared_receiver_process_merged(&client, &merged);
     assert_eq!(handoff, vec![&ack[..], &auth[..], &metadata_packet[..]]);
     assert!(client.metadata_state().is_none());
     assert!(!client.transport.ack_pending.load(Ordering::Relaxed));
@@ -407,7 +385,7 @@ async fn shared_receive_hands_critical_reliable_packets_to_normal_dispatch() {
     ];
     let mut compact = vec![PacketProperty::CompactMerged as u8, 0x40, delta.len() as u8];
     compact.extend_from_slice(&delta);
-    let handoff = shared_receiver_process_compact(&client, &compact);
+    let handoff = shared_receiver_process_merged(&client, &compact);
     assert_eq!(handoff, vec![&delta[..]]);
     assert!(!client.reliable_receive_state().unwrap().started[delta_channel as usize]);
     client.handle_packet(handoff[0]).await.unwrap();
@@ -447,8 +425,7 @@ async fn shared_receive_dispatches_single_and_batched_net_id_assignments() {
     let mut merged = vec![PacketProperty::Merged as u8];
     merged.extend_from_slice(&(single.len() as u16).to_le_bytes());
     merged.extend_from_slice(&single);
-    let handoff =
-        shared_receiver_process_merged(&client, client.transport.socket.as_raw_fd(), &merged);
+    let handoff = shared_receiver_process_merged(&client, &merged);
     assert_eq!(handoff, vec![&single[..]]);
     assert!(!client.reliable_receive_state().unwrap().started[single_channel as usize]);
     client.handle_packet(handoff[0]).await.unwrap();
@@ -476,7 +453,7 @@ async fn shared_receive_dispatches_single_and_batched_net_id_assignments() {
     let batch = channel_packet(batch_channel, 1, batch_payload.as_slice());
     let mut compact = vec![PacketProperty::CompactMerged as u8, 0x40, batch.len() as u8];
     compact.extend_from_slice(&batch);
-    let handoff = shared_receiver_process_compact(&client, &compact);
+    let handoff = shared_receiver_process_merged(&client, &compact);
     assert_eq!(handoff, vec![&batch[..]]);
     assert!(!client.reliable_receive_state().unwrap().started[batch_channel as usize]);
     client.handle_packet(handoff[0]).await.unwrap();
@@ -512,7 +489,7 @@ async fn shared_receive_keeps_scene_reliable_only_for_scene_observers() {
     let wire = scene_packet(1);
     let mut compact = vec![PacketProperty::CompactMerged as u8, 0x40, wire.len() as u8];
     compact.extend_from_slice(&wire);
-    let handoff = shared_receiver_process_compact(&observer, &compact);
+    let handoff = shared_receiver_process_merged(&observer, &compact);
     assert_eq!(handoff, vec![&wire[..]]);
     let scene_channel =
         DeliveryMethod::channel_id(channels::SCENE, DeliveryMethod::ReliableOrdered);
@@ -540,7 +517,7 @@ async fn shared_receive_keeps_scene_reliable_only_for_scene_observers() {
         cache_wire.len() as u8,
     ];
     cache_container.extend_from_slice(&cache_wire);
-    assert!(shared_receiver_process_compact(&observer, &cache_container).is_empty());
+    assert!(shared_receiver_process_merged(&observer, &cache_container).is_empty());
     assert!(observer.reliable_receive_state().unwrap().started[cache_channel as usize]);
 
     // Ordinary load sinks still ACK the reliable scene packet without handing its body
@@ -550,10 +527,7 @@ async fn shared_receive_keeps_scene_reliable_only_for_scene_observers() {
     let mut merged = vec![PacketProperty::Merged as u8];
     merged.extend_from_slice(&(wire.len() as u16).to_le_bytes());
     merged.extend_from_slice(&wire);
-    assert!(
-        shared_receiver_process_merged(&sink, sink.transport.socket.as_raw_fd(), &merged)
-            .is_empty()
-    );
+    assert!(shared_receiver_process_merged(&sink, &merged).is_empty());
     assert!(sink.reliable_receive_state().unwrap().started[scene_channel as usize]);
 }
 
@@ -636,15 +610,7 @@ async fn shared_receive_hands_fragmented_scene_and_cache_to_image_benchmark_clie
                 compact.extend_from_slice(&packet);
                 compact
             };
-            let handoff = if index % 2 == 0 {
-                shared_receiver_process_merged(
-                    &client,
-                    client.transport.socket.as_raw_fd(),
-                    &container,
-                )
-            } else {
-                shared_receiver_process_compact(&client, &container)
-            };
+            let handoff = shared_receiver_process_merged(&client, &container);
             assert_eq!(
                 handoff.len(),
                 1,
@@ -801,12 +767,15 @@ async fn connect_accept_filters_non_observers_only() {
 async fn shared_receive_drop_diagnostics_preserve_reliable_prefix() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = test_client(1, server.local_addr().unwrap()).await;
-    shared_receiver_mark_reliable(&client, &[PacketProperty::Channeled as u8]);
+    assert!(!shared_receiver_process_raw(
+        &client,
+        &[PacketProperty::Channeled as u8]
+    ));
     let child = [PacketProperty::Channeled as u8, 0, 0, 74];
     let mut merged = vec![PacketProperty::Merged as u8, 4, 0];
     merged.extend_from_slice(&child);
     merged.push(0);
-    shared_receiver_process_merged(&client, client.transport.socket.as_raw_fd(), &merged);
+    shared_receiver_process_merged(&client, &merged);
     assert_eq!(
         client.hooks.packet_diagnostics.snapshot(),
         [0, 0, 1, 0, 1, 0]

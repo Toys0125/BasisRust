@@ -67,10 +67,20 @@ fn reliable_sequenced_wrap_and_independent_channels_match_litenetlib() {
         assert!(state.mark_reliable(channel, sequence));
     }
     assert!(!state.mark_reliable(channel, MAX_SEQUENCE - 1));
-    assert_eq!(state.ack_for_channel(channel), Some((0, vec![])));
+    let expected = [PacketProperty::Ack as u8 | (2 << 5), 0, 0, channel];
+    assert_eq!(
+        state.ack_for_channel(2, channel).unwrap().as_bytes(),
+        expected
+    );
     assert!(state.mark_reliable(channel + 4, 5));
-    assert_eq!(state.ack_for_channel(channel), Some((0, vec![])));
-    assert_eq!(state.ack_for_channel(channel + 4), Some((5, vec![])));
+    assert_eq!(
+        state.ack_for_channel(2, channel).unwrap().as_bytes(),
+        expected
+    );
+    assert_eq!(
+        state.ack_for_channel(2, channel + 4).unwrap().as_bytes(),
+        [PacketProperty::Ack as u8 | (2 << 5), 5, 0, channel + 4]
+    );
 }
 
 #[test]
@@ -103,10 +113,8 @@ fn reliable_receive_first_packet_after_lost_zero_matches_csharp_window() {
     let (window_start, bits) = state.ack_window(CHANNEL).unwrap();
     assert_eq!(window_start, 0);
     assert_eq!(bits[0] & 0b10, 0b10);
-    let mut first_ack = vec![PacketProperty::Ack as u8, 0, 0, CHANNEL, 2];
-    first_ack.resize(21, 0);
     assert_eq!(
-        first_ack,
+        state.ack_for_channel(0, CHANNEL).unwrap().as_bytes(),
         hex_bytes("0200004a0200000000000000000000000000000000")
     );
 
@@ -116,10 +124,8 @@ fn reliable_receive_first_packet_after_lost_zero_matches_csharp_window() {
     let (window_start, bits) = state.ack_window(CHANNEL).unwrap();
     assert_eq!(window_start, 0);
     assert_eq!(bits[0] & 0b11, 0b11);
-    let mut recovered_ack = vec![PacketProperty::Ack as u8, 0, 0, CHANNEL, 3];
-    recovered_ack.resize(21, 0);
     assert_eq!(
-        recovered_ack,
+        state.ack_for_channel(0, CHANNEL).unwrap().as_bytes(),
         hex_bytes("0200004a0300000000000000000000000000000000")
     );
 
