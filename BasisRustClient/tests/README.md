@@ -26,6 +26,12 @@ discovers them automatically.
   peer, and inspect the real client's observer CSV for applied state and decode
   errors. Verify voice sender ID, sequence, silence count, and unchanged Opus bytes
   in both forwarding directions.
+- Observer ID publication before the start marker with sender diagnostics
+  disabled, plus per-client nominal intervals under mixed avatar cadence.
+- Scene traffic over reliable and unreliable relays, shutdown during a long
+  scene interval, and client disconnection after CSV reporting errors.
+- Additional avatar data and 16 KiB persistence uploads, including verification
+  with shared receive enabled and disabled.
 
 The fixture owns a temporary directory, ephemeral loopback sockets, a supervised
 client process, and a supervised forwarding task tree. Readiness is based on packet
@@ -39,6 +45,17 @@ assertion/deadline regression verifies this failure path. `Drop` remains a
 best-effort fallback for cancellation. Voice input is a
 locally generated mono Ogg Opus silence stream; no user audio, FFmpeg, GPU, audio
 device, Unity installation, fixed ports, or external server is required.
+
+## Core tests
+
+The [core test modules](../crates/basis-client-core/src/tests/mod.rs) group
+the cross-module regressions by domain. The three profiling tests remain
+ignored by default. Run a focused suite from the repository root with
+`cargo test --manifest-path BasisRustClient/Cargo.toml -p basis-client-core tests::observer::`.
+The `tests::shared_receive::` suite runs on Linux. On Unix, the voice tests
+also exercise cancellation and progress reporting with a temporary encoder
+stand-in. Use `-p basis-client-core --no-default-features` to check the
+library independently of the executable's `clap` feature.
 
 ## Pinned evidence and limits
 

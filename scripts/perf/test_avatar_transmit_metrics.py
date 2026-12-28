@@ -5,7 +5,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from avatar_tuning import interpolate_health_counter, server_udp_metrics
+from harness.analysis import interpolate_health_counter, server_udp_metrics, summarize
+from harness.server import OBSERVER_FILE, OBSERVER_ID
 
 
 def sample(time, bytes_in, bytes_out):
@@ -94,8 +95,37 @@ class ServerTransmitMetricsTests(unittest.TestCase):
             commands = {'server': ['/server'], 'client': ['/client', '--x', '/client-config'],
                         'server_environment': entry['server_settings'], 'client_environment': {}}
             (capture / 'commands.json').write_text(json.dumps(commands))
-            with patch('avatar_tuning.sha256', return_value='same'):
-                result = __import__('avatar_tuning').summarize(capture, experiment, entry)
+            with patch('harness.analysis.sha256', return_value='same'):
+                with patch.object(pathlib.Path, 'open', autospec=True, side_effect=pathlib.Path.open) as opened:
+                    result = summarize(capture, experiment, entry)
+                    inputs = [call.args[0].name for call in opened.call_args_list]
+                    for name in ('run.json', 'samples.jsonl', 'observer.csv', 'observer.sender.csv',
+                                 'server-pairs.global.csv', 'commands.json'):
+                        self.assertEqual(inputs.count(name), 1, name)
+                # Historical fixed-ID manifests still load. Current captures must
+                # wire both processes to the same election file for this run.
+                self.assertNotIn('observer_file_provenance', result['checks'])
+                observer = str(capture / 'observer.id')
+                for client, server, valid in ((observer, observer, True), ('other', observer, False),
+                                              (observer, 'other', False), (observer, None, False)):
+                    current = dict(commands, client_environment={OBSERVER_FILE: client},
+                                   server_environment=dict(entry['server_settings']))
+                    if server:
+                        current['server_environment'][OBSERVER_FILE] = server
+                    (capture / 'commands.json').write_text(json.dumps(current))
+                    checks = summarize(capture, experiment, entry)['checks']
+                    self.assertEqual(checks['observer_file_provenance'], valid)
+                    self.assertTrue(checks['setting_provenance'])
+                for kind, fallback, valid in (('revisions', '0', True), ('revisions', '9', False),
+                                              ('settings', '0', False)):
+                    current = dict(commands, client_environment={OBSERVER_FILE: observer},
+                                   server_environment={**entry['server_settings'], OBSERVER_FILE: observer,
+                                                       OBSERVER_ID: fallback})
+                    (capture / 'commands.json').write_text(json.dumps(current))
+                    checked = summarize(capture, dict(experiment, comparison_kind=kind),
+                                        dict(entry, variant='baseline'))
+                    self.assertEqual(checked['checks']['observer_file_provenance'], valid)
+                (capture / 'commands.json').write_text(json.dumps(commands))
 
             # One moving peer stays outside the observation radius for the whole window.
             far = dict(obs, near_peers='0', missing_expected_peers='1', gap_p50_ms='0',
@@ -107,10 +137,10 @@ class ServerTransmitMetricsTests(unittest.TestCase):
                 far[f'distance_{band}_peers'] = int(band == 'over_40')
                 far[f'distance_{band}_gaps'] = 90 if band == 'over_40' else 0
             far['distance_over_40_p95_ms'] = '90'
-            with patch('avatar_tuning.sha256', return_value='same'), patch('avatar_tuning.observer_metrics', return_value=far):
+            with patch('harness.analysis.sha256', return_value='same'), patch('harness.analysis.observer_metrics', return_value=far):
                 for mode in ('fixed', 'random-walk'):
                     scoped = dict(experiment, workload=dict(workload, avatar_motion=mode))
-                    checks = __import__('avatar_tuning').summarize(capture, scoped, entry)['checks']
+                    checks = summarize(capture, scoped, entry)['checks']
                     for check in ('coverage', 'zero_missing_expected_peers', 'positive_metrics'):
                         self.assertEqual(checks[check], mode == 'random-walk', check)
 
@@ -138,8 +168,8 @@ class ServerTransmitMetricsTests(unittest.TestCase):
                     changed[key] = value
                 with (capture / 'scene.csv').open('w', newline='') as stream:
                     csv.writer(stream).writerows([['metric', 'value'], *changed.items()])
-                with self.subTest(scene_metric=key), patch('avatar_tuning.sha256', return_value='same'):
-                    mixed = __import__('avatar_tuning').summarize(capture, experiment, entry)
+                with self.subTest(scene_metric=key), patch('harness.analysis.sha256', return_value='same'):
+                    mixed = summarize(capture, experiment, entry)
                     self.assertEqual(mixed['valid'], key is None, mixed['checks'])
                     self.assertTrue(mixed['checks']['positive_metrics'])
                     self.assertEqual(mixed['scene']['metrics'], changed)

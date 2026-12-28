@@ -270,8 +270,13 @@ both fixes. No failed artifact is promoted.
 Use [the PGO guide](server-pgo.md) for current supported commands and release
 flow; [the existing results index](results/README.md) and
 [script-data harness](script-data-harness.md) document other portable runners.
-Historical branch builds use `scripts/perf/review-branches.py --build-only`;
-run its `--help` for matched PMC/timing controls. Old per-session controllers
+Use `scripts/perf/review-branches.py --build-only` to freeze two transport builds.
+Both builds share a single harness. Two historical revisions use the original
+PMC harness. If either revision has a separate wire module, the runner takes
+the harness from the modular revision, preferring the candidate when both are
+modular. Each build and assembly probe uses its own revision's decoder.
+Use `--benchmark-ref` to select a different compatible harness for both builds.
+Run `--help` for matched PMC and timing controls. Old per-session controllers
 under ignored `captures/` are evidence, not fresh-checkout reproduction scripts.
 
 The 21 individual PR reports/handoff pages are consolidated here. Their original

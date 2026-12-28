@@ -226,6 +226,16 @@ impl AvatarObserver {
         }
     }
 
+    fn near_peers(&self) -> Vec<(&u16, &ObservedAvatarPeer)> {
+        let mut near = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| peer.was_near)
+            .collect::<Vec<_>>();
+        near.sort_unstable_by_key(|(peer_id, _)| **peer_id);
+        near
+    }
+
     pub(crate) fn mark_discontinuity(&mut self, now: std::time::Instant) {
         let tracking = self
             .window_started_at
@@ -239,13 +249,11 @@ impl AvatarObserver {
             self.discontinuities = self.discontinuities.saturating_add(1);
             let segment = self.completed_near_segments.len();
             let mut rows = String::new();
-            for (peer_id, peer) in &self.peers {
-                if peer.was_near {
-                    rows.push_str(&format!(
-                        "{segment},{}",
-                        observer_peer_csv(*peer_id, peer, now)
-                    ));
-                }
+            for (peer_id, peer) in self.near_peers() {
+                rows.push_str(&format!(
+                    "{segment},{}",
+                    observer_peer_csv(*peer_id, peer, now)
+                ));
             }
             self.completed_near_segments.push(rows);
             self.near_segment_started_at = Some(now);
@@ -430,15 +438,14 @@ impl AvatarObserver {
         now: std::time::Instant,
         tracking: bool,
     ) -> bool {
-        let (quality_index, quality) = if (channels::PLAYER_AVATAR_VERY_LOW
+        let quality_index = if (channels::PLAYER_AVATAR_VERY_LOW
             ..=channels::PLAYER_AVATAR_HIGH_ADDITIONAL)
             .contains(&channel)
             || (channels::PLAYER_AVATAR_VERY_LOW_LARGE
                 ..=channels::PLAYER_AVATAR_HIGH_ADDITIONAL_LARGE)
                 .contains(&channel)
         {
-            let quality_index = channels::quality_from_channel(channel);
-            (quality_index, observer_quality(quality_index))
+            channels::quality_from_channel(channel)
         } else if channel == channels::DELTA_AVATAR {
             if tracking {
                 self.decoded_delta_items = self.decoded_delta_items.saturating_add(1);
@@ -450,7 +457,7 @@ impl AvatarObserver {
             }
             return true;
         };
-        let Some(quality) = quality else {
+        let Some(quality) = BitQuality::from_index(quality_index) else {
             return false;
         };
         let id_len: usize = if channels::is_large_player_id_channel(channel) {
@@ -510,7 +517,7 @@ impl AvatarObserver {
         }
         let header = payload[0];
         let quality_index = header & channels::DELTA_HEADER_QUALITY_MASK;
-        let Some(quality) = observer_quality(quality_index) else {
+        let Some(quality) = BitQuality::from_index(quality_index) else {
             return false;
         };
         let id_len = if header & channels::DELTA_HEADER_LARGE_ID != 0 {
@@ -589,11 +596,7 @@ impl AvatarObserver {
             .near_segment_started_at
             .map(|start| report_time.saturating_duration_since(start).as_millis())
             .unwrap_or(0);
-        let near = self
-            .peers
-            .iter()
-            .filter(|(_, peer)| peer.was_near)
-            .collect::<Vec<_>>();
+        let near = self.near_peers();
         let mut gaps = near
             .iter()
             .flat_map(|(_, peer)| peer.near_gaps_micros.iter().copied())
@@ -712,7 +715,9 @@ impl AvatarObserver {
         }
         if let Some(motion) = &self.motion {
             csv.push_str("all_peer_id,updates\n");
-            for (peer_id, peer) in &motion.peers {
+            let mut peers = motion.peers.iter().collect::<Vec<_>>();
+            peers.sort_unstable_by_key(|(peer_id, _)| **peer_id);
+            for (peer_id, peer) in peers {
                 csv.push_str(&format!("{peer_id},{}\n", peer.updates));
             }
         }
@@ -764,16 +769,6 @@ fn distance_squared(position: [f32; 3], observer_position: [f32; 3]) -> f32 {
         .sum()
 }
 
-pub(crate) fn observer_quality(index: u8) -> Option<BitQuality> {
-    match index {
-        0 => Some(BitQuality::VeryLow),
-        1 => Some(BitQuality::Low),
-        2 => Some(BitQuality::Medium),
-        3 => Some(BitQuality::High),
-        _ => None,
-    }
-}
-
 pub(crate) fn sorted_gap_percentile(sorted_gaps_micros: &[u64], percentile: f64) -> u64 {
     if sorted_gaps_micros.is_empty() {
         return 0;
@@ -817,6 +812,39 @@ pub(crate) fn observer_peer_csv(
 #[cfg(test)]
 mod motion_tests {
     use super::*;
+
+    #[test]
+    fn csv_sorts_peer_tables_by_numeric_id_in_each_observer_segment() {
+        let mut observer = AvatarObserver::new(40.0, 3, None, Duration::from_secs(1));
+        observer.motion = Some(MotionObserver::default());
+        let now = std::time::Instant::now();
+        let payload = vec![0; BitQuality::High.payload_len()];
+        for sequence in [1, 2] {
+            if sequence == 2 {
+                observer.mark_discontinuity(now);
+            }
+            for peer in [300, 20, 1] {
+                let (channel, full) = crate::tests::observer_full_frame(peer, sequence, &payload);
+                observer.observe_channel(channel, &full, [0.0; 3], now);
+            }
+        }
+        let (_, csv) = observer.summary_and_csv(now);
+        for (header, column) in [
+            ("all_peer_id,updates", 0),
+            ("peer_id,updates,", 0),
+            ("completed_observer_segment,peer_id,", 1),
+        ] {
+            let rows = csv
+                .lines()
+                .skip_while(|row| !row.starts_with(header))
+                .skip(1);
+            let ids: Vec<_> = rows
+                .take(3)
+                .map(|row| row.split(',').nth(column).unwrap())
+                .collect();
+            assert_eq!(ids, ["1", "20", "300"], "{csv}");
+        }
+    }
 
     #[test]
     fn motion_counts_include_peers_that_leave_or_never_enter_the_radius() {

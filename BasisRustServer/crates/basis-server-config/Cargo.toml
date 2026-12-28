@@ -1,0 +1,17 @@
+[package]
+name = "basis-server-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+basis-atomic-file.workspace = true
+basis-protocol = { path = "../basis-protocol" }
+basis-transport = { path = "../basis-transport" }
+quick-xml.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+uuid.workspace = true

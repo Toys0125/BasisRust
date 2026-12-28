@@ -15,7 +15,7 @@ windows-mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 anyhow = "1"
-basis-client-core = { path = "crates/basis-client-core" }
+basis-client-core = { path = "crates/basis-client-core", features = ["clap"] }
 clap = { version = "4", features = ["derive"] }
 num_cpus = "1"
 tokio = { version = "1", features = ["io-std", "rt-multi-thread", "sync"] }
@@ -25,8 +25,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 mimalloc = { version = "0.1.52", optional = true }
 
 [dev-dependencies]
-chacha20poly1305 = "0.10"
-bs58 = "0.5"
 ed25519-dalek = "3"
 basis-protocol = { path = "../BasisRustServer/crates/basis-protocol" }
 basis-transport = { path = "../BasisRustServer/crates/basis-transport", features = ["test-support"] }

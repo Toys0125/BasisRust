@@ -14,11 +14,11 @@ pub(super) const LEAVE_BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) fn spawn_leave_broadcast_loop(state: ServerState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(LEAVE_BROADCAST_INTERVAL).await;
-            if state.shutdown.load(Ordering::Relaxed) {
-                break;
-            }
+        let mut shutdown = state.shutdown_signal();
+        while shutdown
+            .wait_for_timer(tokio::time::sleep(LEAVE_BROADCAST_INTERVAL))
+            .await
+        {
             flush_pending_leaves(&state).await;
         }
     })
@@ -135,10 +135,7 @@ pub(super) async fn flush_pending_leaves(state: &ServerState) {
                 &payload,
             ) {
                 leave_fences.push((session.clone(), generation));
-                state
-                    .statistics
-                    .outbound_packets
-                    .fetch_add(1, Ordering::Relaxed);
+                state.statistics.record_outbound_packets(1);
                 return false;
             }
             true
@@ -184,6 +181,7 @@ pub(super) async fn flush_pending_leaves(state: &ServerState) {
     if !state.shutdown.load(Ordering::Relaxed) {
         for peer in leaves {
             state.transport.recycle_peer_id(peer);
+            #[cfg(test)]
             state.retiring_peer_ids.remove(&peer);
         }
     }

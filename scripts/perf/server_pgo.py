@@ -6,7 +6,6 @@ training/evaluation is retained and retried at a lower fixed population; only a
 fully valid attempt can produce a distributable. Smoke mode never packages.
 """
 import argparse
-import importlib.util
 import io
 import json
 import os
@@ -17,8 +16,10 @@ import shutil
 import statistics
 import subprocess
 import tarfile
+from xml.dom import minidom
 
 import avatar_benchmark
+from harness import settings
 from avatar_benchmark import run_workload, select_port, workload_metadata, write_json
 from avatar_tuning import run_order, sha256
 from server_pgo_analysis import summarize_pgo
@@ -119,6 +120,31 @@ def check_artifacts(artifacts):
             raise ValueError('Frozen artifact changed: ' + artifact['path'])
 
 
+def write_checksums(root):
+    manifest = root / 'SHA256SUMS'
+    names = sorted(path.relative_to(root).as_posix() for path in root.rglob('*')
+                   if path.is_file() and path != manifest)
+    manifest.write_text(''.join(f'{sha256(root / name)}  {name}\n' for name in names),
+                        encoding='utf-8', newline='\n')
+
+
+def write_packaged_config(source, destination):
+    """Format the packaged copy only, preserving text and comments in the sample."""
+    def strip_whitespace(node):
+        for child in list(node.childNodes):
+            if child.nodeType == child.TEXT_NODE and not child.data.strip():
+                node.removeChild(child)
+            elif child.hasChildNodes():
+                strip_whitespace(child)
+
+    with minidom.parse(str(source)) as document:
+        strip_whitespace(document)
+        pretty = document.documentElement.toprettyxml(indent='  ', newl='\n')
+    if '\n  <' not in pretty or not pretty.endswith('\n'):
+        raise ValueError(f'{source} was not pretty-printed')
+    destination.write_text(pretty, encoding='utf-8', newline='\n')
+
+
 def host_controls():
     """Keep observable power/governor controls fixed across every fresh process."""
     if platform.system() != 'Linux':
@@ -155,9 +181,7 @@ class Pipeline:
                                             'version': command_output([str(self.llvm), '--version'])})
         self.profiles = self.root / 'profiles'
         self.profiles.mkdir()
-        spec = importlib.util.spec_from_file_location('pgo_settings', ROOT / 'scripts/perf/tune-avatar-settings.py')
-        self.settings = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.settings)
+        self.settings = settings
         self.manifest['host_controls'] = host_controls()
         self.manifest['host'] = {'platform': platform.platform(), 'logical_cpus': os.cpu_count(),
                                  'server_cpus': options.server_cpus, 'client_cpus': options.client_cpus}
@@ -260,15 +284,13 @@ class Pipeline:
 
     def cohort(self, directory, clients, binaries, training=False):
         self.verify_source()
-        args_list = ['--server', binaries['baseline']['path'], '--client', self.client['path'],
-                     '--output', str(directory), '--clients', str(clients),
-                     '--warmup-seconds', str(self.options.warmup_seconds), '--window-seconds', str(self.options.window_seconds),
-                     '--repeats', '2', '--rayon-threads', '4', '--tokio-workers', '4', '--client-workers', '4',
-                     '--additional-avatar-bytes', '128', '--scene-data-bytes', '128', '--scene-data-interval-ms', '200']
-        for key in ('server_cpus', 'client_cpus'):
-            if getattr(self.options, key):
-                args_list += ['--' + key.replace('_', '-'), getattr(self.options, key)]
-        args = self.settings.parser().parse_args(args_list)
+        args = self.settings.ExperimentOptions(
+            server=Path(binaries['baseline']['path']), client=Path(self.client['path']),
+            output=directory, clients=clients, warmup_seconds=self.options.warmup_seconds,
+            window_seconds=self.options.window_seconds, repeats=2, rayon_threads=4,
+            tokio_workers=4, client_workers=4, additional_avatar_bytes=128,
+            scene_data_bytes=128, scene_data_interval_ms=200,
+            server_cpus=self.options.server_cpus, client_cpus=self.options.client_cpus)
         args.avatar_motion = getattr(self.options, 'avatar_motion', 'fixed')
         self.settings.validate(args)
         args.port = select_port(socket.SOCK_DGRAM, 0)
@@ -456,12 +478,7 @@ class Pipeline:
         (self.root / 'PGO-VALIDATION.md').write_text('\n'.join(lines) + '\n')
 
     def package(self, binary):
-        selected = self.manifest.get('selected_clients')
-        qualified = next((a for a in self.manifest['attempts'] if a['clients'] == selected), None)
-        if (self.options.smoke or not qualified or not qualified.get('qualified')
-                or not require_valid(qualified.get('training', []))
-                or not require_valid(qualified.get('evaluation', []))
-                or self.manifest.get('validated_binary') != binary):
+        if self.options.smoke or qualified_server(self.manifest) != binary:
             raise ValueError('Only a fully qualified non-smoke attempt may be packaged')
         self.verify_source()
         check_artifacts({'server': binary})
@@ -472,7 +489,7 @@ class Pipeline:
         shutil.copy2(binary['path'], staging / executable_name('basis-server-console', self.target))
         shutil.copy2(self.source / 'BasisRustServer/Config.xml', staging / 'Config.xml')
         shutil.copy2(self.root / 'PGO-VALIDATION.md', staging / 'PGO-VALIDATION.md')
-        (staging / 'SHA256SUMS').write_text(''.join(f'{sha256(p)}  {p.name}\n' for p in sorted(staging.iterdir()) if p.is_file()))
+        write_checksums(staging)
         check_artifacts({'server': binary, 'client': self.client})
         self.verify_source()
         release = self.root / 'release'
@@ -480,10 +497,58 @@ class Pipeline:
         shutil.copy2(binary['path'], release / executable_name('basis-server-console', self.target))
         shutil.copy2(self.client['path'], release / executable_name('basis-rust-client', self.host_target))
         shutil.copy2(self.root / 'PGO-VALIDATION.md', release / 'PGO-VALIDATION.md')
-        (release / 'SHA256SUMS').write_text(''.join(f'{sha256(p)}  {p.name}\n' for p in sorted(release.iterdir()) if p.is_file()))
+        write_checksums(release)
         with tarfile.open(dist / ('BasisRust-server-' + self.target + '-pgo.tar.gz'), 'w:gz') as archive:
             for path in sorted(staging.iterdir()):
                 archive.add(path, arcname=path.name)
+
+
+def qualified_server(manifest):
+    """Return the validated server only after the selected attempt passed every gate."""
+    selected = manifest.get('selected_clients')
+    attempt = next((a for a in manifest['attempts'] if a['clients'] == selected), None)
+    if (manifest.get('smoke_only') is not False or manifest.get('error')
+            or not selected or not attempt or attempt.get('qualified') is not True
+            or not require_valid(attempt.get('training', []))
+            or not require_valid(attempt.get('evaluation', []))
+            or not manifest.get('validated_binary')):
+        raise ValueError('Only a fully qualified non-smoke attempt may be packaged')
+    return manifest['validated_binary']
+
+
+def stage_release_package(output, checkout, target, package):
+    """Use the workflow's packager with the requested revision's qualified exports."""
+    manifest = json.loads((output / 'manifest.json').read_text(encoding='utf-8'))
+    binary = qualified_server(manifest)
+    revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=checkout, text=True).strip()
+    if manifest['source']['revision'] != revision or manifest['target'] != target:
+        raise ValueError('Qualified release does not match the checkout and target')
+
+    source = output / 'source'
+    release = output / 'release'
+    if sha256(release / 'PGO-VALIDATION.md') != sha256(output / 'PGO-VALIDATION.md'):
+        raise ValueError('Qualified release report changed')
+    artifacts = [('server', 'BasisRustServer', 'basis-server-console', binary)]
+    if not target.endswith('-musl'):
+        artifacts.append(('client', 'BasisRustClient', 'basis-rust-client', manifest['builds']['client']))
+    files = []
+    for name, workspace, executable, record in artifacts:
+        path = release / executable_name(executable, target)
+        config = source / workspace / 'Config.xml'
+        if (sha256(path) != record['sha256']
+                or sha256(config) != manifest['source']['source_files'][str(config.relative_to(source))]):
+            raise ValueError(f'Qualified {name} binary or configuration changed')
+        files.append((name, path, config))
+
+    package.mkdir(parents=True)  # Never include an earlier build's files.
+    shutil.copy2(checkout / 'README.md', package)
+    for name, path, config in files:
+        directory = package / name
+        directory.mkdir()
+        shutil.copy2(path, directory)
+        write_packaged_config(config, directory / 'Config.xml')
+    shutil.copy2(release / 'PGO-VALIDATION.md', package / 'server')
+    write_checksums(package)
 
 
 def parse_options(argv=None):

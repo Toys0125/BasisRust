@@ -1,17 +1,20 @@
 """Shared strict PGO validation: original quality gates plus native admission telemetry."""
-import json, math
-from avatar_tuning import summarize as original_summarize, interpolate_health_counter
+
+import math
+
+from harness.analysis import Capture, interpolate_health_counter, summarize_capture
 
 COUNTERS = ('admittedRecipientMessages', 'rejectedRecipientMessages', 'enqueuedMessages',
             'dequeuedMessages', 'attemptedRecipientMessages', 'staleRecipientMessages',
             'sendErrors', 'enqueueErrors', 'queueBackpressure', 'fanoutBackpressure', 'sentDatagrams')
+
 
 def admission_metrics(samples, start, end, limit):
     seconds = end - start
     if not math.isfinite(seconds) or seconds <= 0:
         raise ValueError('Invalid fixed measurement window')
     rows = [sample['health']['extended']['sceneBatch'] for sample in samples]
-    if not all(isinstance(row, dict) for row in rows):
+    if len(rows) < 2 or not all(isinstance(row, dict) for row in rows):
         raise ValueError('Missing native Scene admission telemetry')
     for row in rows:
         if row['peerQueueLimit'] != limit:
@@ -42,23 +45,9 @@ def admission_metrics(samples, start, end, limit):
     }
     return metrics, checks, deltas
 
-def scene_summarize(path, experiment, entry):
-    result = original_summarize(path, experiment, entry)
-    result['original_checks'] = dict(result['checks'])
-    result['original_valid'] = result['valid']
-    samples = [json.loads(line) for line in (path / 'samples.jsonl').read_text().splitlines()]
-    meta = json.loads((path / 'run.json').read_text())
-    limit = int(entry['server_settings']['BASIS_SCENE_PEER_QUEUE_LIMIT'])
-    metrics, checks, deltas = admission_metrics(samples, meta['window_start_monotonic'],
-                                               meta['window_end_monotonic'], limit)
-    result['metrics'].update(metrics)
-    result['checks'].update(checks)
-    result['scene_admission_window_deltas'] = deltas
-    result['valid'] = all(result['checks'].values())
-    return result
-
 UPLOAD_COUNTERS = ('acceptedMessages', 'acceptedBytes', 'rejectedMessages', 'rejectedBytes',
             'reliableRejections', 'oversizedReliableMessages', 'imageExemptMessages', 'imageExemptBytes')
+
 
 def upload_metrics(samples, start, end, limit, clients):
     seconds = end-start
@@ -89,30 +78,42 @@ def upload_metrics(samples, start, end, limit, clients):
               'no_image_workload':all(row['imageExemptMessages']==row['imageExemptBytes']==0 for row in rows)}
     return metrics,checks,deltas
 
-def upload_summarize(path, experiment, entry):
-    result = scene_summarize(path,experiment,entry)
-    samples = [json.loads(line) for line in (path/'samples.jsonl').read_text().splitlines()]
-    meta = json.loads((path/'run.json').read_text())
-    limit = int(entry['server_settings']['MaxUploadBytesPerSecondPerPlayer'])
-    metrics,checks,deltas = upload_metrics(samples,meta['window_start_monotonic'],meta['window_end_monotonic'],limit,experiment['workload']['clients'])
-    result['metrics'].update(metrics)
-    result['checks'].update(checks)
-    result['upload_window_deltas'] = deltas
-    result['valid'] = all(result['checks'].values())
-    return result
 
-def summarize_pgo(path,experiment,entry):
-    chosen={**experiment,'frozen':{**experiment['frozen'],'server':experiment['frozen'][entry['variant']]}}
-    result=upload_summarize(path,chosen,entry)
-    samples=[json.loads(line) for line in (path/'samples.jsonl').read_text().splitlines()]
-    rows=[sample['health']['extended']['images'] for sample in samples]
-    fields=['egressDroppedMessages','egressDroppedBytes','cachedImages','completeImages','cacheBytes']
-    for row in rows:
-        if any(isinstance(row[key],bool) or not isinstance(row[key],int) or row[key]<0 for key in fields):
-            raise ValueError('Invalid image telemetry')
-    result['image_observations']={'available':True,'first':rows[0],'last':rows[-1],'max':{key:max(row[key] for row in rows) for key in fields}}
-    meta=json.loads((path/'run.json').read_text())
-    result['checks']['clean_native_server_shutdown']=type(meta['server_exit_code']) is int and meta['server_exit_code']==0
-    result['checks']['no_image_drops_or_cache_work']=all(row[key]==0 for row in rows for key in fields)
-    result['valid']=all(result['checks'].values())
+IMAGE_FIELDS = ('egressDroppedMessages', 'egressDroppedBytes', 'cachedImages', 'completeImages', 'cacheBytes')
+
+
+def image_observations(samples):
+    rows = [sample['health']['extended']['images'] for sample in samples]
+    if not rows or any(type(row[key]) is not int or row[key] < 0 for row in rows for key in IMAGE_FIELDS):
+        raise ValueError('Invalid image telemetry')
+    return {'available': True, 'first': rows[0], 'last': rows[-1],
+            'max': {key: max(row[key] for row in rows) for key in IMAGE_FIELDS}}
+
+
+def summarize_pgo(path, experiment, entry):
+    """Apply all native gates to the same samples and the selected frozen server."""
+    capture = Capture.load(path)
+    frozen = experiment['frozen']
+    chosen = dict(experiment, frozen=dict(frozen, server=frozen[entry['variant']]))
+    result = summarize_capture(capture, chosen, entry)
+    result['original_checks'] = dict(result['checks'])
+    result['original_valid'] = result['valid']
+
+    window = (capture.samples, capture.meta['window_start_monotonic'], capture.meta['window_end_monotonic'])
+    settings = entry['server_settings']
+    for name, (metrics, checks, deltas) in (
+        ('scene_admission', admission_metrics(*window, int(settings['BASIS_SCENE_PEER_QUEUE_LIMIT']))),
+        ('upload', upload_metrics(*window, int(settings['MaxUploadBytesPerSecondPerPlayer']),
+                                  experiment['workload']['clients'])),
+    ):
+        result['metrics'].update(metrics)
+        result['checks'].update(checks)
+        result[name + '_window_deltas'] = deltas
+
+    images = image_observations(capture.samples)
+    result['image_observations'] = images
+    exit_code = capture.meta['server_exit_code']
+    result['checks']['clean_native_server_shutdown'] = type(exit_code) is int and exit_code == 0
+    result['checks']['no_image_drops_or_cache_work'] = not any(images['max'].values())
+    result['valid'] = all(result['checks'].values())
     return result

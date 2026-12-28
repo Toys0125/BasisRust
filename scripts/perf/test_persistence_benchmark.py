@@ -1,4 +1,3 @@
-import importlib.util
 import contextlib
 import csv
 import io
@@ -8,9 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-spec=importlib.util.spec_from_file_location('persistence_benchmark',Path(__file__).with_name('run-persistence-benchmark.py'))
-bench=importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bench)
+from harness import persistence as bench, persistence_summary
 
 
 class PersistenceBenchmarkTests(unittest.TestCase):
@@ -51,16 +48,14 @@ class PersistenceBenchmarkTests(unittest.TestCase):
 
 
 class PublicationValidationTests(unittest.TestCase):
-    def setUp(self):
-        spec=importlib.util.spec_from_file_location('persistence_summary',Path(__file__).with_name('summarize-persistence-benchmark.py'))
-        self.report=importlib.util.module_from_spec(spec);spec.loader.exec_module(self.report)
+    report = persistence_summary
 
     def publication_fixture(self):
         settings=dict(clients=[100,1000],backends=self.report.BACKENDS,repeats=3,
                       warmup_seconds=7,window_seconds=120,interval_seconds=30,drain_seconds=5,
                       server_cpus='0-3',server_workers=4,client_cpus='4-5',client_workers=2)
         manifest=dict(settings=settings,source_head='test',server_sha256='server',client_sha256='client',
-                      cpu_model='test CPU',platform='test OS',affinity=list(range(12)),postgres_affinity=[6,7])
+                      cpu_model='test CPU α',platform='test OS',affinity=list(range(12)),postgres_affinity=[6,7])
         rows=[]
         for count in [100,1000]:
             for backend in self.report.BACKENDS:
@@ -78,11 +73,12 @@ class PublicationValidationTests(unittest.TestCase):
         manifest,rows=self.publication_fixture()
         with tempfile.TemporaryDirectory() as directory:
             source=Path(directory);output=source/'report.md'
-            (source/'manifest.json').write_text(json.dumps(manifest))
-            (source/'results.json').write_text(json.dumps(rows))
+            (source/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False),encoding='utf-8')
+            (source/'results.json').write_text(json.dumps(rows),encoding='utf-8')
             with mock.patch.object(self.report,'plot_results') as plot,contextlib.redirect_stdout(io.StringIO()):
                 self.report.summarize(source,output)
-            text=output.read_text()
+            text=output.read_text(encoding='utf-8')
+            self.assertIn('test CPU α',text)
             for expected in ['every nominal 30 seconds','7-second warmup','120-second observation window and 5-second drain',
                              '3.33333 writes/s (100 clients), 33.3333 writes/s (1,000 clients)',
                              'Server logical CPU affinity: `0-3`, 4','Client affinity: `4-5`, 2',
@@ -95,7 +91,7 @@ class PublicationValidationTests(unittest.TestCase):
             self.assertIn('observed offered load was 100–100% of nominal',text)
             self.assertIn('export is generated beside this report for local analysis',text)
             self.assertNotIn('](report.csv)',text)
-            with output.with_suffix('.csv').open(newline='') as file:
+            with output.with_suffix('.csv').open(newline='',encoding='utf-8') as file:
                 exported=list(csv.DictReader(file))
             self.assertEqual(len(exported),48)
             self.assertEqual(exported[0]['verified'],'0')
@@ -128,12 +124,12 @@ class PublicationValidationTests(unittest.TestCase):
         self.report.validate_settings(manifest,rows)
         with tempfile.TemporaryDirectory() as directory:
             source=Path(directory);output=source/'report.md'
-            (source/'manifest.json').write_text(json.dumps(manifest))
-            (source/'results.json').write_text(json.dumps(rows))
+            (source/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False),encoding='utf-8')
+            (source/'results.json').write_text(json.dumps(rows),encoding='utf-8')
             with mock.patch.object(self.report,'plot_results'),contextlib.redirect_stdout(io.StringIO()):
                 self.report.summarize(source,output)
-            self.assertIn('Legacy trial records omit `server_workers, client_workers, drain_seconds`',output.read_text())
-            self.assertIn('not independently cross-checked per trial',output.read_text())
+            self.assertIn('Legacy trial records omit `server_workers, client_workers, drain_seconds`',output.read_text(encoding='utf-8'))
+            self.assertIn('not independently cross-checked per trial',output.read_text(encoding='utf-8'))
 
     def test_duplicate_repeats_missing_and_nonfinite_metrics_are_rejected(self):
         report=self.report

@@ -3,11 +3,10 @@ use crate::config::Config;
 use anyhow::Result;
 use basis_protocol::application::NetworkApplication;
 use basis_protocol::avatar::{encode_avatar_network_load_with_version, BitQuality};
-use basis_protocol::channels;
 use basis_protocol::io::NetWriter;
 use basis_protocol::messages::{
     AdditionalAvatarData, BasisSerialize, ClientAvatarChangeMessage, ClientMetaDataMessage,
-    LocalAvatarSyncMessage, ReadyMessage,
+    LocalAvatarSyncMessage, ReadyMessage, StructuredRejection,
 };
 use basis_protocol::version::{LEGACY_SERVER_VERSION, SERVER_VERSION};
 use rand::Rng;
@@ -122,15 +121,7 @@ pub(crate) fn build_connection_payload_for_version(
 /// accepts the connection. Never retry because of a password/auth failure, a
 /// generic disconnect, or a server advertising anything other than v55.
 pub(crate) fn is_v55_version_rejection(payload: &[u8]) -> bool {
-    let mut reader = basis_protocol::io::NetReader::new(payload);
-    matches!(
-        (reader.get_u32(), reader.get_u8(), reader.get_u16(), reader.get_u16()),
-        (Ok(magic), Ok(kind), Ok(server), Ok(client))
-            if magic == channels::REJECT_MAGIC
-                && kind == channels::REJECT_KIND_VERSION_MISMATCH
-                && server == LEGACY_SERVER_VERSION
-                && client == SERVER_VERSION
-    )
+    StructuredRejection::is_version_mismatch(payload, LEGACY_SERVER_VERSION, SERVER_VERSION)
 }
 
 pub(crate) fn random_display_name() -> String {

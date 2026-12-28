@@ -9,13 +9,11 @@
 use crate::sql::{SqlBackend, SqlPlayerStorage};
 use crate::{
     admin::{StorageAdminAction, StorageAdminReply},
-    player::PlayerStorage,
+    player::{reply, PlayerStorage},
 };
 use anyhow::{bail, Context, Result};
-use basis_protocol::{
-    config::ServerConfig,
-    storage::{StorageReply, StorageRequest, StorageStatus, MAX_BYTES_PER_PLAYER},
-};
+use basis_protocol::storage::{StorageReply, StorageRequest, StorageStatus, MAX_BYTES_PER_PLAYER};
+use basis_server_config::ServerConfig;
 use std::{collections::HashMap, future::Future, path::PathBuf, pin::Pin, sync::Arc};
 
 /// Object-safe async operation type, usable without a proc macro or async-trait.
@@ -267,15 +265,11 @@ fn storage_env_value(
 
 /// Standard backend-error response for an unavailable store.
 pub fn unavailable(request: &StorageRequest, per_player_limit: usize) -> StorageReply {
-    StorageReply {
-        op: request.op,
-        id: request.id,
-        status: StorageStatus::Unavailable,
-        used: 0,
-        limit: per_player_limit.clamp(1, MAX_BYTES_PER_PLAYER) as i32,
-        value: Vec::new(),
-        keys: Vec::new(),
-    }
+    reply(
+        request,
+        per_player_limit.clamp(1, MAX_BYTES_PER_PLAYER),
+        StorageStatus::Unavailable,
+    )
 }
 
 #[cfg(test)]
@@ -385,6 +379,76 @@ mod tests {
                     .status,
                 StorageStatus::NotFound
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn builtins_agree_on_all_six_operations_and_rejection_replies() {
+        use StorageOp::{Clear, Delete, Get, Keys, Set, Usage};
+        use StorageStatus::{Full, NotFound, Ok, RateLimited};
+
+        let dir = tempfile::tempdir().unwrap();
+        let stores: Vec<Box<dyn PlayerStorageBackend>> = vec![
+            Box::new(PlayerStorage::new(None).unwrap()),
+            Box::new(PlayerStorage::new(Some(dir.path().to_owned())).unwrap()),
+            #[cfg(feature = "sql-storage")]
+            Box::new(
+                SqlPlayerStorage::connect("", None, "basis_storage")
+                    .await
+                    .unwrap()
+                    .0,
+            ),
+        ];
+        let owner = "did:key:O'Connor";
+        let operations = [
+            (Usage, "", 0, usize::MAX, 0, Ok),
+            (Set, "z", 2, 1024, 0, Ok),
+            (Set, "alpha", 3, 1024, 0, Ok),
+            (Keys, "", 0, 1024, 0, Ok),
+            (Get, "z", 0, 1024, 0, Ok),
+            (Set, "alpha", 16, 1024, 1, Full),
+            (Delete, "missing", 0, 1024, 0, NotFound),
+            (Delete, "alpha", 0, 1024, 0, Ok),
+            (Clear, "", 0, 1024, 0, Ok),
+            (Get, "z", 0, 1024, 0, NotFound),
+            (Set, "z", 100, 0, 0, Full),
+            (Set, "z", 100, 0, 0, RateLimited),
+        ];
+        for (index, (op, key, bytes, limit, total, status)) in operations.into_iter().enumerate() {
+            let request = StorageRequest {
+                op,
+                id: index as u16 + 10,
+                scope: "save:世界".into(),
+                key: key.into(),
+                value: vec![1; bytes],
+            };
+            let expected = stores[0]
+                .execute(owner, request.clone(), limit, total)
+                .await;
+            assert_eq!(
+                (expected.op, expected.id, expected.status),
+                (op, request.id, status)
+            );
+            assert_eq!(expected.limit, limit.clamp(1, MAX_BYTES_PER_PLAYER) as i32);
+            if op == Keys {
+                assert_eq!(expected.keys, ["alpha", "z"]);
+            }
+            for store in &stores[1..] {
+                assert_eq!(
+                    store.execute(owner, request.clone(), limit, total).await,
+                    expected
+                );
+            }
+        }
+        for invalid in [String::new(), "x".repeat(4097)] {
+            for store in &stores {
+                let denied = store.execute(&invalid, request(Usage, b""), 1024, 0).await;
+                assert_eq!(denied.status, StorageStatus::Denied);
+                assert!(store
+                    .admin(StorageAdminAction::Wipe(invalid.clone()))
+                    .await
+                    .is_err());
+            }
         }
     }
 

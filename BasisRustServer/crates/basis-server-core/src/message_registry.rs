@@ -23,7 +23,7 @@ struct Plugin {
 /// under the sender's session lease. Queue expensive work outside the callback.
 ///
 /// ```no_run
-/// use basis_protocol::config::ServerConfig;
+/// use basis_server_config::ServerConfig;
 /// use basis_server_core::{ServerMessageRegistry, ServerState};
 /// use basis_server_storage::backend::StorageBackendRegistry;
 /// use basis_transport::DeliveryMethod;
@@ -166,8 +166,7 @@ impl ServerState {
         if !self.transport.is_current_session(session)
             || !self.authenticated_peers.contains_key(&peer)
             || self
-                .message_subscriptions
-                .get(&peer)
+                .subscriptions(peer)
                 .is_some_and(|ids| !ids.contains(&id))
         {
             return Ok(false);
@@ -189,9 +188,7 @@ impl ServerState {
         self.transport
             .send_session(session, channel, delivery, writer.as_slice())
             .await?;
-        self.statistics
-            .outbound_packets
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.statistics.record_outbound_packets(1);
         Ok(true)
     }
 }

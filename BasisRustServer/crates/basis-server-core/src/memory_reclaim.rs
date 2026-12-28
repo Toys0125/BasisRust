@@ -72,6 +72,7 @@ impl MemoryReclaimEpoch {
         }
 
         basis_protocol::avatar::clear_current_thread_avatar_bundle_zstd_context();
+        basis_transport::clear_current_thread_send_scratch();
         (self.0.collect)();
         true
     }

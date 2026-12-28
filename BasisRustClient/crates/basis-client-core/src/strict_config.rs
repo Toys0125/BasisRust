@@ -1,9 +1,8 @@
-//! Opt-in validation; the legacy loader and flat PascalCase schema remain unchanged.
-use crate::config::RawConfig;
+//! Structural checks only. Both loading modes parse scalar values in `config`.
 use anyhow::anyhow;
 use anyhow::Result;
 use quick_xml::{events::Event, Reader};
-use std::{path::Path, str::FromStr};
+use std::path::Path;
 
 fn xml_character(c: char) -> bool {
     matches!(c, '\u{9}' | '\u{a}' | '\u{d}' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
@@ -108,96 +107,4 @@ fn validate_reference(reference: &quick_xml::events::BytesRef<'_>, path: &Path) 
         }
         _ => Ok(()),
     }
-}
-
-fn scalar<T: FromStr>(
-    value: &Option<String>,
-    field: &str,
-    path: &Path,
-    valid: impl FnOnce(&T) -> bool,
-    expected: &str,
-) -> Result<()> {
-    if let Some(text) = value {
-        // Do not echo supplied values: config files can contain credentials.
-        let parsed = text.parse::<T>().map_err(|_| {
-            anyhow!(
-                "config {}: invalid {field}; expected {expected}",
-                path.display()
-            )
-        })?;
-        if !valid(&parsed) {
-            return Err(anyhow!(
-                "config {}: invalid {field}; expected {expected}",
-                path.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn validate_scalars(raw: &RawConfig, path: &Path) -> Result<()> {
-    scalar::<u16>(
-        &raw.port,
-        "Port",
-        path,
-        |_| true,
-        "an integer from 0 to 65535",
-    )?;
-    scalar::<usize>(
-        &raw.client_count,
-        "ClientCount",
-        path,
-        |_| true,
-        "a nonnegative client count",
-    )?;
-    scalar::<u8>(
-        &raw.avatar_load_mode,
-        "AvatarLoadMode",
-        path,
-        |_| true,
-        "an integer from 0 to 255",
-    )?;
-    scalar::<bool>(
-        &raw.persistence_upload_enabled,
-        "PersistenceUploadEnabled",
-        path,
-        |_| true,
-        "true or false",
-    )?;
-    scalar::<u64>(
-        &raw.persistence_upload_interval_seconds,
-        "PersistenceUploadIntervalSeconds",
-        path,
-        |v| (1..=86400).contains(v),
-        "an integer from 1 to 86400",
-    )?;
-    scalar::<bool>(
-        &raw.voice_enabled,
-        "VoiceEnabled",
-        path,
-        |_| true,
-        "true or false",
-    )?;
-    scalar::<u8>(
-        &raw.voice_speaker_percent,
-        "VoiceSpeakerPercent",
-        path,
-        |v| *v <= 100,
-        "an integer from 0 to 100",
-    )?;
-    scalar::<f32>(
-        &raw.voice_hearing_distance,
-        "VoiceHearingDistance",
-        path,
-        |v| v.is_finite() && *v >= 0.0,
-        "a finite nonnegative distance",
-    )?;
-    scalar::<u64>(
-        &raw.voice_frame_duration_ms,
-        "VoiceFrameDurationMs",
-        path,
-        |v| *v > 0,
-        "a positive integer duration in milliseconds",
-    )?;
-    Ok(())
 }

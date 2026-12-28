@@ -73,7 +73,7 @@ transport and profiler stubs. It leaves the supplied clone untouched and
 does not launch Unity.
 
 ```sh
-cargo test --locked --manifest-path BasisRustServer/Cargo.toml -p basis-server-core --lib -- compatibility:: image_cache::tests message_registry::tests
+cargo test --locked --manifest-path BasisRustServer/Cargo.toml -p basis-server-core --lib -- compatibility:: image_share:: message_registry::tests
 cargo test --locked --manifest-path BasisRustClient/Cargo.toml -p basis-client-core --lib image_benchmark
 python scripts/unity-interop/check-ownership.py /path/to/Basis
 ```

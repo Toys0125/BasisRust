@@ -28,7 +28,6 @@ struct Input {
     session: PeerSession,
     voice_recipients: Option<Arc<Vec<PeerSession>>>,
     channel: u8,
-    delivery: DeliveryMethod,
     payload: Bytes,
     received: Instant,
     arrival_order: u64,
@@ -133,7 +132,7 @@ impl AvatarPending {
 struct VoiceGroup {
     peer: PeerId,
     session: PeerSession,
-    shout: bool,
+    channel: u8,
     voice_recipients: Option<Arc<Vec<PeerSession>>>,
     targets: Vec<Vec<PeerId>>,
     frames: Vec<(u8, Bytes, Instant)>,
@@ -167,11 +166,11 @@ impl SendLane {
     }
 }
 
-fn voice_allowed(state: &ServerState, peer: PeerId, shout: bool) -> bool {
+pub(super) fn voice_allowed(state: &ServerState, peer: PeerId, shout: bool) -> bool {
     state.authenticated_peers.contains_key(&peer)
-        && !admin_runtime::is_voice_muted(state, peer)
+        && !admin::is_voice_muted(state, peer)
         && (!shout || state.admin_runtime.is_announcing(peer))
-        && (!state.global_state.read().voice_chat_locked
+        && (!state.config.read().voice_chat_locked
             || peer_has_permission(
                 state,
                 peer,
@@ -179,34 +178,115 @@ fn voice_allowed(state: &ServerState, peer: PeerId, shout: bool) -> bool {
             ))
 }
 
-fn should_relay_voice_to_recipient(shout: bool, is_offloaded: impl FnOnce() -> bool) -> bool {
-    // P2P carries spatial voice; upstream announce voice is a non-spatial broadcast relayed to all.
-    shout || !is_offloaded()
-}
-
-#[cfg(test)]
-fn admit_upload(
-    peers: &DashMap<PeerId, ConnectedPeer>,
-    budget: &upload_budget::UploadBudget,
+fn voice_sender_is_current(
+    state: &ServerState,
     peer: PeerId,
     session: &PeerSession,
-    bytes: usize,
-    delivery: DeliveryMethod,
+    shout: bool,
 ) -> bool {
-    let bucket = peers.get(&peer).and_then(|connected| {
-        connected
-            .session
-            .as_ref()
-            .filter(|current| current.same_connection(session))
-            .map(|_| connected.upload_bucket.clone())
-    });
-    bucket.is_some_and(|bucket| budget.admit(&bucket, bytes, delivery))
+    state.transport.is_current_session(session) && voice_allowed(state, peer, shout)
 }
 
-pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> {
+fn same_recipients(
+    captured: Option<&Arc<Vec<PeerSession>>>,
+    current: Option<&Arc<Vec<PeerSession>>>,
+) -> bool {
+    captured
+        .zip(current)
+        .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+}
+
+fn dense_voice_enabled(transport: &TransportHandle) -> bool {
+    cfg!(target_os = "linux") && transport.compact_merge_send()
+}
+
+#[derive(Default)]
+struct AvatarQueue {
+    pending: HashMap<PeerId, AvatarPending>,
+    next_order: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Workers {
+    threads: Mutex<Vec<thread::JoinHandle<()>>>,
+    avatars: Mutex<AvatarQueue>,
+    avatar_ready: parking_lot::Condvar,
+}
+
+impl Workers {
+    fn push_avatar(&self, peer: PeerId, mut input: Input) -> (u64, u64) {
+        let mut queue = self.avatars.lock();
+        let was_empty = queue.pending.is_empty();
+        // Order simultaneous arrivals under the same lock that publishes them.
+        input.arrival_order = queue.next_order;
+        queue.next_order = queue.next_order.wrapping_add(1);
+        let counts = queue.pending.entry(peer).or_default().push(input);
+        drop(queue);
+        if was_empty {
+            self.avatar_ready.notify_one();
+        }
+        counts
+    }
+
+    pub(super) fn wake_shutdown(&self) {
+        // Synchronize with the worker's last check before parking.
+        let _queue = self.avatars.lock();
+        self.avatar_ready.notify_one();
+    }
+
+    pub(super) fn take_threads(&self) -> Vec<thread::JoinHandle<()>> {
+        std::mem::take(&mut *self.threads.lock())
+    }
+}
+
+fn avatar_loop(state: &ServerState) {
+    let workers = &state.realtime;
+    let mut batch = HashMap::new();
+    loop {
+        state.poll_memory_reclaim();
+        {
+            let mut queue = workers.avatars.lock();
+            if queue.pending.is_empty() && !state.shutdown.load(Ordering::Acquire) {
+                // Idle allocation owners still need to poll for memory reclamation.
+                workers
+                    .avatar_ready
+                    .wait_for(&mut queue, Duration::from_millis(50));
+            }
+            if state.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            std::mem::swap(&mut batch, &mut queue.pending);
+        }
+        for (peer, pending) in batch.drain() {
+            for input in pending.into_inputs() {
+                if ingest_queued_avatar(state, peer, &input) {
+                    state.statistics.record_avatar_processed(1);
+                } else {
+                    state.statistics.record_avatar_rejected(1);
+                }
+            }
+        }
+    }
+}
+
+fn ingest_queued_avatar(state: &ServerState, peer: PeerId, input: &Input) -> bool {
+    let Some(_lease) = input.session.try_read_lease() else {
+        return false;
+    };
+    state.transport.is_current_session(&input.session)
+        && state.authenticated_peers.contains_key(&peer)
+        && state.avatar_sync.is_player_registered(peer)
+        && ingest_avatar(
+            state,
+            peer,
+            Some(&input.session),
+            input.channel,
+            &input.payload,
+        )
+}
+
+pub(super) fn start(state: &ServerState) -> Result<()> {
     let voice = Arc::new(VoiceInbox::default());
-    let avatars = Arc::new(Mutex::new(HashMap::<PeerId, AvatarPending>::new()));
-    let avatar_wake = Arc::new(parking_lot::Condvar::new());
     let logical_processors = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -219,109 +299,41 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
     let lanes = (0..lane_count)
         .map(|_| Arc::new(SendLane::default()))
         .collect::<Vec<_>>();
-    let mut threads = Vec::new();
-    // Retain partially started threads in the lifecycle owner if a later spawn fails.
-    let started = (|| -> Result<()> {
-        for (index, lane) in lanes.iter().enumerate() {
-            let lane = lane.clone();
-            let state = state.clone();
-            let sender = state.transport.dedicated_unreliable_sender()?;
-            threads.push(
-                thread::Builder::new()
-                    .name(format!("BSR-VoiceSend-{index}"))
-                    .spawn(move || {
-                        send_loop(&state, &sender, &lane, index);
-                    })?,
-            );
-        }
-        let coordinator_state = state.clone();
-        let coordinator_voice = voice.clone();
+    // Register each handle immediately so shutdown can join a partial start.
+    let mut threads = state.realtime.threads.lock();
+    for (index, lane) in lanes.iter().enumerate() {
+        let lane = lane.clone();
+        let state = state.clone();
+        let sender = state.transport.dedicated_unreliable_sender()?;
         threads.push(
             thread::Builder::new()
-                .name("BSR-VoiceBatch".into())
+                .name(format!("BSR-VoiceSend-{index}"))
                 .spawn(move || {
-                    voice_loop(&coordinator_state, &coordinator_voice, &lanes);
+                    send_loop(&state, &sender, &lane, index);
                 })?,
         );
-        let avatar_state = state.clone();
-        let avatar_input = avatars.clone();
-        let avatar_input_wake = avatar_wake.clone();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        threads.push(
-            thread::Builder::new()
-                .name("BSR-AvatarInput".into())
-                .spawn(move || {
-                    let mut batch = HashMap::new();
-                    while !avatar_state.shutdown.load(Ordering::Relaxed) {
-                        avatar_state.avatar_sync.poll_memory_reclaim();
-                        {
-                            let mut pending = avatar_input.lock();
-                            if pending.is_empty() {
-                                avatar_input_wake.wait_for(&mut pending, Duration::from_millis(50));
-                            }
-                            std::mem::swap(&mut batch, &mut *pending);
-                        }
-                        if batch.is_empty() {
-                            continue;
-                        }
-                        for (peer, pending) in batch.drain() {
-                            for input in pending.into_inputs() {
-                                let Some(_lease) = input.session.try_read_lease() else {
-                                    avatar_state
-                                        .statistics
-                                        .avatar_rejected
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    continue;
-                                };
-                                if !avatar_state.transport.is_current_session(&input.session)
-                                    || !avatar_state.authenticated_peers.contains_key(&peer)
-                                {
-                                    avatar_state
-                                        .statistics
-                                        .avatar_rejected
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    continue;
-                                }
-                                if let Err(error) = runtime.block_on(handle_message(
-                                    &avatar_state,
-                                    peer,
-                                    Some(&input.session),
-                                    input.channel,
-                                    input.delivery,
-                                    input.payload,
-                                    false,
-                                    true,
-                                    true,
-                                )) {
-                                    // Handled avatar rejections return Ok; only
-                                    // failures escaping processing reach this path.
-                                    avatar_state
-                                        .statistics
-                                        .avatar_rejected
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    warn!("avatar input failed: {error:#}");
-                                }
-                            }
-                        }
-                        // Batch brief arrival bursts rather than futex-waking on every datagram.
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                })?,
-        );
-        Ok(())
-    })();
-    if let Err(error) = started {
-        state.realtime_threads.lock().extend(threads);
-        return Err(error);
     }
+    let coordinator_state = state.clone();
+    let coordinator_voice = voice.clone();
+    threads.push(
+        thread::Builder::new()
+            .name("BSR-VoiceBatch".into())
+            .spawn(move || {
+                voice_loop(&coordinator_state, &coordinator_voice, &lanes);
+            })?,
+    );
+    let avatar_state = state.clone();
+    threads.push(
+        thread::Builder::new()
+            .name("BSR-AvatarInput".into())
+            .spawn(move || avatar_loop(&avatar_state))?,
+    );
+    drop(threads);
+    let workers = state.realtime.clone();
     let authenticated = state.authenticated_peers.clone();
     let configured_voice = state.voice_recipient_sessions.clone();
     let statistics = state.statistics.clone();
     let upload_budget = state.upload_budget.clone();
-    let next_arrival_order = Arc::new(AtomicU64::new(0));
-    let input_arrival_order = Arc::clone(&next_arrival_order);
     state
         .transport
         .set_realtime_handler(Some(Arc::new(move |event, session| {
@@ -339,40 +351,32 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
                 *channel,
                 channels::VOICE | channels::VOICE_LARGE | channels::SHOUT_VOICE
             );
-            if (!is_voice && !is_avatar_input(event)) || !upload_budget::best_effort(*delivery) {
+            let is_avatar = is_avatar_input(event);
+            if (!is_voice && !is_avatar) || !upload_budget::best_effort(*delivery) {
                 // Reliable data uses the async handler, including explicit disconnect
                 // on admission rejection. It must not be silently coalesced here.
                 return false;
             }
-            if is_voice || is_avatar_input(event) {
-                statistics.inbound_packets.fetch_add(1, Ordering::Relaxed);
+            statistics.record_inbound_packets(1);
+            if is_avatar {
+                statistics.record_avatar_received(1);
             }
-            if is_avatar_input(event) {
-                statistics.avatar_received.fetch_add(1, Ordering::Relaxed);
-            }
-            // Do not allocate queues for unauthenticated senders.
-            let Some(upload_bucket) = authenticated.get(peer).and_then(|connected| {
-                connected
-                    .session
-                    .as_ref()
-                    .filter(|current| current.same_connection(&session))
-                    .map(|_| connected.upload_bucket.clone())
-            }) else {
-                if is_voice {
-                    statistics.voice_rejected.fetch_add(1, Ordering::Relaxed);
-                }
-                if is_avatar_input(event) {
-                    statistics.avatar_rejected.fetch_add(1, Ordering::Relaxed);
-                }
-                return true;
-            };
             if is_voice && (payload.is_empty() || payload.len() > MAX_VOICE_PAYLOAD) {
-                statistics.voice_rejected.fetch_add(1, Ordering::Relaxed);
+                statistics.record_voice_rejected(1);
                 return true;
             }
-            if !upload_budget.admit(&upload_bucket, payload.len(), *delivery) {
-                if is_avatar_input(event) {
-                    statistics.avatar_rejected.fetch_add(1, Ordering::Relaxed);
+            // Do not allocate queues for unauthenticated or over-budget senders.
+            if let Err(reason) = upload_budget.admit_upload(
+                &authenticated,
+                *peer,
+                Some(&session),
+                payload.len(),
+                *delivery,
+            ) {
+                if is_avatar {
+                    statistics.record_avatar_rejected(1);
+                } else if reason == upload_budget::UploadRejection::StaleSession {
+                    statistics.record_voice_rejected(1);
                 }
                 return true;
             }
@@ -391,7 +395,6 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
                 session,
                 voice_recipients,
                 channel: *channel,
-                delivery: *delivery,
                 payload: payload.clone(),
                 received: Instant::now(),
                 arrival_order: 0,
@@ -399,30 +402,18 @@ pub(super) fn start(state: &ServerState) -> Result<Vec<thread::JoinHandle<()>>> 
             if is_voice {
                 voice.push(*peer, input);
             } else {
-                let mut avatars = avatars.lock();
-                let was_empty = avatars.is_empty();
-                let mut input = input;
-                input.arrival_order = input_arrival_order.fetch_add(1, Ordering::Relaxed);
-                let (coalesced, rejected) = avatars.entry(*peer).or_default().push(input);
-                drop(avatars);
-                if was_empty {
-                    avatar_wake.notify_one();
-                }
-                statistics
-                    .avatar_coalesced
-                    .fetch_add(coalesced, Ordering::Relaxed);
-                statistics
-                    .avatar_rejected
-                    .fetch_add(rejected, Ordering::Relaxed);
+                let (coalesced, rejected) = workers.push_avatar(*peer, input);
+                statistics.record_avatar_coalesced(coalesced);
+                statistics.record_avatar_rejected(rejected);
             }
             true
         })));
     info!("realtime processing: dedicated voice batch thread, {lane_count} voice send threads, avatar input thread");
-    Ok(threads)
+    Ok(())
 }
 
 fn is_avatar_input(event: &ServerEvent) -> bool {
-    is_high_frequency_inline_event(event)
+    dispatcher::is_high_frequency_inline_event(event)
         || matches!(event,
         ServerEvent::Message { channel: channels::DELTA_AVATAR, payload, .. }
         if payload.first().is_none_or(|header| header & channels::DELTA_HEADER_CONTROL_BIT == 0))
@@ -438,7 +429,7 @@ fn voice_loop(state: &ServerState, inbox: &VoiceInbox, lanes: &[Arc<SendLane>]) 
     }
     let mut report = Instant::now();
     while !state.shutdown.load(Ordering::Relaxed) {
-        state.avatar_sync.poll_memory_reclaim();
+        state.poll_memory_reclaim();
         let started = Instant::now();
         let mut groups = Vec::new();
         let mut deliveries = 0u64;
@@ -460,27 +451,31 @@ fn voice_loop(state: &ServerState, inbox: &VoiceInbox, lanes: &[Arc<SendLane>]) 
                 .collect::<HashMap<_, _>>()
         };
         for (peer, inputs) in inputs {
-            // Ordinary and announcement traffic share sequence order within each kind.
+            // VoiceInbox clears old frames on a connection change. Validate the
+            // sender once per kind and compare each capture to the same snapshot.
             for shout in [false, true] {
-                if !voice_allowed(state, peer, shout) {
-                    continue;
-                }
-                let configured = state.voice_recipient_sessions.get(&peer).map(|p| p.clone());
+                let configured = if shout {
+                    None
+                } else {
+                    state.voice_recipient_sessions.get(&peer).map(|p| p.clone())
+                };
                 let selected = inputs
                     .iter()
                     .filter(|i| {
                         (i.channel == channels::SHOUT_VOICE) == shout
-                            && state.transport.is_current_session(&i.session)
                             && (shout
-                                || i.voice_recipients
-                                    .as_ref()
-                                    .zip(configured.as_ref())
-                                    .is_some_and(|(input, current)| Arc::ptr_eq(input, current)))
+                                || same_recipients(
+                                    i.voice_recipients.as_ref(),
+                                    configured.as_ref(),
+                                ))
                     })
                     .collect::<Vec<_>>();
                 let Some(first) = selected.first() else {
                     continue;
                 };
+                if !voice_sender_is_current(state, peer, &first.session, shout) {
+                    continue;
+                }
                 let mut targets = vec![Vec::new(); lanes.len()];
                 let mut add = |id: PeerId| {
                     if id != peer {
@@ -534,14 +529,14 @@ fn voice_loop(state: &ServerState, inbox: &VoiceInbox, lanes: &[Arc<SendLane>]) 
                 groups.push(VoiceGroup {
                     peer,
                     session: first.session.clone(),
-                    shout,
-                    voice_recipients: first.voice_recipients.clone(),
+                    channel,
+                    voice_recipients: configured,
                     targets,
                     frames,
                 });
             }
         }
-        let interval = if cfg!(target_os = "linux") && state.transport.compact_merge_send() {
+        let interval = if dense_voice_enabled(&state.transport) {
             voice_batch_interval(deliveries, sessions.len())
         } else {
             VOICE_BATCH_INTERVAL
@@ -612,7 +607,7 @@ fn send_loop(state: &ServerState, transport: &TransportHandle, lane: &SendLane, 
     let mut dispatch_cursor = 0usize;
     let mut buffers_used = false;
     while !state.shutdown.load(Ordering::Relaxed) {
-        state.avatar_sync.poll_memory_reclaim();
+        state.poll_memory_reclaim();
         let batches = {
             let mut pending = lane.pending.lock();
             if pending.is_empty() {
@@ -658,15 +653,12 @@ fn send_loop(state: &ServerState, transport: &TransportHandle, lane: &SendLane, 
                 if expired == group.frames.len() {
                     continue;
                 }
-                if !state.transport.is_current_session(&group.session)
-                    || !voice_allowed(state, group.peer, group.shout)
-                    || (!group.shout
-                        && !state.voice_recipient_sessions.get(&group.peer).is_some_and(
-                            |current| {
-                                group.voice_recipients.as_ref().is_some_and(|configured| {
-                                    Arc::ptr_eq(configured, current.value())
-                                })
-                            },
+                let shout = group.channel == channels::SHOUT_VOICE;
+                if !voice_sender_is_current(state, group.peer, &group.session, shout)
+                    || (!shout
+                        && !same_recipients(
+                            group.voice_recipients.as_ref(),
+                            state.voice_recipient_sessions.get(&group.peer).as_deref(),
                         ))
                 {
                     continue;
@@ -678,7 +670,7 @@ fn send_loop(state: &ServerState, transport: &TransportHandle, lane: &SendLane, 
                     }
                 }
                 for recipient in &group.targets[index] {
-                    if !should_relay_voice_to_recipient(group.shout, || {
+                    if !should_relay(group.channel, || {
                         state.p2p_broker.is_offloaded(group.peer, *recipient)
                     }) {
                         continue;
@@ -723,9 +715,8 @@ fn send_loop(state: &ServerState, transport: &TransportHandle, lane: &SendLane, 
         }
         // Let compact sends pack a full room of small speech frames without
         // splitting at 32. Keep short turns for large payloads and legacy sends.
-        let turn = if cfg!(target_os = "linux")
-            && frame_refs.len() > VOICE_SEND_QUANTUM
-            && transport.compact_merge_send()
+        let turn = if frame_refs.len() > VOICE_SEND_QUANTUM
+            && dense_voice_enabled(transport)
             && frame_refs.iter().all(|frame| frame.1.len() <= 255)
         {
             DENSE_VOICE_SEND_QUANTUM
@@ -830,60 +821,30 @@ fn set_voice_thread_priority() -> VoiceThreadPriority {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use basis_transport::PacketProperty;
-    use tokio::net::UdpSocket;
-
-    async fn session() -> (TransportHandle, PeerId, PeerSession) {
-        let (transport, mut events) = TransportHandle::bind("127.0.0.1:0".parse().unwrap())
-            .await
-            .unwrap();
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut writer = NetWriter::new();
-        writer.put_u8(PacketProperty::ConnectRequest as u8);
-        writer.put_i32(basis_protocol::version::LITENETLIB_PROTOCOL_ID);
-        writer.put_i64(1);
-        writer.put_i32(0);
-        writer.put_u8(16);
-        writer.put_bytes(&[0; 16]);
-        writer.put_bytes(b"test");
-        socket
-            .send_to(writer.as_slice(), transport.local_addr().unwrap())
-            .await
-            .unwrap();
-        let ServerEvent::ConnectionRequest(request) =
-            tokio::time::timeout(Duration::from_secs(2), events.recv())
-                .await
-                .unwrap()
-                .unwrap()
-        else {
-            panic!("expected request")
-        };
-        let peer = transport.accept(&request).await.unwrap();
-        let session = transport.peer_session(peer).unwrap();
-        transport.shutdown();
-        (transport, peer, session)
-    }
+    use crate::test_support::{detached_session, peer_with_session};
 
     #[tokio::test]
     async fn uploads_are_charged_before_realtime_coalescing_and_reset_with_connection() {
-        let (_, peer, session) = session().await;
+        let session = detached_session().await;
+        let peer = session.peer_id();
         let peers = DashMap::new();
-        let mut connected = crate::tests::test_connected_peer(peer);
-        connected.session = Some(session.clone());
+        let connected = peer_with_session(&session);
         let old_bucket = connected.upload_bucket.clone();
         peers.insert(peer, connected);
         let budget = upload_budget::UploadBudget::new(100);
         let inbox = VoiceInbox::default();
         let now = Instant::now();
         for sequence in 0..10 {
-            if admit_upload(
-                &peers,
-                &budget,
-                peer,
-                &session,
-                100,
-                DeliveryMethod::Unreliable,
-            ) {
+            if budget
+                .admit_upload(
+                    &peers,
+                    peer,
+                    Some(&session),
+                    100,
+                    DeliveryMethod::Unreliable,
+                )
+                .is_ok()
+            {
                 inbox.push(peer, input(&session, channels::VOICE, sequence, now));
             }
         }
@@ -891,28 +852,33 @@ mod tests {
         assert_eq!(budget.snapshot().accepted_bytes, 200);
         assert_eq!(budget.snapshot().rejected_messages, 8);
         // A replacement ConnectedPeer owns a fresh bucket, even for a reused ID.
-        let (_, replacement_peer, replacement_session) = self::session().await;
+        let replacement_session = detached_session().await;
+        let replacement_peer = replacement_session.peer_id();
         assert_eq!(replacement_peer, peer);
-        let mut replacement = crate::tests::test_connected_peer(peer);
-        replacement.session = Some(replacement_session.clone());
+        let replacement = peer_with_session(&replacement_session);
         assert!(!Arc::ptr_eq(&old_bucket, &replacement.upload_bucket));
         peers.insert(peer, replacement);
-        assert!(!admit_upload(
-            &peers,
-            &budget,
-            peer,
-            &session,
-            1,
-            DeliveryMethod::Unreliable
-        ));
-        assert!(admit_upload(
-            &peers,
-            &budget,
-            peer,
-            &replacement_session,
-            200,
-            DeliveryMethod::Sequenced
-        ));
+        assert_eq!(
+            budget.admit_upload(
+                &peers,
+                peer,
+                Some(&session),
+                1,
+                DeliveryMethod::ReliableOrdered,
+            ),
+            Err(upload_budget::UploadRejection::StaleSession)
+        );
+        assert_eq!(budget.snapshot().rejected_messages, 8);
+        assert_eq!(budget.snapshot().reliable_rejections, 0);
+        budget
+            .admit_upload(
+                &peers,
+                peer,
+                Some(&replacement_session),
+                200,
+                DeliveryMethod::Sequenced,
+            )
+            .unwrap();
         assert_eq!(budget.snapshot().accepted_bytes, 400);
     }
 
@@ -921,7 +887,6 @@ mod tests {
             session: session.clone(),
             voice_recipients: None,
             channel,
-            delivery: DeliveryMethod::Unreliable,
             payload: Bytes::from(vec![sequence, 0, 0]),
             received,
             arrival_order: sequence as u64,
@@ -930,7 +895,8 @@ mod tests {
 
     #[tokio::test]
     async fn voice_admission_is_bounded_and_preserves_recent_frame_order() {
-        let (_, peer, session) = session().await;
+        let session = detached_session().await;
+        let peer = session.peer_id();
         let inbox = VoiceInbox::default();
         let now = Instant::now();
         for sequence in 0..=255 {
@@ -952,7 +918,8 @@ mod tests {
 
     #[tokio::test]
     async fn expired_voice_is_removed_instead_of_replayed() {
-        let (_, peer, session) = session().await;
+        let session = detached_session().await;
+        let peer = session.peer_id();
         let inbox = VoiceInbox::default();
         let now = Instant::now();
         inbox.push(
@@ -971,8 +938,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_connection_clears_old_sender_frames() {
-        let (_, peer, old) = session().await;
-        let (_, new_peer, new) = session().await;
+        let old = detached_session().await;
+        let peer = old.peer_id();
+        let new = detached_session().await;
+        let new_peer = new.peer_id();
         assert_eq!(peer, new_peer);
         let inbox = VoiceInbox::default();
         let now = Instant::now();
@@ -985,7 +954,7 @@ mod tests {
 
     #[tokio::test]
     async fn avatar_coalescing_retains_baseline_before_latest_delta() {
-        let (_, _, session) = session().await;
+        let session = detached_session().await;
         let now = Instant::now();
         let mut pending = AvatarPending::default();
         pending.push(input(&session, channels::PLAYER_AVATAR_HIGH, 1, now));
@@ -999,8 +968,8 @@ mod tests {
 
     #[tokio::test]
     async fn avatar_pending_counts_replacements_and_rejects_old_session_inputs() {
-        let (_, _, old_session) = session().await;
-        let (_, _, new_session) = session().await;
+        let old_session = detached_session().await;
+        let new_session = detached_session().await;
         let now = Instant::now();
         let mut pending = AvatarPending::default();
 
@@ -1034,7 +1003,7 @@ mod tests {
 
     #[tokio::test]
     async fn avatar_pending_preserves_admission_order_when_receive_times_tie() {
-        let (_, _, session) = session().await;
+        let session = detached_session().await;
         let now = Instant::now();
         let mut pending = AvatarPending::default();
         pending.push(input(&session, channels::PLAYER_AVATAR_LOW, 7, now));
@@ -1053,7 +1022,8 @@ mod tests {
 
     #[tokio::test]
     async fn keyframe_control_requests_bypass_avatar_coalescing() {
-        let (_transport, peer, session) = session().await;
+        let session = detached_session().await;
+        let peer = session.peer_id();
         assert!(!is_avatar_input(&ServerEvent::Message {
             peer,
             session,
@@ -1094,8 +1064,11 @@ mod tests {
 
     #[test]
     fn offloaded_pair_keeps_spatial_voice_off_relay_but_relays_shout() {
-        assert!(!should_relay_voice_to_recipient(false, || true));
-        assert!(should_relay_voice_to_recipient(true, || panic!(
+        for channel in [channels::VOICE, channels::VOICE_LARGE, channels::AVATAR] {
+            assert!(!should_relay(channel, || true));
+            assert!(should_relay(channel, || false));
+        }
+        assert!(should_relay(channels::SHOUT_VOICE, || panic!(
             "shout must skip P2P lookup"
         )));
     }

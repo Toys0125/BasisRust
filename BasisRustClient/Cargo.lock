@@ -154,25 +154,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "basis-atomic-file"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tempfile",
+ "windows-sys 0.59.0",
+ "xattr",
+]
+
+[[package]]
 name = "basis-client-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "basis-protocol",
  "basis-transport",
- "bs58",
- "chacha20poly1305",
+ "clap",
  "ed25519-dalek",
- "flate2",
- "hkdf",
  "libc",
  "num_cpus",
  "quick-xml",
  "rand 0.8.6",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "socket2 0.5.10",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -187,19 +194,14 @@ dependencies = [
  "anyhow",
  "base64",
  "bs58",
- "bytes",
  "ed25519-dalek",
  "flate2",
+ "hkdf",
  "lz4_flex",
- "quick-xml",
- "serde",
- "serde_json",
  "sha2 0.10.9",
- "tempfile",
  "thiserror",
  "unicode-general-category",
  "uuid",
- "windows-sys 0.59.0",
  "zstd-safe",
 ]
 
@@ -212,8 +214,6 @@ dependencies = [
  "basis-protocol",
  "basis-server-core",
  "basis-transport",
- "bs58",
- "chacha20poly1305",
  "clap",
  "ed25519-dalek",
  "mimalloc",
@@ -228,7 +228,9 @@ name = "basis-server-admin"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "basis-atomic-file",
  "basis-protocol",
+ "basis-server-config",
  "parking_lot",
  "quick-xml",
  "serde",
@@ -238,21 +240,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "basis-server-config"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "basis-atomic-file",
+ "basis-protocol",
+ "basis-transport",
+ "quick-xml",
+ "serde",
+]
+
+[[package]]
 name = "basis-server-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
  "base64",
+ "basis-atomic-file",
  "basis-protocol",
  "basis-server-admin",
+ "basis-server-config",
+ "basis-server-health",
  "basis-server-permissions",
  "basis-server-resources",
  "basis-server-storage",
  "basis-transport",
  "bytes",
  "dashmap",
- "hkdf",
  "lz4_flex",
  "parking_lot",
  "rand 0.8.6",
@@ -272,14 +288,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "basis-server-health"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "basis-protocol",
+ "basis-server-config",
+ "parking_lot",
+ "serde",
+ "time",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "basis-server-permissions"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "basis-atomic-file",
  "basis-protocol",
  "parking_lot",
  "quick-xml",
- "serde",
 ]
 
 [[package]]
@@ -300,16 +331,15 @@ name = "basis-server-storage"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "basis-atomic-file",
  "basis-protocol",
+ "basis-server-config",
  "parking_lot",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempfile",
  "tokio",
  "tracing",
- "windows-sys 0.59.0",
- "xattr",
 ]
 
 [[package]]

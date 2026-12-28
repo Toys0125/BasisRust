@@ -25,9 +25,10 @@ it is not a claim of complete BasisVR subsystem parity.
 | Library | XML load/add/remove, fragment password extraction, raw/LZ4 client payloads, live broadcast and join replay; oversized additions rejected before persistence; oversized imported collections remain loaded and editable without blocking startup |
 | Permission edits | Affected clients receive refreshed permission metadata; group changes refresh everyone; failed sends are retried |
 
-Implementation: [dispatcher and authorization table](../BasisRustServer/crates/basis-server-core/src/lib.rs),
-[moderation runtime](../BasisRustServer/crates/basis-server-core/src/admin_runtime.rs),
-[permission store](../BasisRustServer/crates/basis-server-permissions/src/lib.rs).
+The [admin dispatcher](../BasisRustServer/crates/basis-server-core/src/admin/mod.rs)
+uses the [authorization table](../BasisRustServer/crates/basis-server-core/src/admin/policy.rs),
+[moderation handlers](../BasisRustServer/crates/basis-server-core/src/admin/moderation.rs)
+and [permission store](../BasisRustServer/crates/basis-server-permissions/src/lib.rs).
 
 ## Existing files and paths
 
@@ -57,11 +58,11 @@ Startup fails before overwriting invalid stores. Permission saves preserve
 seed history and use atomic replacement; automatic writes are debounced and
 flushed during shutdown. Backup exports retain pending primary saves. Both
 permission and moderation files are synced before atomic replacement, and Unix
-parent directories are synced after rename. A moderation directory-sync failure
-after replacement logs a durability warning and still updates live restrictions
-to match the committed file. Moderation writes complete before
-replacing live state. Malformed server-name/MOTD requests preserve live and saved
-settings. `HasFileSupport=false` initializes these stores in memory and suppresses
+parent directories are synced after rename. If directory sync fails after a
+moderation or admin settings file is replaced, the server logs a durability
+warning and updates live state to match the committed file. Moderation writes
+complete before replacing live state. Malformed server-name/MOTD requests
+preserve live and saved settings. `HasFileSupport=false` initializes these stores in memory and suppresses
 their disk reads/writes and automatic admin config writes. The console still
 reads its selected configuration; explicit `/config save` remains available.
 Changing `HasFileSupport` requires restart.
@@ -93,7 +94,7 @@ rules, mutes, rename, restriction transitions, policy persistence, disk-disabled
 startup, legacy permission migration, staged-removal rollback/recovery, and
 library persistence/reload including oversized imported collections.
 
-The [loopback UDP test](../BasisRustServer/crates/basis-server-core/src/admin_runtime/wire_tests.rs)
+The [loopback UDP test](../BasisRustServer/crates/basis-server-core/tests/wire/admin.rs)
 uses actual transport packets to verify snapshot denial/allowance, inherited
 group queries, mute notifications, muted announce audio suppression, ushort
 sender framing, and live permission metadata refresh. Identity regressions also

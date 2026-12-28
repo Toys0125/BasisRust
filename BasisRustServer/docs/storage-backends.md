@@ -71,8 +71,8 @@ working example of registration that wraps the built-in file store:
 
 ```rust
 use anyhow::Result;
-use basis_protocol::{config::ServerConfig, storage::StorageRequest};
-use basis_server_core::ServerState;
+use basis_protocol::storage::StorageRequest;
+use basis_server_core::{ServerConfig, ServerState};
 use basis_server_storage::{
     admin::StorageAdminAction,
     backend::{PlayerStorageBackend, StorageBackendRegistry, StorageFuture, StorageAdminFuture},

@@ -1,9 +1,12 @@
 use crate::client::BasisClient;
 use crate::config::{Config, DEFAULT_VOICE_FRAME_DURATION_MS, MAX_UNITY_VOICE_FRAME_DURATION_MS};
+use crate::population::ManagedClients;
+use crate::shutdown::Shutdown;
 use crate::simulation::{cadence_next, cadence_seed, jittered_duration, CadenceOptions};
 use anyhow::{anyhow, Context, Result};
 use basis_protocol::channels;
 use basis_protocol::io::NetWriter;
+use basis_protocol::messages::VoiceReceiversMessage;
 use rand::Rng;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -14,7 +17,7 @@ use std::time::Duration;
 use tokio::io::BufReader;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use tokio::process::Command;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::{io, time};
 use tracing::{debug, info, warn};
@@ -37,7 +40,7 @@ impl VoiceLibrary {
         folder: &str,
         reencode: bool,
         frame_duration_ms: u64,
-        shutdown: &Arc<AtomicBool>,
+        shutdown: &Shutdown,
     ) -> Result<Option<Self>> {
         Self::load_with_options(
             folder,
@@ -54,7 +57,7 @@ impl VoiceLibrary {
         folder: &str,
         reencode: bool,
         frame_duration_ms: u64,
-        shutdown: &Arc<AtomicBool>,
+        shutdown: &Shutdown,
         ffmpeg: &Path,
         parallelism: usize,
     ) -> Result<Option<Self>> {
@@ -105,7 +108,7 @@ impl VoiceLibrary {
         let mut clips = Vec::new();
         let mut completed = 0;
         loop {
-            while jobs.len() < parallelism && !shutdown.load(Ordering::Relaxed) {
+            while jobs.len() < parallelism && !shutdown.is_requested() {
                 let Some(path) = pending.next() else { break };
                 let shutdown = shutdown.clone();
                 let ffmpeg = ffmpeg.to_owned();
@@ -123,7 +126,7 @@ impl VoiceLibrary {
                 break;
             };
             let (path, result) = result.context("voice audio loading task failed")?;
-            if shutdown.load(Ordering::Relaxed) {
+            if shutdown.is_requested() {
                 // Drain all jobs so every running FFmpeg is killed and reaped before returning.
                 continue;
             }
@@ -144,7 +147,7 @@ impl VoiceLibrary {
                 clips.len()
             );
         }
-        if shutdown.load(Ordering::Relaxed) {
+        if shutdown.is_requested() {
             info!("voice audio loading cancelled; stopped all re-encoding jobs");
             return Ok(None);
         }
@@ -201,16 +204,16 @@ impl Drop for ReencodedVoiceFile {
 }
 
 impl OggOpusPackets {
-    pub(crate) async fn load(path: &Path, shutdown: &Arc<AtomicBool>) -> Result<Self> {
+    pub(crate) async fn load(path: &Path, shutdown: &Shutdown) -> Result<Self> {
         let path = path.to_owned();
         let shutdown = shutdown.clone();
         tokio::task::spawn_blocking(move || {
-            if shutdown.load(Ordering::Relaxed) {
+            if shutdown.is_requested() {
                 return Err(anyhow!("voice audio loading cancelled"));
             }
             let bytes = std::fs::read(&path)
                 .with_context(|| format!("reading Opus file {}", path.display()))?;
-            Self::parse_cancellable(&bytes, &shutdown)
+            Self::parse_cancellable(&bytes, shutdown.flag())
                 .with_context(|| format!("parsing Ogg Opus file {}", path.display()))
         })
         .await
@@ -220,10 +223,10 @@ impl OggOpusPackets {
     pub(crate) async fn load_reencoded(
         path: &Path,
         frame_duration_ms: u64,
-        shutdown: &Arc<AtomicBool>,
+        shutdown: &Shutdown,
         ffmpeg: &Path,
     ) -> Result<Self> {
-        if shutdown.load(Ordering::Relaxed) {
+        if shutdown.is_requested() {
             return Err(anyhow!("voice audio loading cancelled"));
         }
         let output_path = ReencodedVoiceFile(
@@ -286,7 +289,8 @@ impl OggOpusPackets {
         let mut encoded_time = String::new();
         let mut speed = String::new();
         let mut exit_status = None;
-        let mut cancellation_check = time::interval(Duration::from_millis(50));
+        let cancelled = shutdown.cancelled();
+        tokio::pin!(cancelled);
         let status = loop {
             if !progress_open {
                 if let Some(status) = exit_status {
@@ -295,14 +299,12 @@ impl OggOpusPackets {
             }
             tokio::select! {
                 biased;
-                _ = cancellation_check.tick() => {
-                    if shutdown.load(Ordering::Relaxed) {
-                        // kill() also waits, so cleanup cannot race a still-writing FFmpeg.
-                        if exit_status.is_none() {
-                            child.kill().await.context("stopping voice re-encoding process")?;
-                        }
-                        return Err(anyhow!("voice audio loading cancelled"));
+                _ = &mut cancelled => {
+                    // kill() also waits, so cleanup cannot race a still-writing FFmpeg.
+                    if exit_status.is_none() {
+                        child.kill().await.context("stopping voice re-encoding process")?;
                     }
+                    return Err(anyhow!("voice audio loading cancelled"));
                 }
                 result = &mut stderr_output, if stderr_bytes.is_none() => {
                     stderr_bytes = Some(result.context("reading ffmpeg errors")?);
@@ -513,22 +515,16 @@ pub(crate) fn choose_next_speaker(
     Some(candidates[rand::thread_rng().gen_range(0..candidates.len())])
 }
 
-pub(crate) fn serialize_voice_recipients_small(recipients: &[u16]) -> Vec<u8> {
-    let mut writer = NetWriter::with_capacity(1 + recipients.len() * 2);
-    writer.put_u8(recipients.len().min(u8::MAX as usize) as u8);
-    for recipient in recipients.iter().take(u8::MAX as usize) {
-        writer.put_u16(*recipient);
-    }
-    writer.into_vec()
-}
-
-pub(crate) fn serialize_voice_recipients_large(recipients: &[u16]) -> Vec<u8> {
-    let mut writer = NetWriter::with_capacity(2 + recipients.len() * 2);
-    writer.put_u16(recipients.len().min(u16::MAX as usize) as u16);
-    for recipient in recipients.iter().take(u16::MAX as usize) {
-        writer.put_u16(*recipient);
-    }
-    writer.into_vec()
+pub(crate) fn serialize_voice_exclusions(exclusions: &[u16]) -> Result<(u8, Vec<u8>)> {
+    let large = exclusions.len() > u8::MAX as usize;
+    let channel = if large {
+        channels::AUDIO_RECIPIENTS_INVERTED_LARGE
+    } else {
+        channels::AUDIO_RECIPIENTS_INVERTED
+    };
+    let mut writer = NetWriter::with_capacity(1 + usize::from(large) + exclusions.len() * 2);
+    VoiceReceiversMessage::serialize_borrowed(&mut writer, exclusions, large)?;
+    Ok((channel, writer.into_vec()))
 }
 
 pub(crate) fn serialize_audio_segment(sequence: u8, opus_packet: &[u8]) -> Vec<u8> {
@@ -548,19 +544,19 @@ pub(crate) fn distance_within(a: [f32; 3], b: [f32; 3], max_distance: f32) -> bo
 
 #[derive(Clone)]
 pub(crate) struct VoicePlaybackContext {
-    pub(crate) clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    pub(crate) clients: ManagedClients,
     pub(crate) hearing_distance: f32,
     pub(crate) frame_duration: Duration,
-    pub(crate) shutdown: Arc<AtomicBool>,
+    pub(crate) shutdown: Shutdown,
     pub(crate) done_tx: mpsc::UnboundedSender<usize>,
     pub(crate) cadence: CadenceOptions,
 }
 
 pub(crate) async fn voice_workers(
-    clients: Arc<Mutex<Vec<Arc<BasisClient>>>>,
+    clients: ManagedClients,
     config: Config,
     library: Arc<VoiceLibrary>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Shutdown,
     cadence: CadenceOptions,
 ) {
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<usize>();
@@ -568,9 +564,14 @@ pub(crate) async fn voice_workers(
     let frame_duration = Duration::from_millis(config.voice_frame_duration_ms);
     let mut refill_tick = time::interval(Duration::from_millis(250));
 
+    let cancelled = shutdown.cancelled();
+    tokio::pin!(cancelled);
     loop {
-        refill_tick.tick().await;
-        if shutdown.load(Ordering::Relaxed) {
+        tokio::select! {
+            _ = &mut cancelled => break,
+            _ = refill_tick.tick() => {}
+        }
+        if shutdown.is_requested() {
             break;
         }
 
@@ -584,7 +585,8 @@ pub(crate) async fn voice_workers(
         let connected = snapshot
             .iter()
             .filter(|client| {
-                client.connected.load(Ordering::Relaxed) && client.metadata_state().is_some()
+                client.transport.connected.load(Ordering::Relaxed)
+                    && client.metadata_state().is_some()
             })
             .map(|client| client.index)
             .collect::<Vec<_>>();
@@ -638,7 +640,7 @@ pub(crate) async fn voice_playback_task(
         cadence,
     } = context;
     let index = client.index;
-    let result = async {
+    let playback = async {
         let non_default_packets = clip
             .packets
             .packets
@@ -663,8 +665,7 @@ pub(crate) async fn voice_playback_task(
             Duration::ZERO
         } else {
             Duration::from_micros(
-                cadence_next(&mut cadence_state)
-                    % (frame_duration.as_micros().max(1) as u64),
+                cadence_next(&mut cadence_state) % (frame_duration.as_micros().max(1) as u64),
             )
         };
         let mut next_packet_at = time::Instant::now() + initial_phase;
@@ -674,7 +675,7 @@ pub(crate) async fn voice_playback_task(
         let mut playback_started = time::Instant::now();
 
         for packet in clip.packets.packets.iter() {
-            if shutdown.load(Ordering::Relaxed) || !client.connected.load(Ordering::Relaxed) {
+            if shutdown.is_requested() || !client.transport.connected.load(Ordering::Relaxed) {
                 break;
             }
 
@@ -702,7 +703,9 @@ pub(crate) async fn voice_playback_task(
             }
 
             if packet.data.len() > MAX_VOICE_PACKET_BYTES {
-                if let Some(diagnostics) = &client.voice_diagnostics { diagnostics.skipped(); }
+                if let Some(diagnostics) = &client.hooks.voice_diagnostics {
+                    diagnostics.skipped();
+                }
                 packets_skipped += 1;
                 warn!(
                     "skipping oversized voice packet for client {} from {}: {} bytes",
@@ -711,7 +714,9 @@ pub(crate) async fn voice_playback_task(
                     packet.data.len()
                 );
             } else if packet.duration_ms > MAX_UNITY_VOICE_FRAME_DURATION_MS {
-                if let Some(diagnostics) = &client.voice_diagnostics { diagnostics.skipped(); }
+                if let Some(diagnostics) = &client.hooks.voice_diagnostics {
+                    diagnostics.skipped();
+                }
                 packets_skipped += 1;
                 warn!(
                     "skipping voice packet for client {} from {}: {}ms exceeds Unity voice max {}ms",
@@ -721,10 +726,13 @@ pub(crate) async fn voice_playback_task(
                     MAX_UNITY_VOICE_FRAME_DURATION_MS
                 );
             } else {
-                let sequence = client.voice_sequence.fetch_add(1, Ordering::SeqCst);
+                let sequence = client
+                    .transport
+                    .voice_sequence
+                    .fetch_add(1, Ordering::SeqCst);
                 let payload = serialize_audio_segment(sequence, &packet.data);
                 let result = client.send_unreliable(channels::VOICE, &payload).await;
-                if let Some(diagnostics) = &client.voice_diagnostics {
+                if let Some(diagnostics) = &client.hooks.voice_diagnostics {
                     diagnostics.sent(packet.data.len(), result.is_ok());
                 }
                 result?;
@@ -765,8 +773,14 @@ pub(crate) async fn voice_playback_task(
         }
 
         Ok::<(), anyhow::Error>(())
-    }
-    .await;
+    };
+    // Subscribe once for the entire clip, including the randomized initial
+    // phase. A cancelled clip must still release the speaker's active slot.
+    let result = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => Ok(()),
+        result = playback => result,
+    };
 
     if let Err(err) = result {
         warn!(
@@ -786,7 +800,9 @@ pub(crate) async fn voice_exclusions_for_inverted_recipients(
     let speaker_position = speaker.current_position().await;
     let mut exclusions = Vec::new();
     for candidate in clients {
-        if candidate.index == speaker.index || !candidate.connected.load(Ordering::Relaxed) {
+        if candidate.index == speaker.index
+            || !candidate.transport.connected.load(Ordering::Relaxed)
+        {
             continue;
         }
         let Some(peer_id) = candidate.remote_peer_id().await else {
@@ -806,15 +822,6 @@ pub(crate) async fn publish_voice_recipient_exclusions(
     client: &BasisClient,
     exclusions: &[u16],
 ) -> Result<()> {
-    if exclusions.len() <= u8::MAX as usize {
-        let payload = serialize_voice_recipients_small(exclusions);
-        client
-            .send_reliable_ordered(channels::AUDIO_RECIPIENTS_INVERTED, &payload)
-            .await
-    } else {
-        let payload = serialize_voice_recipients_large(exclusions);
-        client
-            .send_reliable_ordered(channels::AUDIO_RECIPIENTS_INVERTED_LARGE, &payload)
-            .await
-    }
+    let (channel, payload) = serialize_voice_exclusions(exclusions)?;
+    client.send_reliable_ordered(channel, &payload).await
 }

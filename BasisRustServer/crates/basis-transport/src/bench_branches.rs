@@ -19,10 +19,25 @@
 //! perf stat -e branches,branch-misses \
 //!     cargo test --release -p basis-transport -- --ignored bench_branches --nocapture
 //! ```
-
+use crate::framing::build_merged_datagrams;
+use crate::peer::PeerState;
+use crate::receive::parse_message_packet;
+use crate::reliable::ack::process_ack;
+use crate::reliable::send::{build_outbound_packet, PendingReliable};
+use crate::reliable::ReliableDispatchWake;
+use crate::sealed_inbound;
+use crate::stats::TransportStats;
+use crate::tests::MAX_MERGED_PACKET_SIZE;
+use crate::wire::{
+    DeliveryMethod, PacketProperty, DEFAULT_WINDOW_SIZE, LITENETLIB_CHANNELED_HEADER_SIZE,
+    MAX_SEQUENCE,
+};
+use std::collections::VecDeque;
 use std::hint::black_box;
-
-use super::*;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Instant;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "bench_pmc.rs"]
@@ -97,40 +112,15 @@ fn measure(label: &str, ops_per_pass: usize, mut f: impl FnMut() -> u64) -> f64 
 }
 
 fn test_peer_state() -> PeerState {
-    PeerState {
-        id: 1,
-        addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000),
-        ordered_admission: OrderedPeerAdmissionCounts::default(),
-        connection_number: 0,
-        connect_time: 1,
-        last_seen: parking_lot::Mutex::new(Instant::now()),
-        read_gate: SessionReadGate::default(),
-        inbound_seal: parking_lot::Mutex::new(sealed_inbound::InboundSeal::Plain),
-        next_ping_sequence: AtomicU16::new(0),
-        next_reliable_sequence: parking_lot::Mutex::new(HashMap::new()),
-        next_sequenced_sequence: parking_lot::Mutex::new(HashMap::new()),
-        remote_sequenced_sequence: parking_lot::Mutex::new(HashMap::new()),
-        remote_unordered_sequence: parking_lot::Mutex::new(HashMap::new()),
-        remote_ordered_sequence: parking_lot::Mutex::new(HashMap::new()),
-        incoming_fragments: parking_lot::Mutex::new(IncomingFragmentState::default()),
-        ordered_reorder_active: AtomicBool::new(false),
-        reorder_usage: Arc::new(PeerReorderUsage::default()),
-        next_fragment_id: AtomicU16::new(0),
-        pending_reliable: parking_lot::Mutex::new(HashMap::new()),
-        pending_total: AtomicUsize::new(0),
-        pending_datagrams: parking_lot::Mutex::new(VecDeque::new()),
-        pending_datagram_bytes: AtomicUsize::new(0),
-        reliable_send_turn: parking_lot::Mutex::new(()),
-        admitted_generation: AtomicU64::new(0),
-        outgoing_reliable: parking_lot::Mutex::new(HashMap::new()),
-        queued_reliable_bytes: AtomicUsize::new(0),
-        queued_reliable_packets: AtomicUsize::new(0),
-        outgoing_acks: parking_lot::Mutex::new(HashMap::new()),
-        reliable_active: AtomicBool::new(false),
-        dispatch_wake: Arc::new(ReliableDispatchWake::default()),
-        confirmed_mtu: AtomicUsize::new(MAX_MERGED_PACKET_SIZE),
-        mtu_probe: parking_lot::Mutex::new(MtuProbeState::new(Instant::now())),
-    }
+    PeerState::new(
+        1,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000),
+        0,
+        1,
+        MAX_MERGED_PACKET_SIZE,
+        sealed_inbound::InboundSeal::Plain,
+        Arc::new(ReliableDispatchWake::default()),
+    )
 }
 
 /// The per-datagram property dispatch. 1% of headers carry an invalid property so the
@@ -255,7 +245,7 @@ fn process_ack_phase() {
     let stats = TransportStats::new(true, true);
     let ack_bits_len = (DEFAULT_WINDOW_SIZE - 1) / 8 + 2;
     {
-        let mut pending = peer.pending_reliable.lock();
+        let mut pending = peer.send.pending_reliable.lock();
         let mut queue = VecDeque::with_capacity(DEFAULT_WINDOW_SIZE);
         for sequence in 0..DEFAULT_WINDOW_SIZE as u16 {
             queue.push_back(PendingReliable {
@@ -266,7 +256,8 @@ fn process_ack_phase() {
             });
         }
         pending.insert(CHANNEL_ID, queue);
-        peer.pending_total
+        peer.send
+            .pending_total
             .store(DEFAULT_WINDOW_SIZE, Ordering::Relaxed);
     }
     let mut next_new: u16 = DEFAULT_WINDOW_SIZE as u16;
@@ -275,7 +266,7 @@ fn process_ack_phase() {
     measure("process_ack", ACK_OPS, || {
         for index in 0..ACK_OPS {
             let (window_start, bits) = {
-                let pending = peer.pending_reliable.lock();
+                let pending = peer.send.pending_reliable.lock();
                 let front = pending
                     .get(&CHANNEL_ID)
                     .and_then(|queue| queue.front())
@@ -297,9 +288,9 @@ fn process_ack_phase() {
             if index % 100 == 99 {
                 ack.truncate(3);
             }
-            let before = peer.pending_total.load(Ordering::Relaxed);
+            let before = peer.send.pending_total.load(Ordering::Relaxed);
             process_ack(&peer, black_box(&ack), Some(&stats));
-            let after = peer.pending_total.load(Ordering::Relaxed);
+            let after = peer.send.pending_total.load(Ordering::Relaxed);
             let released = before - after;
             released_total = released_total.wrapping_add(released as u64);
             if released == 0 {
@@ -308,7 +299,7 @@ fn process_ack_phase() {
             // Refill exactly what the ACK released so the window and `pending_total` stay
             // steady across the whole measurement.
             let refilled = {
-                let mut pending = peer.pending_reliable.lock();
+                let mut pending = peer.send.pending_reliable.lock();
                 if let Some(queue) = pending.get_mut(&CHANNEL_ID) {
                     for _ in 0..released {
                         queue.push_back(PendingReliable {
@@ -335,7 +326,9 @@ fn process_ack_phase() {
                     DEFAULT_WINDOW_SIZE
                 }
             };
-            peer.pending_total.fetch_add(refilled, Ordering::Relaxed);
+            peer.send
+                .pending_total
+                .fetch_add(refilled, Ordering::Relaxed);
         }
         released_total ^ malformed_count
     });
@@ -351,7 +344,7 @@ fn process_ack_noop_phase() {
     let stats = TransportStats::new(true, true);
     let ack_bits_len = (DEFAULT_WINDOW_SIZE - 1) / 8 + 2;
     {
-        let mut pending = peer.pending_reliable.lock();
+        let mut pending = peer.send.pending_reliable.lock();
         let mut queue = VecDeque::with_capacity(DEFAULT_WINDOW_SIZE);
         for sequence in 0..DEFAULT_WINDOW_SIZE as u16 {
             queue.push_back(PendingReliable {
@@ -362,7 +355,8 @@ fn process_ack_noop_phase() {
             });
         }
         pending.insert(CHANNEL_ID, queue);
-        peer.pending_total
+        peer.send
+            .pending_total
             .store(DEFAULT_WINDOW_SIZE, Ordering::Relaxed);
     }
     let mut malformed_count = 0u64;
@@ -370,7 +364,7 @@ fn process_ack_noop_phase() {
     measure("process_ack_noop", ACK_OPS, || {
         for index in 0..ACK_OPS {
             let front = {
-                let pending = peer.pending_reliable.lock();
+                let pending = peer.send.pending_reliable.lock();
                 pending
                     .get(&CHANNEL_ID)
                     .and_then(|queue| queue.front())

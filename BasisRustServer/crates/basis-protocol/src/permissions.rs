@@ -143,8 +143,8 @@ pub const MODERATOR_GROUP_NODES: &[&str] = &[
 
 /// A stable key for .NET's OrdinalIgnoreCase equivalence classes.
 /// Ordinal casing uses one-to-one uppercase mappings, not full case folding.
-/// ICU .NET excludes dotless i and long s in pal_common.c's InitOrdinalCasingPage:
-/// https://github.com/dotnet/runtime/blob/main/src/native/libs/System.Globalization.Native/pal_common.c
+/// .NET's ICU implementation excludes dotless i and long s in
+/// [`InitOrdinalCasingPage`](https://github.com/dotnet/runtime/blob/main/src/native/libs/System.Globalization.Native/pal_common.c).
 pub fn ordinal_ignore_case_key(value: &str) -> String {
     value
         .chars()

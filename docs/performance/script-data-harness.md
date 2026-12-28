@@ -114,7 +114,7 @@ observer corruption/replay handling, and benchmark rejection of dropped work.
 
 ## Combined avatar and scene A/B
 
-`compare-avatar-revisions.py`, `train-avatar-pgo.py`, and `tune-avatar-settings.py`
+`compare-avatar-revisions.py` and `tune-avatar-settings.py`
 accept the same optional `--additional-avatar-bytes`, `--scene-data-bytes`,
 `--scene-data-interval-ms`, and `--scene-data-reliable` flags. Defaults keep the
 pose-only workload. For the existing 128-byte data cases, use:

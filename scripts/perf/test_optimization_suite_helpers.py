@@ -1,17 +1,18 @@
 """Regression coverage for Linux optimization suite workload gates."""
 
+import contextlib
+import io
 import json
-import importlib.util
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
-from optimization_suite_helpers import summarize_profile_workload
-
-SUMMARY_PATH = Path(__file__).with_name('summarize_windows_avatar.py')
-SPEC = importlib.util.spec_from_file_location('summarize_windows_avatar', SUMMARY_PATH)
-SUMMARIZER = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(SUMMARIZER)
+from harness import windows_summary
+from harness.optimization import runner
+from harness.optimization.runner import summarize_workload
 
 
 def make_capture(path, valid):
@@ -60,7 +61,7 @@ class ProfileWorkloadGateTests(unittest.TestCase):
             make_capture(capture, valid=False)
             failures = []
 
-            summarize_profile_workload(capture, output, SUMMARIZER, failures)
+            summarize_workload(capture, output, failures, profile=True)
 
             self.assertEqual(failures, ['profile-validation'])
             result = json.loads((output / 'avatar-1500.summary.json').read_text())
@@ -76,11 +77,35 @@ class ProfileWorkloadGateTests(unittest.TestCase):
             make_capture(capture, valid=True)
             failures = []
 
-            summarize_profile_workload(capture, output, SUMMARIZER, failures)
+            summarize_workload(capture, output, failures, profile=True)
 
             self.assertEqual(failures, [])
             result = json.loads((output / 'avatar-1500.summary.json').read_text())
             self.assertTrue(result['valid'], result['checks'])
+
+    def test_truncated_or_reset_windows_cannot_be_ranked(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            capture = Path(temporary)
+            make_capture(capture, valid=True)
+            workload = json.loads((capture / 'workload.json').read_text())
+            workload['measurement_complete'] = False
+            (capture / 'workload.json').write_text(json.dumps(workload))
+            result = windows_summary.summarize(capture)
+            self.assertFalse(result['valid'])
+            self.assertFalse(result['checks']['measurement_complete'])
+            for mutation, message in [('missing', 'Incomplete'), ('zero', 'positive'), ('reset', 'reset')]:
+                make_capture(capture, valid=True)
+                health = capture / 'health.jsonl'
+                rows = [json.loads(row) for row in health.read_text().splitlines()]
+                if mutation == 'missing':
+                    rows.pop()
+                elif mutation == 'zero':
+                    rows[1]['unix_seconds'] = rows[0]['unix_seconds']
+                else:
+                    rows[0]['extended']['rawUdp']['bytesOut'] = 1_000_000
+                health.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+                with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, message):
+                    windows_summary.summarize(capture)
 
     def test_missing_profile_workload_fails_suite(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -90,7 +115,7 @@ class ProfileWorkloadGateTests(unittest.TestCase):
             output.mkdir()
             failures = []
 
-            summarize_profile_workload(capture, output, SUMMARIZER, failures)
+            summarize_workload(capture, output, failures, profile=True)
 
             self.assertEqual(failures, ['profile-missing-workload'])
             self.assertFalse((output / 'avatar-1500.summary.json').exists())
@@ -104,11 +129,81 @@ class ProfileWorkloadGateTests(unittest.TestCase):
             (capture / 'workload.json').write_text('{broken')
             failures = []
 
-            summarize_profile_workload(capture, output, SUMMARIZER, failures)
+            summarize_workload(capture, output, failures, profile=True)
 
             self.assertEqual(failures, ['profile-validation'])
             self.assertTrue((output / 'avatar-1500-validation-error.txt').is_file())
             self.assertFalse((output / 'avatar-1500.summary.json').exists())
+
+
+class RunnerTests(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        stack.enter_context(patch.object(runner, 'interruptible', contextlib.nullcontext))
+        self.owner = stack.enter_context(patch.object(runner, 'ProcessTree')).return_value.__enter__.return_value
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.output = self.root / 'results'
+        for name in (*runner.MICRO_BINARIES, 'server', 'client'):
+            (self.root / name).write_text(name)
+        self.args = ['--binaries', str(self.root), '--client', str(self.root / 'client'),
+                     '--output', str(self.output)]
+
+    def load(self, name):
+        return json.loads((self.output / name).read_text(encoding='utf-8'))
+
+    def test_micro_uses_twelve_commands_and_records_timeout_after_cleanup(self):
+        child = Mock(returncode=0)
+        child.wait.side_effect = [subprocess.TimeoutExpired('perf', 600)] + [0] * 11
+        self.owner.start.return_value = child
+        self.assertEqual(runner.main(['micro', *self.args]), 1)
+        self.assertEqual(self.owner.start.call_count, 12)
+        self.owner.stop.assert_called_once_with(child, timeout=30)
+        self.assertEqual(self.load('suite-status.json')['failed_commands'], ['registry-1-1'])
+        self.assertTrue(self.load('registry-1-1.status.json')['timed_out'])
+        self.assertEqual(self.load('registry-1-1.command.json')[:2], ['perf', 'stat'])
+        self.assertEqual(set(self.load('manifest.json')['binaries']), set(runner.MICRO_BINARIES))
+
+    def test_live_and_stress_require_matched_voice_options(self):
+        (self.root / 'a.opus').write_bytes(b'fixture')
+        args = [*self.args, '--audio', str(self.root)]
+        for suite, count in [('live', 4), ('stress', 1)]:
+            self.output = self.root / suite
+            args[args.index('--output') + 1] = str(self.output)
+            with patch.object(runner.Suite, 'run') as run, patch.object(runner, 'summarize_workload', return_value=True):
+                self.assertEqual(runner.main([suite, *args]), 0)
+            commands = {call.args[0]: call.args[1] for call in run.call_args_list}
+            workload = [cmd for name, cmd in commands.items() if not name.endswith('-voice-validation')]
+            self.assertEqual(len(workload), count)
+            for name, command in commands.items():
+                self.assertEqual(command[0], sys.executable)
+                if name.startswith('voice-') and not name.endswith('-voice-validation'):
+                    self.assertIn('--no-client-shared-receive', command)
+                    self.assertIn('--client-voice-all-clients', command)
+                    self.assertIn(name + '-voice-validation', commands)
+            self.assertIn('a.opus', self.load('manifest.json')['audio_sha256'])
+
+    def test_profile_detects_early_workload_exit_without_starting_perf(self):
+        self.owner.start.return_value.poll.return_value = 2
+        self.assertEqual(runner.main(['profile', *self.args]), 1)
+        self.assertEqual(self.owner.start.call_count, 1)
+        self.owner.stop.assert_called_once()
+        failures = self.load('suite-status.json')['failed_commands']
+        self.assertIn('profile-workload', failures)
+        self.assertIn('profile-missing-workload', failures)
+        self.assertIn('did not start measurement', (self.output / 'profile-error.txt').read_text())
+
+    def test_bad_inputs_and_existing_outputs_are_untouched(self):
+        with self.assertRaises(SystemExit):
+            runner.main(['stress', *self.args])
+        self.assertFalse(self.output.exists())
+        self.output.mkdir()
+        with self.assertRaises(SystemExit):
+            runner.main(['live', *self.args])
+        self.assertEqual(list(self.output.iterdir()), [])
+        self.owner.start.assert_not_called()
 
 
 if __name__ == '__main__':

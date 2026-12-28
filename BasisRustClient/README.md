@@ -122,6 +122,30 @@ controlled early stop when that limit is reached, and starts measurement early
 if warmup reaches half the limit. Override this with
 `--max-server-working-set-mib` in the lower-level runner; `0` disables the limit.
 
+## Avatar observation and sender diagnostics
+
+Use `--observe-avatar-csv avatar.csv` to collect the elected observer's report.
+With `BASIS_AVATAR_DIAGNOSTIC_OBSERVER_FILE` set to a path such as
+`capture/observer.id`, the client creates the parent directory and atomically
+publishes the elected peer ID. During warmup it follows ownership changes.
+Once the `--observe-avatar-start-file` marker appears, it retains the first
+available ID for that capture. If no observer has been elected by then, it
+continues waiting during the observation window. ID publication works with
+`BASIS_AVATAR_DIAGNOSTICS=false`.
+
+Set `BASIS_AVATAR_DIAGNOSTICS=true` and supply both the observer CSV path and
+start marker to collect `avatar.sender.csv` and `avatar.sender.socket-ports.csv`.
+The final sender column, `nominal_interval_ms`, records each logical client's
+configured movement interval before jitter. Unity-policy sends still follow
+the frame gate and server metadata. `--mixed-avatar-cadence` requires the
+per-client scheduler and conflicts with `--sync-batching` and
+`--unity-avatar-policy`.
+
+On Linux, `BASIS_CLIENT_LOAD_SINK_FILTER=false` disables kernel filtering
+while still permitting shared receive. Set `BASIS_CLIENT_SHARED_RECEIVE=false`
+to keep dedicated receive tasks. The first client and all avatar observer
+candidates always use dedicated receive tasks.
+
 ## Building
 
 ```powershell
@@ -140,7 +164,7 @@ probes to reduce packet-processing cost. See the
 
 The client workspace contains:
 
-- `basis-rust-client` — CLI parsing, interactive console input, runtime setup, and Windows allocator.
+- `basis-rust-client` — CLI entry point, interactive console input, runtime setup, and Windows allocator.
 - `basis-client-core` — Configuration, connections, reliability, platform receivers, avatar simulation and observation, voice, population management, and command dispatch in focused modules.
 
 The core uses the server's `basis-protocol` for message serialization, network
@@ -151,8 +175,12 @@ in the core because the server transport's connection API accepts server peers.
 
 Other Rust callers can construct `basis_client_core::ClientOptions` with
 `Default` and call `basis_client_core::run` on their Tokio runtime, supplying a
-callback that starts a command channel. The console binary and build output
-paths are unchanged.
+callback that starts a command channel. `ClientOptions::validate()` checks
+runtime constraints before any configuration file or socket is opened.
+The optional `clap` feature on `basis-client-core` implements `clap::Parser`
+on `ClientOptions` and is enabled by the binary. Embedded callers can use
+`EnvSettings::from_env()`, `settings.tokio_workers()` and `settings.run(...)`
+to share a single environment snapshot across runtime setup and client startup.
 
 Validate all client packages with:
 

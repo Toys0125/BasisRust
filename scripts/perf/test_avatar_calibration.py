@@ -1,5 +1,4 @@
 import argparse
-import importlib.util
 import io
 import math
 import pathlib
@@ -8,10 +7,7 @@ from contextlib import redirect_stderr
 from unittest.mock import patch
 
 
-SCRIPT = pathlib.Path(__file__).with_name("tune-avatar-settings.py")
-SPEC = importlib.util.spec_from_file_location("tune_avatar_calibration", SCRIPT)
-CLI = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(CLI)
+from harness import settings as CLI
 
 
 class ClientSelectionTests(unittest.TestCase):

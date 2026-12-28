@@ -6,7 +6,8 @@ const STEP: Duration = Duration::from_millis(100);
 const RETRY: Duration = Duration::from_secs(30);
 const TRIAL_PASSES: u32 = 24;
 const GROWTH_CPU_LIMIT: f64 = 0.70;
-const WORKERS_PER_SOCKET: usize = 8;
+/// Automatic send worker ceiling for a single UDP socket.
+pub const WORKERS_PER_SOCKET: usize = 8;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SendWorkerStats {

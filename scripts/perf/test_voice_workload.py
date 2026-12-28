@@ -1,28 +1,24 @@
 """Regression checks for the receive population used by the voice suite."""
-import importlib.util
 import pathlib
+import sys
 import unittest
 
-SPEC = importlib.util.spec_from_file_location(
-    "voice_workload", pathlib.Path(__file__).with_name("run-windows-voice-workload.py"))
-RUNNER = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(RUNNER)
-AVATAR_SPEC = importlib.util.spec_from_file_location(
-    "avatar_workload", pathlib.Path(__file__).with_name("run-windows-avatar-workload.py"))
-AVATAR = importlib.util.module_from_spec(AVATAR_SPEC)
-AVATAR_SPEC.loader.exec_module(AVATAR)
+from harness import voice as RUNNER
+from harness import client as AVATAR
 
 
 class ReceivePopulationTests(unittest.TestCase):
     def command(self, platform, speakers):
         return RUNNER.workload_command(
-            "rtk", pathlib.Path("binaries"), pathlib.Path("capture"), pathlib.Path("audio"),
+            pathlib.Path("binaries"), pathlib.Path("capture"), pathlib.Path("audio"),
             "measurement", 1000, speakers, 45, 120, platform)
 
     def test_linux_suite_disables_both_voice_dropping_receive_paths(self):
         for speakers in (0, 10, 100):
             with self.subTest(speakers=speakers):
                 command = self.command("posix", speakers)
+                self.assertEqual(command[0], sys.executable)
+                self.assertEqual(command[command.index("--voice-speaker-percent") + 1], str(speakers))
                 self.assertIn("--client-voice-all-clients", command)
                 self.assertIn("--no-client-shared-receive", command)
                 self.assertEqual(command[command.index("--client") + 1], str(pathlib.Path("binaries") / "client"))
@@ -31,6 +27,8 @@ class ReceivePopulationTests(unittest.TestCase):
         for speakers in (0, 10, 100):
             with self.subTest(speakers=speakers):
                 command = self.command("nt", speakers)
+                self.assertEqual(command[0], sys.executable)
+                self.assertEqual(command[command.index("--voice-speaker-percent") + 1], str(speakers))
                 self.assertIn("--client-voice-all-clients", command)
                 self.assertNotIn("--no-client-shared-receive", command)
                 self.assertEqual(command[command.index("--client") + 1], str(pathlib.Path("binaries") / "client.exe"))

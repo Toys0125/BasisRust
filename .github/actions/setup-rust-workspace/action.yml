@@ -1,0 +1,27 @@
+name: Set up Rust workspace
+description: Install the PR minimum Rust version and optionally cache the two workspaces.
+
+inputs:
+  components:
+    description: Additional rustup components to install
+    default: ''
+  cache:
+    description: Cache Cargo and workspace build artifacts
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        toolchain: '1.95.0'
+        components: ${{ inputs.components }}
+
+    - name: Cache Rust build artifacts
+      if: inputs.cache == 'true'
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      with:
+        workspaces: |
+          BasisRustClient -> target
+          BasisRustServer -> target

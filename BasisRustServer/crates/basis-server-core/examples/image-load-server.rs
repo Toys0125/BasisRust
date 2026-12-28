@@ -1,6 +1,6 @@
 //! Server core used by the image benchmark, with read-only one-second telemetry.
 use anyhow::{Context, Result};
-use basis_protocol::config::ServerConfig;
+use basis_server_config::ServerConfig;
 use basis_server_core::ServerState;
 use serde_json::json;
 use std::{io::Write, path::PathBuf, time::Instant};
