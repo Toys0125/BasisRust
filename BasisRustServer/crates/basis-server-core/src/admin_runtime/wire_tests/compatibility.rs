@@ -361,19 +361,12 @@ async fn late_joiner_recovers_image_over_direct_scene_without_publisher_resend()
     let _ = shutdown.send(());
 }
 
-#[tokio::test]
-async fn handover_reoffers_complete_images_and_restamps_replay_to_oldest_survivor() {
-    let (state, shutdown, _) = test_server(false).await;
-    let mut owner = Client::connect(&state, "publisher").await;
-    let owner_id = peer_by_uuid(&state, "publisher").unwrap();
-    let index = state
-        .net_ids
-        .find(image_cache::IMAGE_MANAGER_IDENTIFIER)
-        .unwrap();
-    let mut first = Client::connect(&state, "first").await;
-    let first_id = peer_by_uuid(&state, "first").unwrap();
-    let mut second = Client::connect(&state, "second").await;
-    let second_id = peer_by_uuid(&state, "second").unwrap();
+async fn publish_persistent_image(
+    owner: &mut Client,
+    index: u16,
+    owner_id: PeerId,
+    target: PeerId,
+) -> (Vec<u8>, Vec<u8>) {
     let mut choice = vec![12];
     choice.extend([0; 16]);
     choice.push(1);
@@ -389,12 +382,29 @@ async fn handover_reoffers_complete_images_and_restamps_replay_to_oldest_survivo
         owner
             .send(
                 channels::DIRECT_SCENE_SERVER,
-                &scene(index, &[second_id], payload),
+                &scene(index, &[target], payload),
                 true,
             )
             .await;
     }
-    receive_image(&mut owner, index, owner_id, 8).await;
+    receive_image(owner, index, owner_id, 8).await;
+    (spawn, chunk)
+}
+
+#[tokio::test]
+async fn handover_reoffers_complete_images_and_restamps_replay_to_oldest_survivor() {
+    let (state, shutdown, _) = test_server(false).await;
+    let mut owner = Client::connect(&state, "publisher").await;
+    let owner_id = peer_by_uuid(&state, "publisher").unwrap();
+    let index = state
+        .net_ids
+        .find(image_cache::IMAGE_MANAGER_IDENTIFIER)
+        .unwrap();
+    let mut first = Client::connect(&state, "first").await;
+    let first_id = peer_by_uuid(&state, "first").unwrap();
+    let mut second = Client::connect(&state, "second").await;
+    let second_id = peer_by_uuid(&state, "second").unwrap();
+    let (spawn, chunk) = publish_persistent_image(&mut owner, index, owner_id, second_id).await;
     // The oldest survivor missed the targeted upload and has only an offer.
     let mut offer = spawn.clone();
     offer[0] = 9;
@@ -504,42 +514,99 @@ async fn moderation_removes_images_even_when_server_persistence_is_enabled() {
     }
 }
 
-#[tokio::test]
-async fn full_handover_queue_retires_only_the_blocked_session_before_leave() {
-    let (state, shutdown, _) = test_server(false).await;
-    let _blocked = Client::connect(&state, "blocked").await;
-    let mut live = Client::connect(&state, "live").await;
-    let (_, blocked) = session_for_uuid(&state, "blocked");
-    let (live_id, active) = session_for_uuid(&state, "live");
-    let index = state
-        .net_ids
-        .find(image_cache::IMAGE_MANAGER_IDENTIFIER)
-        .unwrap();
-    let recipients = [
-        blocked.try_read_lease().unwrap(),
-        active.try_read_lease().unwrap(),
-    ];
-    // Keep this receiver silent so its reliable window and backlog fill.
+async fn fill_handover_queue(state: &ServerState, blocked: &PeerSession) {
+    let channel = channels::DIRECT_SCENE_SERVER;
+    let enqueue = || {
+        state
+            .transport
+            .queue_reliable_ordered_session(blocked, channel, &[0; 9])
+    };
+    // Wait for the dispatcher to fill the silent client's send window first.
+    // Otherwise its next pass could free slots in an apparently full backlog.
+    for _ in 0..basis_transport::DEFAULT_WINDOW_SIZE {
+        assert!(enqueue());
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !state
+            .transport
+            .unacknowledged_through(blocked, u64::MAX)
+            .contains(&(
+                channel,
+                DeliveryMethod::ReliableOrdered,
+                basis_transport::DEFAULT_WINDOW_SIZE,
+            ))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     let mut admitted = 0;
-    while state.transport.queue_reliable_ordered_session(
-        &blocked,
-        channels::DIRECT_SCENE_SERVER,
-        &[0; 9],
-    ) {
+    while enqueue() {
         admitted += 1;
         assert!(admitted < 16384, "the reliable queue must be bounded");
     }
     assert!(admitted > 0);
+}
 
-    // Exercise the production timeout path without waiting out the grace period.
-    image_handover::announce(&state, &recipients, 42, Some(live_id), Instant::now()).await;
-    assert!(!state.transport.is_current_session(&blocked));
-    assert!(state.transport.is_current_session(&active));
-    drop(recipients);
-    let mut notice = vec![11];
-    notice.extend(42u16.to_le_bytes());
-    notice.extend(live_id.to_le_bytes());
-    assert_eq!(receive_image(&mut live, index, live_id, 11).await, notice);
-    state.shutdown().await.unwrap();
-    let _ = shutdown.send(());
+#[tokio::test]
+async fn full_handover_queue_retires_only_the_blocked_session_before_leave() {
+    for blocked_first in [true, false] {
+        let (state, shutdown, _) = test_server(false).await;
+        assert!(!state.config.read().keep_shared_media_on_leave);
+        let mut owner = Client::connect(&state, "publisher").await;
+        let owner_id = peer_by_uuid(&state, "publisher").unwrap();
+        let first = Client::connect(&state, "first").await;
+        let second = Client::connect(&state, "second").await;
+        let (mut live, blocked_client) = if blocked_first {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        let mut observer = Client::connect(&state, "observer").await;
+        let (_, blocked) = session_for_uuid(&state, &blocked_client.uuid);
+        let (live_id, active) = session_for_uuid(&state, &live.uuid);
+        let observer_id = peer_by_uuid(&state, "observer").unwrap();
+        let index = state
+            .net_ids
+            .find(image_cache::IMAGE_MANAGER_IDENTIFIER)
+            .unwrap();
+        let (spawn, chunk) = publish_persistent_image(&mut owner, index, owner_id, owner_id).await;
+        let offer = receive_image(&mut live, index, live_id, 9).await;
+        receive_image(&mut observer, index, observer_id, 9).await;
+        fill_handover_queue(&state, &blocked).await;
+
+        // Begin the departure first, then join while the queue is still full.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let ((), mut late) = tokio::join!(biased;
+            image_handover::on_departure(&state, owner_id, deadline),
+            Client::connect(&state, "late"),
+        );
+        wait_for_disconnect_cleanups(&state).await;
+        assert!(!state.transport.is_current_session(&blocked));
+        assert!(state.transport.is_current_session(&active));
+        let mut notice = vec![11];
+        notice.extend(owner_id.to_le_bytes());
+        notice.extend(live_id.to_le_bytes());
+        assert_eq!(receive_image(&mut live, index, live_id, 11).await, notice);
+        assert_eq!(
+            receive_image(&mut observer, index, observer_id, 11).await,
+            notice
+        );
+        assert_eq!(receive_image(&mut live, index, live_id, 9).await, offer);
+        let late_id = peer_by_uuid(&state, "late").unwrap();
+        assert_eq!(receive_image(&mut late, index, late_id, 9).await, offer);
+        let mut request = vec![10];
+        request.extend_from_slice(&spawn[1..17]);
+        live.send(
+            channels::DIRECT_SCENE_SERVER,
+            &scene(index, &[live_id], &request),
+            true,
+        )
+        .await;
+        assert_eq!(receive_image(&mut live, index, live_id, 1).await, spawn);
+        assert_eq!(receive_image(&mut live, index, live_id, 2).await, chunk);
+        state.shutdown().await.unwrap();
+        let _ = shutdown.send(());
+    }
 }

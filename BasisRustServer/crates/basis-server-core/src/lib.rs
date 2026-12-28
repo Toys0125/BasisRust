@@ -1344,22 +1344,33 @@ fn image_animation_allowed(state: &ServerState, peer: PeerId) -> bool {
         )
 }
 
+#[derive(PartialEq, Eq)]
+enum ImageSend {
+    Queued,
+    Full,
+    Discarded,
+}
+
 fn send_image_payload(
     state: &ServerState,
     session: &PeerSession,
-    pending: image_governor::PendingPayload,
-) -> Option<image_governor::PendingPayload> {
-    let message_index = state.net_ids.find(image_cache::IMAGE_MANAGER_IDENTIFIER)?;
+    pending: &image_governor::PendingPayload,
+) -> ImageSend {
+    let Some(message_index) = state.net_ids.find(image_cache::IMAGE_MANAGER_IDENTIFIER) else {
+        return ImageSend::Discarded;
+    };
     // An owner may leave while another peer's replay is queued. Clients already
     // removed that owner's cards; do not recreate them after the disconnect.
     if !state.authenticated_peers.contains_key(&pending.owner) {
-        return None;
+        return ImageSend::Discarded;
     }
     // Removal cancels the original image's payload handles before relaying its
     // despawn or recycling its owner ID. Hold the read guard through transport
     // admission so a previously drained pump batch cannot resurrect that image.
     let guard = pending.payload.read();
-    let payload = guard.as_ref()?;
+    let Some(payload) = guard.as_ref() else {
+        return ImageSend::Discarded;
+    };
     let message = ServerSceneDataMessage {
         player_id: pending.owner,
         scene_data_message: RemoteSceneDataMessage {
@@ -1370,7 +1381,7 @@ fn send_image_payload(
     let mut writer = NetWriter::new();
     if let Err(err) = message.serialize(&mut writer) {
         warn!("failed to serialize image cache replay: {err}");
-        return None;
+        return ImageSend::Discarded;
     }
     // Unity registers the image manager only in its direct scene handler table.
     if state.transport.queue_reliable_ordered_session(
@@ -1382,12 +1393,11 @@ fn send_image_payload(
             .statistics
             .outbound_packets
             .fetch_add(1, Ordering::Relaxed);
-        None
+        ImageSend::Queued
     } else if state.transport.is_current_session(session) {
-        drop(guard);
-        Some(pending)
+        ImageSend::Full
     } else {
-        None
+        ImageSend::Discarded
     }
 }
 
@@ -1399,8 +1409,8 @@ fn send_image_payloads(
     let mut pending = payloads.into_iter();
     let mut rejected = Vec::new();
     while let Some(payload) = pending.next() {
-        if let Some(retry) = send_image_payload(state, session, payload) {
-            rejected.push(retry);
+        if send_image_payload(state, session, &payload) == ImageSend::Full {
+            rejected.push(payload);
             rejected.extend(pending);
             break;
         }
@@ -3144,7 +3154,12 @@ async fn handle_disconnect(state: &ServerState, session: &PeerSession, reason: D
     state.uplink_delta_states.remove(&peer);
     state.scene_egress.remove(&peer);
     state.image_governor.remove_peer(peer, session);
-    image_handover::on_departure(state, peer).await;
+    image_handover::on_departure(
+        state,
+        peer,
+        Instant::now() + departures::LEAVE_BARRIER_TIMEOUT,
+    )
+    .await;
     state.jiggle_buckets.lock().remove(&peer);
     if !departed_uuid.is_empty() {
         state.error_report_hashes.remove(&departed_uuid);

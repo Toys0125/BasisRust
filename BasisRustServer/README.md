@@ -228,12 +228,17 @@ against transport admission so a queued replay cannot resurrect a removed card.
 
 On departure, the server clears the peer's budget and queued downloads. By
 default it removes their images. Set `KeepSharedMediaOnLeave` to `true` in XML
-or the environment to hand complete cached images to the longest-connected
-remaining player on a normal departure. Clients that support media persistence can also opt
-in for their own shares with a self-addressed preference (opcode 12). This works
-even when the server-wide setting is false. Peers receive the handover or removal
-notice (opcode 11) even with caching disabled. Kicks, bans and departures without
-a successor always remove the images. Incomplete uploads never transfer.
+or the environment to keep complete cached images on a normal departure.
+Clients can also opt in for their own shares with a self-addressed preference
+(opcode 12) even when the server-wide setting is false.
+
+The server tries the longest-connected remaining player first. If their queue
+stays full through the departure grace period, the server disconnects them and
+tries the next player in join order. Other peers learn the new owner's ID only
+after that player's queue accepts the handover notice. Peers receive the
+handover or removal notice (opcode 11) even with caching disabled. Kicks, bans
+and departures without a successor always remove the images. Incomplete uploads
+never transfer.
 Server shutdown resets all image state. `ServerState::image_egress_dropped()`
 exposes refused message and fan-out byte counts, and `image_cache_stats()`
 exposes cache occupancy. See the [Unity interoperability notes](../scripts/unity-interop/README.md)

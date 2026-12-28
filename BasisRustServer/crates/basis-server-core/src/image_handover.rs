@@ -22,7 +22,7 @@ fn remaining_players(state: &ServerState, leaver: PeerId) -> Vec<PeerSessionRead
     peers.into_iter().map(|(_, lease)| lease).collect()
 }
 
-pub(super) async fn on_departure(state: &ServerState, leaver: PeerId) {
+pub(super) async fn on_departure(state: &ServerState, leaver: PeerId, deadline: Instant) {
     // Hold the recipients' incarnations through publication. Concurrent departures
     // cannot hand the same cards on again before this notice is queued.
     let recipients =
@@ -31,31 +31,51 @@ pub(super) async fn on_departure(state: &ServerState, leaver: PeerId) {
         } else {
             Vec::new()
         };
-    let oldest = recipients
-        .iter()
-        .map(|lease| lease.session().peer_id())
-        .find(|id| *id != u16::MAX);
     let keep = state.config.read().keep_shared_media_on_leave;
-    let (successor, handed) = state.image_cache.lock().remove_player(leaver, oldest, keep);
+    let pending = state.image_cache.lock().remove_player(leaver, keep);
+    let mut successor = None;
+    if let Some(ids) = &pending {
+        // Only the candidate may see its proposed ID. Give the oldest session
+        // the usual grace period, then try the others against the same deadline.
+        for lease in &recipients {
+            let session = lease.session();
+            let id = session.peer_id();
+            if id == u16::MAX || !state.transport.is_current_session(session) {
+                continue;
+            }
+            announce(state, vec![session], leaver, Some(id), deadline).await;
+            if state.shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            if state.transport.is_current_session(session) {
+                successor = Some(id);
+                break;
+            }
+        }
+        state
+            .image_cache
+            .lock()
+            .finish_handover(leaver, successor, ids);
+    }
+
     if recipients.is_empty() {
         return;
     }
-
-    announce(
-        state,
-        &recipients,
-        leaver,
-        successor,
-        Instant::now() + departures::LEAVE_BARRIER_TIMEOUT,
-    )
-    .await;
-    let Some(successor) = successor else { return };
+    let others = recipients
+        .iter()
+        .map(PeerSessionReadLease::session)
+        .filter(|session| Some(session.peer_id()) != successor)
+        .collect();
+    announce(state, others, leaver, successor, deadline).await;
+    let (Some(successor), Some(handed)) = (successor, pending) else {
+        return;
+    };
     if handed.is_empty() || !state.config.read().image_cache_enabled {
         return;
     }
-    // Build offers one recipient at a time to avoid holding a room-sized
-    // cross-product of image headers in memory.
-    for lease in &recipients {
+    // A join during selection could not get these cards from its initial
+    // history. Refresh the roster and build offers one recipient at a time.
+    for lease in remaining_players(state, leaver) {
         let session = lease.session();
         if !state.transport.is_current_session(session) {
             continue;
@@ -68,9 +88,9 @@ pub(super) async fn on_departure(state: &ServerState, leaver: PeerId) {
     }
 }
 
-pub(super) async fn announce(
+async fn announce(
     state: &ServerState,
-    recipients: &[PeerSessionReadLease],
+    mut pending: Vec<&PeerSession>,
     leaver: PeerId,
     successor: Option<PeerId>,
     mut deadline: Instant,
@@ -83,14 +103,14 @@ pub(super) async fn announce(
 
     // Queue the small ownership notice before the departure fence, independently
     // of download credit. Never leave a reference to a recycled ID in a paced job.
-    let mut pending: Vec<_> = recipients.iter().map(|lease| lease.session()).collect();
-    loop {
+    while !pending.is_empty() && !state.shutdown.load(Ordering::Relaxed) {
         pending.retain(|session| {
             let notice = image_governor::PendingPayload {
                 owner: session.peer_id(),
                 payload: payload.clone(),
             };
-            send_image_payload(state, session, notice).is_some()
+            send_image_payload(state, session, &notice) != ImageSend::Queued
+                && state.transport.is_current_session(session)
         });
         if pending.is_empty() || state.shutdown.load(Ordering::Relaxed) {
             break;
