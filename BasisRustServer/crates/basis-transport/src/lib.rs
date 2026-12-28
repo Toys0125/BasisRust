@@ -34,6 +34,7 @@ pub use event::{
     ConnectionRequest, DisconnectReason, LifecycleEventReceivers, PeerId, PeerSnapshot,
     RealtimeHandler, Result, ServerEvent, TransportError,
 };
+pub use fragment::MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES;
 pub use handle::TransportHandle;
 pub use peer::PeerSession;
 pub use reorder_budget::ReorderBudgetSnapshot;

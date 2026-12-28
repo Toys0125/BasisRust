@@ -11,7 +11,8 @@ use std::{collections::HashMap, sync::Arc};
 
 pub(crate) const MAX_INCOMING_FRAGMENT_ASSEMBLIES: usize = 4;
 pub(crate) const MAX_INCOMING_FRAGMENT_BYTES_PER_PEER: usize = 128 * 1024;
-pub(crate) const MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES: usize =
+/// Maximum reassembled payload supported by the reliable transport.
+pub const MAX_RELIABLE_FRAGMENTED_MESSAGE_BYTES: usize =
     MAX_RELIABLE_FRAGMENT_PARTS * RELIABLE_FRAGMENT_PAYLOAD_SIZE;
 const MAX_FRAGMENT_PAYLOAD: usize =
     LITENETLIB_MTU_STEPS[LITENETLIB_MTU_STEPS.len() - 1] - LITENETLIB_FRAGMENTED_HEADER_SIZE;

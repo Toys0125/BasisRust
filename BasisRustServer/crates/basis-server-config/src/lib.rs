@@ -248,6 +248,7 @@ define_server_config! {
     strip_additional_data_at_low_quality: bool = true => "StripAdditionalDataAtLowQuality", Live;
     enable_uplink_avatar_delta: bool = true => "EnableUplinkAvatarDelta", Live;
     image_cache_enabled: bool = true => "ImageCacheEnabled", Live;
+    keep_shared_media_on_leave: bool = false => "KeepSharedMediaOnLeave", Live;
     image_cache_max_megabytes: i32 = 512 => "ImageCacheMaxMegabytes", Live;
     image_cache_minimum_per_owner_megabytes: i32 = 32 => "ImageCacheMinimumPerOwnerMegabytes", Live;
     image_share_egress_megabits_per_second: i32 = 200 => "ImageShareEgressMegabitsPerSecond", Live;

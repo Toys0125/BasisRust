@@ -62,6 +62,8 @@ pub(super) async fn sanction(
                 })
                 .await?;
             }
+            // The target lease covers media removal and transport retirement.
+            state.image_cache.lock().mark_removed(target);
             request_disconnect(state, &target_session, &reason).await?;
             drop(target_lease);
             send_admin_text(

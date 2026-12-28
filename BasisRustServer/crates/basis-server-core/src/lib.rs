@@ -9,6 +9,7 @@ mod event_diagnostics;
 mod gpu_distance;
 mod health;
 mod image_share;
+mod message_registry;
 use image_share::is_image_scene_upload;
 #[cfg(test)]
 mod image_tests;
@@ -34,6 +35,7 @@ mod week_sim;
 mod wire_tests;
 
 pub use avatar_sync::BsrProfilerSnapshot;
+pub use message_registry::ServerMessageRegistry;
 #[cfg(any(feature = "benchmark-validation", test))]
 pub use scene_relay::SceneRelaySnapshot;
 pub use statistics::{Statistics, StatisticsSnapshot};
@@ -54,9 +56,9 @@ use basis_protocol::{
     io::{NetReader, NetWriter},
     login::{connection_payload_hash, derive_uplink_key, did_login_transcript},
     messages::{
-        core_message_supply, decompress_permission_extras, AvatarDataMessage, BasisDeserialize,
-        BasisMessageSubscribe, BasisSerialize, BytesMessage, CameraCountdownMessage,
-        CameraShutterSoundMessage, ChatMessage, ClientBodyFitMessage, ClientCameraCountdownMessage,
+        decompress_permission_extras, AvatarDataMessage, BasisDeserialize, BasisMessageSubscribe,
+        BasisSerialize, BytesMessage, CameraCountdownMessage, CameraShutterSoundMessage,
+        ChatMessage, ClientBodyFitMessage, ClientCameraCountdownMessage,
         ClientCameraPipPositionMessage, ClientCameraPipStateMessage, ClientMetaDataMessage,
         ContentShareCleanupMessage, ContentShareMessage, ContentShareType, LocalLoadResource,
         ModifyResource, NetIdMessage, OwnershipTransferMessage, PreloadReadyMessage, ReadyMessage,
@@ -159,6 +161,8 @@ pub struct ServerStateInner {
     config_path: PathBuf,
     pub transport: TransportHandle,
     pub authenticated_peers: Arc<DashMap<PeerId, ConnectedPeer>>,
+    messages: ServerMessageRegistry,
+    registry_supply: Bytes,
     join_broadcast: Mutex<JoinBroadcastState>,
     join_delivery: tokio::sync::Mutex<()>,
     pending_identity: Arc<DashMap<PeerId, PendingIdentity>>,
@@ -305,7 +309,27 @@ impl ServerState {
         config_path: &Path,
         registry: StorageBackendRegistry,
     ) -> Result<(Self, oneshot::Sender<()>)> {
-        let (mut state, events) = Self::prepare(config, base_dir, config_path, registry).await?;
+        Self::start_with_registries(
+            config,
+            base_dir,
+            config_path,
+            registry,
+            ServerMessageRegistry::default(),
+        )
+        .await
+    }
+
+    /// Bind application handlers and storage backends before accepting the first peer.
+    /// The message table stays fixed for the lifetime of this server.
+    pub async fn start_with_registries(
+        config: ServerConfig,
+        base_dir: &Path,
+        config_path: &Path,
+        registry: StorageBackendRegistry,
+        messages: ServerMessageRegistry,
+    ) -> Result<(Self, oneshot::Sender<()>)> {
+        let (mut state, events) =
+            Self::prepare(config, base_dir, config_path, registry, messages).await?;
         let transport = &state.transport;
         let lifecycle_events =
             transport.enable_lifecycle_event_queues(MAX_LIFECYCLE_EVENTS, MAX_LIFECYCLE_EVENTS)?;
@@ -391,8 +415,10 @@ impl ServerState {
         base_dir: &Path,
         config_path: &Path,
         registry: StorageBackendRegistry,
+        messages: ServerMessageRegistry,
     ) -> Result<(ServerStateInner, mpsc::Receiver<ServerEvent>)> {
         config.validate_startup()?;
+        let registry_supply = messages.encode_supply()?;
         // RejoinOnly's captured population is session-only; a restart unlocks it.
         if config.basis_user_restriction_mode == BasisUserRestrictionMode::RejoinOnly {
             config.basis_user_restriction_mode = BasisUserRestrictionMode::Normal;
@@ -478,6 +504,8 @@ impl ServerState {
             config_path: config_path.to_path_buf(),
             transport,
             authenticated_peers: Arc::new(DashMap::new()),
+            messages,
+            registry_supply,
             join_broadcast: Mutex::new(JoinBroadcastState::default()),
             join_delivery: tokio::sync::Mutex::new(()),
             pending_identity: Arc::new(DashMap::new()),
@@ -536,6 +564,7 @@ impl ServerState {
             &base_dir,
             &base_dir.join("config.xml"),
             StorageBackendRegistry::default(),
+            ServerMessageRegistry::default(),
         )
         .await
         .unwrap();

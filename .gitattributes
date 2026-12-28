@@ -8,3 +8,4 @@
 BasisRustServer/docker-entrypoint.sh text eol=lf
 BasisRustServer/Dockerfile        text eol=lf
 .github/workflows/*.yml           text eol=lf
+scripts/unity-interop/*.patch    text eol=lf

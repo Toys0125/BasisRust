@@ -16,6 +16,8 @@ pub(super) enum Opcode {
     CacheState = 8,
     CacheOffer = 9,
     CacheRequest = 10,
+    Handover = 11,
+    Persistence = 12,
 }
 
 impl Opcode {
@@ -30,6 +32,8 @@ impl Opcode {
             8 => Self::CacheState,
             9 => Self::CacheOffer,
             10 => Self::CacheRequest,
+            11 => Self::Handover,
+            12 => Self::Persistence,
             _ => return None,
         })
     }
@@ -143,7 +147,7 @@ mod tests {
         assert_eq!(Opcode::read(&[]), None);
         for byte in 0..=u8::MAX {
             let opcode = Opcode::read(&[byte]);
-            assert_eq!(opcode.is_some(), matches!(byte, 1..=4 | 6..=10));
+            assert_eq!(opcode.is_some(), matches!(byte, 1..=4 | 6..=12));
             if let Some(opcode) = opcode {
                 assert_eq!(opcode as u8, byte);
                 assert_eq!(opcode.is_animation(), matches!(byte, 6 | 7));

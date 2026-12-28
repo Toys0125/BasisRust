@@ -662,21 +662,7 @@ impl BasisClient {
         payload: &[u8],
         observation_time: &mut Option<std::time::Instant>,
     ) {
-        let mut image_scene = false;
-        if matches!(channel, channels::SCENE | channels::DIRECT_SCENE_SERVER) {
-            let image_network_id = self.hooks.image_network_id.load(Ordering::Acquire);
-            if let (Some(session), true) =
-                (&self.hooks.image_benchmark, image_network_id != u16::MAX)
-            {
-                image_scene = payload.get(2..4) == Some(image_network_id.to_le_bytes().as_slice());
-                session.observe(self.index, image_network_id, payload);
-            }
-        }
-        if channel == channels::SCENE && !image_scene {
-            if let Some(session) = &self.hooks.scene_session {
-                session.observe(payload);
-            }
-        }
+        self.observe_scene(channel, payload);
         let Some(session) = &self.hooks.avatar_observer else {
             return;
         };
@@ -770,11 +756,7 @@ impl BasisClient {
             channels::NET_ID_ASSIGNS => Some(NetIds),
             channels::DELTA_AVATAR => Some(Delta),
             channels::SCENE if self.hooks.scene_session.is_some() => Some(Scene),
-            channels::SCENE | channels::DIRECT_SCENE_SERVER
-                if self.hooks.image_benchmark.is_some() =>
-            {
-                Some(Scene)
-            }
+            channels::DIRECT_SCENE_SERVER if self.hooks.image_benchmark.is_some() => Some(Scene),
             channels::STORAGE => self.hooks.persistence_session.as_deref().map(Storage),
             ch if crate::voice_diagnostics::VoiceDiagnostics::handles_channel(ch) => {
                 self.hooks.voice_diagnostics.as_ref().map(Voice)
@@ -937,19 +919,24 @@ impl BasisClient {
         Ok(())
     }
 
+    // Match Unity's two independent handler tables. A cache offer delivered
+    // to the ordinary scene table must never advance the image benchmark.
     fn observe_scene(&self, channel: u8, payload: &[u8]) {
-        let mut image_scene = false;
-        if let Some(session) = &self.hooks.image_benchmark {
-            let network_id = self.hooks.image_network_id.load(Ordering::Acquire);
-            if network_id != u16::MAX {
-                image_scene = payload.get(2..4) == Some(network_id.to_le_bytes().as_slice());
-                session.observe(self.index, network_id, payload);
+        match channel {
+            channels::DIRECT_SCENE_SERVER => {
+                if let Some(session) = &self.hooks.image_benchmark {
+                    let network_id = self.hooks.image_network_id.load(Ordering::Acquire);
+                    if network_id != u16::MAX {
+                        session.observe(self.index, network_id, payload);
+                    }
+                }
             }
-        }
-        if channel == channels::SCENE && !image_scene {
-            if let Some(session) = &self.hooks.scene_session {
-                session.observe(payload);
+            channels::SCENE => {
+                if let Some(session) = &self.hooks.scene_session {
+                    session.observe(payload);
+                }
             }
+            _ => {}
         }
     }
 

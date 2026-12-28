@@ -158,10 +158,18 @@ pub(super) async fn handle_message(
                 }
             }
         }
-        channels::SERVER_BOUND => {
-            state
-                .broadcast(channel, delivery, &payload, Some(peer))
-                .await;
+        channels::SERVER_BOUND
+        | channels::PLUGIN_RELIABLE
+        | channels::PLUGIN_SEQUENCED
+        | channels::PLUGIN_UNRELIABLE => {
+            if let Some(session) = session {
+                if !state
+                    .messages
+                    .dispatch(session, channel, delivery, &payload)
+                {
+                    state.statistics.record_protocol_errors(1);
+                }
+            }
         }
         _ => {
             state.statistics.record_protocol_errors(1);

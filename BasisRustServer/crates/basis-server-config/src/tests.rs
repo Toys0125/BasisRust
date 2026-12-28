@@ -161,6 +161,23 @@ fn basisvr_restriction_modes_and_new_policy_fields_roundtrip() {
 }
 
 #[test]
+fn image_persistence_is_opt_in_and_roundtrips() {
+    let mut config: ServerConfig = quick_xml::de::from_str("<Configuration/>").unwrap();
+    assert!(!config.keep_shared_media_on_leave);
+    config
+        .process_environment_overrides_with(|name| {
+            (name == "KeepSharedMediaOnLeave")
+                .then(|| "true".to_owned())
+                .ok_or(env::VarError::NotPresent)
+        })
+        .unwrap();
+    let xml = quick_xml::se::to_string(&config).unwrap();
+    assert!(xml.contains("<KeepSharedMediaOnLeave>true</KeepSharedMediaOnLeave>"));
+    let restored: ServerConfig = quick_xml::de::from_str(&xml).unwrap();
+    assert!(restored.keep_shared_media_on_leave);
+}
+
+#[test]
 fn upload_budget_defaults_and_xml_environment_roundtrip() {
     assert_eq!(
         ServerConfig::default().max_upload_bytes_per_second_per_player,

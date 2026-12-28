@@ -4,6 +4,15 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
+// An empty recipient list requests broadcast. Explicit targets, including the
+// sender, are each charged and served once in first-seen order.
+fn unique_targets(recipients: &mut Vec<PeerId>) {
+    if recipients.len() > 1 {
+        let mut seen = HashSet::with_capacity(recipients.len());
+        recipients.retain(|id| seen.insert(*id));
+    }
+}
+
 pub(super) async fn relay_avatar_generic(
     state: &ServerState,
     peer: PeerId,
@@ -12,7 +21,8 @@ pub(super) async fn relay_avatar_generic(
     payload: &[u8],
 ) -> Result<()> {
     let mut reader = NetReader::new(payload);
-    let avatar = AvatarDataMessage::deserialize(&mut reader)?;
+    let mut avatar = AvatarDataMessage::deserialize(&mut reader)?;
+    unique_targets(&mut avatar.recipients);
     let message = ServerAvatarDataMessage {
         player_id: peer,
         avatar_data_message: RemoteAvatarDataMessage {
@@ -43,19 +53,24 @@ pub(super) async fn relay_scene_generic(
     payload: &[u8],
 ) -> Result<()> {
     let mut reader = NetReader::new(payload);
-    let scene = SceneDataMessage::deserialize(&mut reader)?;
+    let mut scene = SceneDataMessage::deserialize(&mut reader)?;
+    let is_image =
+        state.net_ids.find(image_share::IMAGE_MANAGER_IDENTIFIER) == Some(scene.message_index);
+    if is_image && image_share::consume_preference(state, peer, &scene) {
+        return Ok(());
+    }
+    unique_targets(&mut scene.recipients);
     let fan_out = if scene.recipients.is_empty() {
         state.authenticated_peers.len().saturating_sub(1)
     } else {
         scene.recipients.len()
     };
     let egress_bytes = scene.payload.len().saturating_mul(fan_out.max(1)) as u64;
-    let allowed =
-        if state.net_ids.find(image_share::IMAGE_MANAGER_IDENTIFIER) == Some(scene.message_index) {
-            image_share::admit_relay(state, peer, &scene, egress_bytes)
-        } else {
-            state.scene_egress_allowed(peer, egress_bytes)
-        };
+    let allowed = if is_image {
+        image_share::admit_relay(state, peer, &scene, egress_bytes)
+    } else {
+        state.scene_egress_allowed(peer, egress_bytes)
+    };
     if !allowed {
         return Ok(());
     }
@@ -103,8 +118,7 @@ async fn send_to_recipients_or_broadcast(
         return Ok(());
     }
     for recipient in recipients {
-        if *recipient == peer
-            || !state.authenticated_peers.contains_key(recipient)
+        if !state.authenticated_peers.contains_key(recipient)
             || !should_relay(channel, || state.p2p_broker.is_offloaded(peer, *recipient))
         {
             continue;

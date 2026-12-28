@@ -678,6 +678,13 @@ pub(crate) async fn request_disconnect(
     if !state.transport.disconnect_session(session, reason).await? {
         return Ok(());
     }
+    defer_disconnect_cleanup(state, session);
+    Ok(())
+}
+
+// A handover can retire a second connection while holding its read lease.
+// Only the independent cleanup task may wait for that lease to drain.
+fn defer_disconnect_cleanup(state: &ServerState, session: &PeerSession) {
     let cleanup_state = state.clone();
     let session = session.clone();
     let task = tokio::spawn(async move {
@@ -687,7 +694,6 @@ pub(crate) async fn request_disconnect(
     let mut tasks = state.disconnect_tasks.lock();
     tasks.retain(|task| !task.is_finished());
     tasks.push(task);
-    Ok(())
 }
 
 pub(super) async fn verify_identity(
@@ -824,16 +830,13 @@ async fn finalize_accept(
         )
         .await?;
 
-    let mut registry_writer = NetWriter::new();
-    registry_writer.put_u8(channels::REGISTRY_SUB_SUPPLY);
-    core_message_supply().serialize(&mut registry_writer)?;
     state
         .transport
         .send(
             peer_id,
             channels::REGISTRY_CONTROL,
             DeliveryMethod::ReliableOrdered,
-            registry_writer.as_slice(),
+            &state.registry_supply,
         )
         .await?;
 
@@ -1059,6 +1062,29 @@ async fn replay_late_join_state(state: &ServerState, peer_id: PeerId) {
     image_share::offer_peer(state, peer_id);
 }
 
+pub(super) fn remaining_image_recipients(
+    state: &ServerState,
+    leaver: PeerId,
+) -> Vec<basis_transport::PeerSessionReadLease> {
+    let mut peers: Vec<_> = state
+        .join_broadcast
+        .lock()
+        .peers
+        .values()
+        .filter(|p| p.peer.id != leaver)
+        .filter_map(|p| {
+            let session = p.peer.session.as_ref()?;
+            let lease = session.try_read_lease()?;
+            state
+                .transport
+                .is_current_session(session)
+                .then_some((p.sequence, lease))
+        })
+        .collect();
+    peers.sort_unstable_by_key(|(sequence, lease)| (*sequence, lease.session().peer_id()));
+    peers.into_iter().map(|(_, lease)| lease).collect()
+}
+
 pub(super) async fn handle_disconnect(
     state: &ServerState,
     session: &PeerSession,
@@ -1081,7 +1107,12 @@ pub(super) async fn handle_disconnect(
     state.voice_recipients.remove(&peer);
     state.voice_recipient_sessions.remove(&peer);
     state.image_governor.remove_peer(peer, session);
-    state.image_cache.lock().remove_player(peer);
+    image_share::on_departure(
+        state,
+        peer,
+        Instant::now() + departures::LEAVE_BARRIER_TIMEOUT,
+    )
+    .await;
     if !departed_uuid.is_empty() {
         state.error_report_hashes.remove(&departed_uuid);
     }

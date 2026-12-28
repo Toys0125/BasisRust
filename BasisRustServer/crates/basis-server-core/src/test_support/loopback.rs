@@ -295,7 +295,7 @@ impl Client {
         self.send_datagram(writer.as_slice()).await;
     }
 
-    async fn send_datagram(&mut self, packet: &[u8]) {
+    pub(crate) async fn send_datagram(&mut self, packet: &[u8]) {
         let sealed = self
             .outbound
             .as_mut()

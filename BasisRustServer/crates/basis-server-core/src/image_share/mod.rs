@@ -1,6 +1,8 @@
 //! Image scene admission, cache lifetime and per-session replay delivery.
 mod cache;
 mod governor;
+mod handover;
+pub(super) use handover::on_departure;
 mod wire;
 
 use super::{
@@ -37,6 +39,22 @@ pub(super) fn is_image_scene_upload(state: &ServerState, payload: &[u8]) -> bool
     wire::is_valid_image_upload(reader.remaining_slice())
 }
 
+/// Read the publisher preference before deduplicating explicit targets.
+pub(super) fn consume_preference(
+    state: &ServerState,
+    peer: PeerId,
+    scene: &SceneDataMessage,
+) -> bool {
+    if Opcode::read(&scene.payload) != Some(Opcode::Persistence) {
+        return false;
+    }
+    state
+        .image_cache
+        .lock()
+        .set_persistence(peer, &scene.recipients, &scene.payload);
+    true
+}
+
 /// Requests may retrieve still frames while animations are locked. The two
 /// animation data operations must be rejected before charging any egress.
 pub(super) fn admit_relay(
@@ -67,8 +85,9 @@ pub(super) fn admit_relay(
             .try_consume_egress(peer, egress_bytes, &config, Instant::now());
     // A rejected spawn or chunk must never populate the cache or mark a peer
     // as delivered. Requests and despawns still update it while throttled.
-    if config.image_cache_enabled
-        && (allowed || opcode.is_some_and(Opcode::updates_cache_when_throttled))
+    if (config.image_cache_enabled
+        && (allowed || opcode.is_some_and(Opcode::updates_cache_when_throttled)))
+        || (allowed && opcode == Some(Opcode::Spawn))
     {
         let effects = state.image_cache.lock().observe(
             peer,
@@ -120,22 +139,33 @@ pub(super) fn resume_animations(state: &ServerState) {
     deliver(state, sends);
 }
 
+#[derive(PartialEq, Eq)]
+enum ImageSend {
+    Queued,
+    Full,
+    Discarded,
+}
+
 fn send_image_payload(
     state: &ServerState,
     session: &PeerSession,
-    pending: governor::PendingPayload,
-) -> Option<governor::PendingPayload> {
-    let message_index = state.net_ids.find(IMAGE_MANAGER_IDENTIFIER)?;
+    pending: &governor::PendingPayload,
+) -> ImageSend {
+    let Some(message_index) = state.net_ids.find(IMAGE_MANAGER_IDENTIFIER) else {
+        return ImageSend::Discarded;
+    };
     // An owner may leave while another peer's replay is queued. Clients already
     // removed that owner's cards; do not recreate them after the disconnect.
     if !state.authenticated_peers.contains_key(&pending.owner) {
-        return None;
+        return ImageSend::Discarded;
     }
     // Removal cancels the original image's payload handles before relaying its
     // despawn or recycling its owner ID. Hold the read guard through transport
     // admission so a previously drained pump batch cannot resurrect that image.
     let guard = pending.payload.read();
-    let payload = guard.as_ref()?;
+    let Some(payload) = guard.as_ref() else {
+        return ImageSend::Discarded;
+    };
     let message = ServerSceneDataMessage {
         player_id: pending.owner,
         scene_data_message: RemoteSceneDataMessage {
@@ -146,19 +176,19 @@ fn send_image_payload(
     let mut writer = NetWriter::new();
     if let Err(err) = message.serialize(&mut writer) {
         warn!("failed to serialize image cache replay: {err}");
-        return None;
+        return ImageSend::Discarded;
     }
-    if state
-        .transport
-        .queue_reliable_ordered_session(session, channels::SCENE, writer.as_slice())
-    {
+    if state.transport.queue_reliable_ordered_session(
+        session,
+        channels::DIRECT_SCENE_SERVER,
+        writer.as_slice(),
+    ) {
         state.statistics.record_outbound_packets(1);
-        None
+        ImageSend::Queued
     } else if state.transport.is_current_session(session) {
-        drop(guard);
-        Some(pending)
+        ImageSend::Full
     } else {
-        None
+        ImageSend::Discarded
     }
 }
 
@@ -170,8 +200,8 @@ fn send_image_payloads(
     let mut pending = payloads.into_iter();
     let mut rejected = Vec::new();
     while let Some(payload) = pending.next() {
-        if let Some(retry) = send_image_payload(state, session, payload) {
-            rejected.push(retry);
+        if send_image_payload(state, session, &payload) == ImageSend::Full {
+            rejected.push(payload);
             rejected.extend(pending);
             break;
         }
