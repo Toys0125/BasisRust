@@ -7,6 +7,8 @@ import unittest
 from contextlib import redirect_stderr
 from unittest.mock import patch
 
+from avatar_tuning import interpolate_health_counter
+
 
 SCRIPT = pathlib.Path(__file__).with_name("tune-avatar-settings.py")
 SPEC = importlib.util.spec_from_file_location("tune_avatar_calibration", SCRIPT)
@@ -61,9 +63,9 @@ class CalibrationRateTests(unittest.TestCase):
             {"monotonic_seconds": 1, "health": {"extended": {"rawUdp": {"bytesOut": 100}}}},
             {"monotonic_seconds": 3, "health": {"extended": {"rawUdp": {"bytesOut": 300}}}},
         ]
-        self.assertEqual(CLI.interpolate_health_counter(samples, 2, "rawUdp", "bytesOut"), 200)
+        self.assertEqual(interpolate_health_counter(samples, 2, "rawUdp", "bytesOut"), 200)
         with self.assertRaisesRegex(ValueError, "bracket"):
-            CLI.interpolate_health_counter(samples, 4, "rawUdp", "bytesOut")
+            interpolate_health_counter(samples, 4, "rawUdp", "bytesOut")
 
     def test_rate_uses_recorded_non_ten_second_interval(self):
         self.assertEqual(CLI.calibration_tx_mbps(8_000_000, 100.0, 108.0), 8.0)

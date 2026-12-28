@@ -654,9 +654,8 @@ pub(crate) async fn voice_playback_task(
                 frame_duration.as_millis()
             );
         }
-        let mut last_recipients = Vec::<u16>::new();
+        let mut last_recipients = None;
         let mut last_refresh = None::<time::Instant>;
-        let mut published_once = false;
         let mut logged_first_send = false;
         let mut cadence_state = cadence_seed(client.index, 0x564f_4943_455f_5458);
         let initial_phase = if cadence.sync_batching {
@@ -688,16 +687,10 @@ pub(crate) async fn voice_playback_task(
             let should_refresh = last_refresh
                 .map(|instant| instant.elapsed() >= Duration::from_secs(1))
                 .unwrap_or(true);
-            if !published_once || should_refresh {
+            if should_refresh {
                 let snapshot = clients.lock().await.clone();
-                let exclusions =
-                    voice_exclusions_for_inverted_recipients(&client, &snapshot, hearing_distance)
-                        .await;
-                if !published_once || exclusions != last_recipients {
-                    publish_voice_recipient_exclusions(&client, &exclusions).await?;
-                    last_recipients = exclusions;
-                    published_once = true;
-                }
+                refresh_voice_recipients(&client, &snapshot, hearing_distance, &mut last_recipients)
+                    .await?;
                 last_refresh = Some(time::Instant::now());
             }
 
@@ -778,13 +771,22 @@ pub(crate) async fn voice_playback_task(
     let _ = done_tx.send(index);
 }
 
-pub(crate) async fn voice_exclusions_for_inverted_recipients(
+#[derive(Default, PartialEq)]
+struct VoiceRecipients {
+    exclusions: Vec<u16>,
+    // The server resolves an inverted list once, against authenticated connections.
+    // A new listener or a replacement at the same peer ID needs a fresh publication.
+    listeners: Vec<(u16, i64)>,
+}
+
+async fn refresh_voice_recipients(
     speaker: &BasisClient,
     clients: &[Arc<BasisClient>],
     hearing_distance: f32,
-) -> Vec<u16> {
+    previous: &mut Option<VoiceRecipients>,
+) -> Result<()> {
     let speaker_position = speaker.current_position().await;
-    let mut exclusions = Vec::new();
+    let mut current = VoiceRecipients::default();
     for candidate in clients {
         if candidate.index == speaker.index || !candidate.connected.load(Ordering::Relaxed) {
             continue;
@@ -794,15 +796,23 @@ pub(crate) async fn voice_exclusions_for_inverted_recipients(
         };
         let position = candidate.current_position().await;
         if !distance_within(speaker_position, position, hearing_distance) {
-            exclusions.push(peer_id);
+            current.exclusions.push(peer_id);
+        } else if candidate.metadata_state().is_some() {
+            // Transport acceptance can precede admission. Track listeners in
+            // population slot order only once their login has completed.
+            current.listeners.push((peer_id, candidate.connect_time));
         }
     }
-    exclusions.sort_unstable();
-    exclusions.dedup();
-    exclusions
+    current.exclusions.sort_unstable();
+    current.exclusions.dedup();
+    if previous.as_ref() != Some(&current) {
+        publish_voice_recipient_exclusions(speaker, &current.exclusions).await?;
+        *previous = Some(current);
+    }
+    Ok(())
 }
 
-pub(crate) async fn publish_voice_recipient_exclusions(
+async fn publish_voice_recipient_exclusions(
     client: &BasisClient,
     exclusions: &[u16],
 ) -> Result<()> {
@@ -816,5 +826,72 @@ pub(crate) async fn publish_voice_recipient_exclusions(
         client
             .send_reliable_ordered(channels::AUDIO_RECIPIENTS_INVERTED_LARGE, &payload)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::avatar::ServerAvatarMetadata;
+    use crate::tests::test_client;
+    use crate::transport::parse_packet;
+    use tokio::net::UdpSocket;
+
+    #[tokio::test]
+    async fn inverted_voice_refresh_tracks_admission_and_peer_id_reuse() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let speaker = test_client(0, addr).await;
+        let listener = test_client(1, addr).await;
+        *listener.remote_peer_id.lock().await = Some(7);
+        let mut previous = None;
+        let mut clients = vec![speaker.clone()];
+        refresh_voice_recipients(&speaker, &clients, 10.0, &mut previous)
+            .await
+            .unwrap();
+
+        // A transport connection alone is not yet an admitted listener.
+        clients.push(listener.clone());
+        refresh_voice_recipients(&speaker, &clients, 10.0, &mut previous)
+            .await
+            .unwrap();
+        assert_eq!(speaker.pending_reliable.lock().await.len(), 1);
+        *listener.metadata_state() = Some(ServerAvatarMetadata {
+            sync_interval_ms: 20,
+            base_multiplier: 1.0,
+            increase_rate: 0.0,
+            slowest_send_rate_secs: 2.5,
+            uplink_delta_enabled: false,
+        });
+        for _ in 0..2 {
+            refresh_voice_recipients(&speaker, &clients, 10.0, &mut previous)
+                .await
+                .unwrap();
+        }
+        assert_eq!(speaker.pending_reliable.lock().await.len(), 2);
+
+        let mut replacement = test_client(1, addr).await;
+        Arc::get_mut(&mut replacement).unwrap().connect_time = 1;
+        *replacement.remote_peer_id.lock().await = Some(7);
+        *replacement.metadata_state() = *listener.metadata_state();
+        clients[1] = replacement;
+        refresh_voice_recipients(&speaker, &clients, 10.0, &mut previous)
+            .await
+            .unwrap();
+        clients[1].pose.lock().await.base = [11.0, 0.0, 0.0];
+        refresh_voice_recipients(&speaker, &clients, 10.0, &mut previous)
+            .await
+            .unwrap();
+        let pending = speaker.pending_reliable.lock().await;
+        assert_eq!(pending.len(), 4);
+        for (index, message) in pending.iter().enumerate() {
+            let packet = parse_packet(&message.bytes).unwrap();
+            assert_eq!(
+                packet.channel_id,
+                Some(channels::AUDIO_RECIPIENTS_INVERTED * 4 + 2)
+            );
+            let expected: &[u8] = if index == 3 { &[1, 7, 0] } else { &[0] };
+            assert_eq!(packet.payload, expected);
+        }
     }
 }

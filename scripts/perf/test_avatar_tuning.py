@@ -15,7 +15,7 @@ import unittest
 from unittest import mock
 
 from avatar_benchmark import ProcessTree, cpu_list, select_port
-from avatar_tuning import delta, interpolate, observer_metrics, rank, run_order, validate_series, xml_values
+from avatar_tuning import delta, interpolate, observer_metrics, rank, report, run_order, validate_series, xml_values
 
 SPEC = importlib.util.spec_from_file_location('tune_avatar', pathlib.Path(__file__).with_name('tune-avatar-settings.py'))
 CLI = importlib.util.module_from_spec(SPEC)
@@ -45,11 +45,18 @@ class ValidationTests(unittest.TestCase):
     def test_invalid_duration_and_worker_values(self):
         for flags in (['--clients', '1'], ['--repeats', '3'], ['--repeats', '0'],
                       ['--window-seconds', '1'], ['--warmup-seconds', '-1'], ['--tokio-workers', '0'],
-                      ['--client-workers', '0'], ['--rayon-threads', '-1'], ['--port', '65536'], ['--ready-timeout', '0']):
+                      ['--client-workers', '0'], ['--rayon-threads', '-1'], ['--port', '65536'], ['--ready-timeout', '0'],
+                      ['--network-capacity-mbps', '0'], ['--network-capacity-mbps', 'nan']):
             with tempfile.TemporaryDirectory() as directory:
                 args = CLI.parser().parse_args(['--output', directory + '/new', *flags])
                 with self.subTest(flags=flags), self.assertRaises(ValueError):
                     CLI.validate(args)
+
+    def test_calibration_scales_toward_default_tx_target(self):
+        defaults = CLI.parser().parse_args(['--output', 'unused'])
+        self.assertEqual(defaults.network_capacity_mbps, 1000)
+        self.assertEqual(CLI.next_calibration_clients(1000, 1000, 500, 65535), 1414)
+        self.assertEqual(CLI.next_calibration_clients(1000, 1000, 2000, 65535), 707)
 
     def test_override_scrubbing_includes_absent_fields_and_windows_case(self):
         with mock.patch.dict(os.environ, {'Password': 'do-not-print', 'ENABLECOMPUTEOFFLOAD': 'true',
@@ -174,6 +181,28 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(interpolate(samples, 1, 'server'), 3)
         with self.assertRaisesRegex(ValueError, 'bracket'):
             interpolate(samples, 3, 'server')
+
+
+class ReportTests(unittest.TestCase):
+    def test_report_shows_loopback_rates_and_calibration_attempts(self):
+        experiment = {'mode': 'quick', 'repeats': 2, 'platform_default_flush_lanes': 0, 'invocation': [],
+                      'workload': {'clients': 800, 'network_capacity_mbps': 2500, 'warmup_seconds': 5, 'window_seconds': 15}}
+        runs = [{'name': 'one', 'lanes': 0, 'valid': True,
+                 'metrics': {'server_receive_mbps': 12.34, 'server_transmit_mbps': 2450,
+                             'server_transmit_capacity_percent': 98}}]
+        ranking = {'status': 'incomplete', 'reason': 'test', 'recommended_lanes': None}
+        fixed = report(experiment, runs, ranking)
+        self.assertIn('800 clients (fixed)', fixed)
+        self.assertIn('2500 Mbps', fixed)
+        self.assertIn('12.34/2450.00 | 98.00%', fixed)
+        self.assertNotIn('Calibration clients', fixed)
+        experiment['client_selection'] = {'mode': 'auto_server_tx', 'selected_clients': 800,
+                                          'attempts': [{'clients': 800, 'server_tx_mbps': 2490.5}]}
+        calibrated = report(experiment, runs, ranking)
+        self.assertIn('800 clients (auto-calibrated)', calibrated)
+        self.assertIn('| 800 | 2490.5 |', calibrated)
+        experiment['client_selection']['selected_clients'] = None
+        self.assertIn('calibration failed', report(experiment, [], ranking))
 
 
 class RankingTests(unittest.TestCase):
