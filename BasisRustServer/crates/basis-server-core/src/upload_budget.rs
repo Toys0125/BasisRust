@@ -125,6 +125,9 @@ pub(crate) fn is_data(channel: u8, payload: &[u8]) -> bool {
                 | channels::CAMERA_PIP_POSITION
                 | channels::EVENTS
                 | channels::SERVER_BOUND
+                | channels::PLUGIN_RELIABLE
+                | channels::PLUGIN_SEQUENCED
+                | channels::PLUGIN_UNRELIABLE
                 | channels::STORAGE
         )
 }
@@ -311,6 +314,10 @@ mod tests {
             channels::AVATAR,
             channels::CHAT,
             channels::EVENTS,
+            channels::SERVER_BOUND,
+            channels::PLUGIN_RELIABLE,
+            channels::PLUGIN_SEQUENCED,
+            channels::PLUGIN_UNRELIABLE,
             channels::LOAD_RESOURCE,
         ] {
             assert!(is_data(channel, &[]));

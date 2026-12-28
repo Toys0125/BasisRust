@@ -132,6 +132,8 @@ pub struct ServerConfig {
     pub strip_additional_data_at_low_quality: bool,
     pub enable_uplink_avatar_delta: bool,
     pub image_cache_enabled: bool,
+    /// Transfer complete shared images to a remaining player on normal departure.
+    pub keep_shared_media_on_leave: bool,
     pub image_cache_max_megabytes: i32,
     pub image_cache_minimum_per_owner_megabytes: i32,
     pub image_share_egress_megabits_per_second: i32,
@@ -289,6 +291,7 @@ impl Default for ServerConfig {
             strip_additional_data_at_low_quality: true,
             enable_uplink_avatar_delta: true,
             image_cache_enabled: true,
+            keep_shared_media_on_leave: false,
             image_cache_max_megabytes: 512,
             image_cache_minimum_per_owner_megabytes: 32,
             image_share_egress_megabits_per_second: 200,
@@ -631,6 +634,7 @@ impl ServerConfig {
         );
         override_field!("EnableUplinkAvatarDelta", enable_uplink_avatar_delta, bool);
         override_field!("ImageCacheEnabled", image_cache_enabled, bool);
+        override_field!("KeepSharedMediaOnLeave", keep_shared_media_on_leave, bool);
         override_field!("ImageCacheMaxMegabytes", image_cache_max_megabytes, i32);
         override_field!(
             "ImageCacheMinimumPerOwnerMegabytes",
@@ -1144,6 +1148,23 @@ mod tests {
 
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn image_persistence_is_opt_in_and_roundtrips() {
+        let mut config: ServerConfig = quick_xml::de::from_str("<Configuration/>").unwrap();
+        assert!(!config.keep_shared_media_on_leave);
+        config
+            .process_environment_overrides_with(|name| {
+                (name == "KeepSharedMediaOnLeave")
+                    .then(|| "true".to_owned())
+                    .ok_or(env::VarError::NotPresent)
+            })
+            .unwrap();
+        let xml = quick_xml::se::to_string(&config).unwrap();
+        assert!(xml.contains("<KeepSharedMediaOnLeave>true</KeepSharedMediaOnLeave>"));
+        let restored: ServerConfig = quick_xml::de::from_str(&xml).unwrap();
+        assert!(restored.keep_shared_media_on_leave);
+    }
 
     #[test]
     fn upload_budget_defaults_and_xml_environment_roundtrip() {

@@ -1,0 +1,74 @@
+diff --git a/Basis/Packages/com.basis.framework/Networking/BasisNetworkOwnership.cs b/Basis/Packages/com.basis.framework/Networking/BasisNetworkOwnership.cs
+--- a/Basis/Packages/com.basis.framework/Networking/BasisNetworkOwnership.cs
++++ b/Basis/Packages/com.basis.framework/Networking/BasisNetworkOwnership.cs
+@@ -12,52 +12,41 @@
+ {
+     public static async Task<BasisOwnershipResult> RemoveOwnershipAsync(string UniqueNetworkId, int timeoutMs = 5000)
+     {
+-        var tcs = new TaskCompletionSource<BasisOwnershipResult>();
++        var peer = BasisNetworkConnection.LocalPlayerPeer;
++        if (peer == null)
++            return BasisOwnershipResult.Failed;
++
++        ushort playerId = (ushort)peer.RemoteId;
++        var tcs = new TaskCompletionSource<BasisOwnershipResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+         using var cancellationTokenSource = new CancellationTokenSource();
++        using var registration = cancellationTokenSource.Token.Register(() => tcs.TrySetResult(BasisOwnershipResult.Failed));
+
+-        void OnOwnershipTransferred(string ownershipID, ushort playerID, bool isLocalOwner)
++        void OnReleased(string ownershipID)
+         {
+-            if (ownershipID == UniqueNetworkId)
+-            {
+-                BasisNetworkPlayer.OnOwnershipTransfer -= OnOwnershipTransferred;
+-                tcs.TrySetResult(new BasisOwnershipResult(true, playerID));
+-            }
++            if (ownershipID == UniqueNetworkId && ReferenceEquals(peer, BasisNetworkConnection.LocalPlayerPeer))
++                tcs.TrySetResult(new BasisOwnershipResult(true, playerId));
+         }
+-
+-        cancellationTokenSource.Token.Register(() =>
+-        {
+-            BasisNetworkPlayer.OnOwnershipTransfer -= OnOwnershipTransferred;
+-            tcs.TrySetResult(BasisOwnershipResult.Failed);
+-        });
+-
+-        BasisNetworkPlayer.OnOwnershipTransfer += OnOwnershipTransferred;
+
+         var ownershipTransferMessage = new OwnershipTransferMessage
+         {
+-            playerIdMessage = new PlayerIdMessage
+-            {
+-                playerID = (ushort)BasisNetworkConnection.LocalPlayerPeer.RemoteId,
+-            },
++            playerIdMessage = new PlayerIdMessage { playerID = playerId },
+             ownershipID = UniqueNetworkId
+         };
+-
+         var netDataWriter = new NetDataWriter();
+         ownershipTransferMessage.Serialize(netDataWriter);
+
+-        var peer = BasisNetworkConnection.LocalPlayerPeer;
+-        if (peer != null)
++        BasisNetworkPlayer.OnOwnershipReleased += OnReleased;
++        try
+         {
+-            peer.Send(netDataWriter, BasisNetworkCommons.RemoveCurrentOwnerRequestChannel, DeliveryMethod.ReliableSequenced);
++            cancellationTokenSource.CancelAfter(timeoutMs);
++            peer.Send(netDataWriter, BasisNetworkCommons.RemoveCurrentOwnerRequestChannel, DeliveryMethod.ReliableOrdered);
+             BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.OwnershipTransfer, netDataWriter.Length);
++            return await tcs.Task;
+         }
+-        else
++        finally
+         {
+-            BasisNetworkPlayer.OnOwnershipTransfer -= OnOwnershipTransferred;
+-            return BasisOwnershipResult.Failed;
++            BasisNetworkPlayer.OnOwnershipReleased -= OnReleased;
+         }
+-
+-        cancellationTokenSource.CancelAfter(timeoutMs);
+-        return await tcs.Task;
+     }
+     public static async Task<BasisOwnershipResult> TakeOwnershipAsync(string UniqueNetworkId, int NewOwner, int timeoutMs = 5000)
+     {

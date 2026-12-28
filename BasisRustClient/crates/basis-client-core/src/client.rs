@@ -940,25 +940,34 @@ impl BasisClient {
             .await;
     }
 
+    // Match Unity's two independent handler tables. A cache offer delivered
+    // to the ordinary scene table must never advance the image benchmark.
+    fn observe_scene(&self, channel: u8, payload: &[u8]) {
+        match channel {
+            channels::DIRECT_SCENE_SERVER => {
+                if let Some(session) = &self.image_benchmark {
+                    let network_id = self.image_network_id.load(Ordering::Acquire);
+                    if network_id != u16::MAX {
+                        session.observe(self.index, network_id, payload);
+                    }
+                }
+            }
+            channels::SCENE => {
+                if let Some(session) = &self.scene_session {
+                    session.observe(payload);
+                }
+            }
+            _ => {}
+        }
+    }
+
     async fn observe_avatar_channel_with_time(
         &self,
         channel: u8,
         payload: &[u8],
         observation_time: &mut Option<std::time::Instant>,
     ) {
-        let mut image_scene = false;
-        if matches!(channel, channels::SCENE | channels::DIRECT_SCENE_SERVER) {
-            let image_network_id = self.image_network_id.load(Ordering::Acquire);
-            if let (Some(session), true) = (&self.image_benchmark, image_network_id != u16::MAX) {
-                image_scene = payload.get(2..4) == Some(image_network_id.to_le_bytes().as_slice());
-                session.observe(self.index, image_network_id, payload);
-            }
-        }
-        if channel == channels::SCENE && !image_scene {
-            if let Some(session) = &self.scene_session {
-                session.observe(payload);
-            }
-        }
+        self.observe_scene(channel, payload);
         let Some(session) = &self.avatar_observer else {
             return;
         };
@@ -1112,22 +1121,7 @@ impl BasisClient {
             diagnostics.receive(channel, payload);
         }
 
-        let mut image_scene = false;
-        if matches!(channel, channels::SCENE | channels::DIRECT_SCENE_SERVER) {
-            if let (Some(session), Some(network_id)) = (
-                &self.image_benchmark,
-                (self.image_network_id.load(Ordering::Acquire) != u16::MAX)
-                    .then(|| self.image_network_id.load(Ordering::Relaxed)),
-            ) {
-                image_scene = payload.get(2..4) == Some(network_id.to_le_bytes().as_slice());
-                session.observe(self.index, network_id, payload);
-            }
-        }
-        if channel == channels::SCENE && !image_scene {
-            if let Some(session) = &self.scene_session {
-                session.observe(payload);
-            }
-        }
+        self.observe_scene(channel, payload);
         if channel == channels::STORAGE {
             if let Some(session) = &self.persistence_session {
                 session.observe(self, payload).await;

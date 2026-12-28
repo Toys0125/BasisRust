@@ -230,10 +230,8 @@ fn shared_receiver_process_raw(client: &BasisClient, bytes: &[u8]) -> bool {
                 || (channel == basis_protocol::channels::SCENE && client.scene_session.is_some())
                 || (channel == basis_protocol::channels::STORAGE
                     && client.persistence_session.is_some())
-                || (matches!(
-                    channel,
-                    basis_protocol::channels::SCENE | basis_protocol::channels::DIRECT_SCENE_SERVER
-                ) && client.image_benchmark.is_some())
+                || (channel == basis_protocol::channels::DIRECT_SCENE_SERVER
+                    && client.image_benchmark.is_some())
             {
                 // Do not mark this here: handle_channeled must see a new packet to apply it.
                 // Assignment replies update per-client state, and reliable scene/cache payloads
