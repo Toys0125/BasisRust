@@ -188,6 +188,66 @@ fn optimized_bundle_frames_match_reference_on_homogeneous_and_ragged_groups() {
 }
 
 #[test]
+fn delta_decoder_matches_reference_across_row_lengths_and_group_boundaries() {
+    // Exercise short prefixes, empty entries and groups spanning the row limit.
+    // The last surviving row has patches before, at and after the switch to a copy.
+    for shortest in 0usize..=11 {
+        for count in [
+            1,
+            2,
+            3,
+            SMALL_DELTA_ROWS,
+            SMALL_DELTA_ROWS + 1,
+            255,
+            256,
+            258,
+        ] {
+            let bodies: Vec<Vec<u8>> = (0..count)
+                .map(|i| {
+                    let len = shortest + if i % MAX_GROUP_ROWS == 1 { 8 } else { i % 3 };
+                    (0..len).map(|j| (i * 17 + j * 31) as u8).collect()
+                })
+                .collect();
+            for offset in [
+                shortest.saturating_sub(1),
+                shortest,
+                shortest + 2,
+                shortest + 7,
+                usize::MAX,
+            ] {
+                let rows: Vec<_> = bodies
+                    .iter()
+                    .map(|body| AvatarBundleSlice {
+                        original_channel: DELTA_CHANNEL,
+                        payload: body,
+                        interval_patch: Some((offset, 0xfe)),
+                    })
+                    .collect();
+                let expected = reference_bundle(&rows, AvatarBundleCompression::Lz4).unwrap();
+                let encoded = try_encode_avatar_bundle_slices(&rows).unwrap();
+                assert_eq!(encoded.bytes, expected.bytes);
+                let decoded = decode_avatar_bundle(&expected.bytes);
+                if shortest == 0 {
+                    // The encoder permits empty entries, but the decoder rejects them.
+                    assert!(decoded.is_err());
+                    continue;
+                }
+                let decoded = decoded.unwrap();
+                assert_eq!(decoded.len(), count);
+                for (row, body) in decoded.iter().zip(&bodies) {
+                    let mut expected = body.clone();
+                    if let Some(byte) = expected.get_mut(offset) {
+                        *byte = 0xfe;
+                    }
+                    assert_eq!(row.original_channel, DELTA_CHANNEL);
+                    assert_eq!(row.payload, expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn bundle_raw_limit_includes_run_headers_and_lengths() {
     let payload = vec![7; u16::MAX as usize - 4];
     let item = AvatarBundleSlice {
@@ -372,6 +432,57 @@ fn bundle_codecs_reuse_and_reclaim_the_same_thread_scratch() {
     });
     AVATAR_BUNDLE_ZSTD_CONTEXT.with_borrow(|cached| assert!(cached.is_none()));
     assert_eq!(encode(&items, zstd).bytes, warm.bytes);
+}
+
+#[test]
+fn zstd_decoder_recovers_after_invalid_frames_and_releases_its_workspace() {
+    clear_current_thread_avatar_bundle_zstd_context();
+    let bodies = [vec![0xab; 17], vec![0x34; 97], vec![0xcd; 18]];
+    let rows: Vec<_> = bodies
+        .iter()
+        .map(|payload| AvatarBundleSlice {
+            original_channel: DELTA_CHANNEL,
+            payload,
+            interval_patch: None,
+        })
+        .collect();
+    let codec = AvatarBundleCompression::ZstdDictionary { level: -2 };
+    let frame = reference_bundle(&rows, codec).unwrap().bytes;
+    let check_valid = || {
+        let items = decode_avatar_bundle(&frame).unwrap();
+        assert_eq!(items.len(), bodies.len());
+        for (item, body) in items.iter().zip(&bodies) {
+            assert_eq!(&item.payload, body);
+        }
+    };
+
+    for end in 3..frame.len() {
+        assert!(decode_avatar_bundle(&frame[..end]).is_err());
+        check_valid();
+    }
+    let mut wrong_size = frame.clone();
+    wrong_size[1] -= 1;
+    assert!(decode_avatar_bundle(&wrong_size).is_err());
+    check_valid();
+    AVATAR_BUNDLE_ZSTD_DECODER.with_borrow(|cached| assert!(cached.is_some()));
+    clear_current_thread_avatar_bundle_zstd_context();
+    AVATAR_BUNDLE_ZSTD_DECODER.with_borrow(|cached| assert!(cached.is_none()));
+    check_valid();
+}
+
+#[test]
+fn delta_decoder_rejects_invalid_lengths_before_transposing() {
+    for raw in [
+        &[DELTA_CHANNEL, 0][..],
+        &[DELTA_CHANNEL, 2, 1, 0, 2],
+        &[DELTA_CHANNEL, 2, 0, 0, 1, 0, 42],
+        &[DELTA_CHANNEL, 2, 1, 0, 2, 0, 42, 43],
+        &[DELTA_CHANNEL, 2, 0xff, 0xff, 0xff, 0xff],
+    ] {
+        let mut frame = vec![BUNDLE_CODEC_LZ4, raw.len() as u8, 0];
+        frame.extend_from_slice(&lz4_flex::compress(raw));
+        assert!(decode_avatar_bundle(&frame).is_err());
+    }
 }
 
 #[test]
