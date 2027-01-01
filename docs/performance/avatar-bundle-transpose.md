@@ -1,5 +1,7 @@
 # Avatar bundle decoding
 
+This report covers the decoder at `4083e53`. The [server delivery follow-up](avatar-delivery.md) measures the later change to packet sending separately.
+
 The retained change reduces CPU time spent decoding delta bundles and reuses a
 Zstd dictionary per thread. The encoder, wire format, compression choices,
 patches and server scheduling policy are unchanged. The combined encoder and

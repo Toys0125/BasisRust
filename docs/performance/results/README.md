@@ -1,5 +1,7 @@
 # Performance results
 
+The [avatar delivery follow-up](../avatar-delivery.md) compares the original client, the updated decoder and the server scheduling changes in fresh 56- and 200-client rooms.
+
 The [avatar bundle decoder comparison](../avatar-bundle-transpose.md) covers
 wire compatibility, paired codec timings, loopback delivery and the rejected
 encoder experiment.

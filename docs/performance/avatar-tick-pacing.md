@@ -150,8 +150,18 @@ sources and 40 for 90 ms sources. The original pacing patch selected only
 50 of 72 poses for the 50 ms source with adaptive slicing.
 
 On Linux, `sendmmsg` groups up to 64 complete UDP datagrams across receivers
-in the same flush job. Since `c72001e` this is enabled by default with
-`BASIS_AVATAR_FLUSH_LANES=1` to limit contention on the shared socket.
+in the same flush job. Batching is enabled by default. The server starts with
+one lane and can use up to three on the existing worker pool. Every 100 ms
+the controller compares smoothed flush time alone with the send budget.
+It adds one lane above budget and gives one back below half the budget or
+above 70% process CPU. It uses the same 10% smoothing weight as the send
+controller and caps each sample at twice the budget to limit the influence
+of scheduling pauses. Idle rooms and runs of 24 untimed passes reset to one.
+
+Set `BASIS_AVATAR_FLUSH_LANES=1` for the previous serial behavior.
+Values `1..8` cap the number of concurrent sends and `0` allows all active
+build jobs to flush. Remove the override to restore the adaptive default.
+Automatic selection keeps one lane when batching is disabled.
 Set `BASIS_AVATAR_SENDMMSG=false` to disable batching. The batched path
 uses the same compact framing as ordinary sends. Large multi-MTU bursts
 (`>= 16` packets totaling at least `4 * mtu` bytes) retain the existing per-peer
@@ -353,8 +363,8 @@ Three sources dominated the excess CPU:
     `reliable_active` when `peer_send_turn` drains completely. Combined
     `BSR-UdpRecv` + `tokio-rt-worker` CPU fell from ~7.9% to ~2.0% on
     `rust-walk` (lower than C#'s single blocking `ReceiveThread`).
-- **Linux batching and single-lane flush (`basis-transport`, `avatar_sync`):**
-  - Default Linux `BASIS_AVATAR_SENDMMSG=true` and `BASIS_AVATAR_FLUSH_LANES=1`
+- **Original Linux batching and single-lane flush (`basis-transport`, `avatar_sync`):**
+  - The earlier Linux build used `BASIS_AVATAR_SENDMMSG=true` and `BASIS_AVATAR_FLUSH_LANES=1`
     (Windows keeps its existing 6-lane default; both remain env-overridable).
   - Raised `multi_send` batch size from 32 to 64 with thread-local scratch,
     lock-free `SessionReadGate::is_closed()` (`AtomicBool`), single session

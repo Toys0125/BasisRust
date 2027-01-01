@@ -6,6 +6,8 @@ const STEP: Duration = Duration::from_millis(100);
 const RETRY: Duration = Duration::from_secs(30);
 const TRIAL_PASSES: u32 = 24;
 const GROWTH_CPU_LIMIT: f64 = 0.70;
+// Keep contention on the one UDP socket bounded even in a wide build pool.
+const MAX_AUTO_FLUSH_LANES: usize = 3;
 /// Automatic send worker ceiling for a single UDP socket.
 pub const WORKERS_PER_SOCKET: usize = 8;
 
@@ -40,6 +42,8 @@ pub(super) struct SendWorkers {
     floor: usize,
     limit: usize,
     aggregate_rate: f64,
+    flush_duty: f64,
+    flush_lanes: usize,
     untimed_passes: u32,
     trial: Option<Trial>,
     ceiling: Option<Ceiling>,
@@ -82,6 +86,8 @@ impl SendWorkers {
             floor,
             limit,
             aggregate_rate: 0.0,
+            flush_duty: 0.0,
+            flush_lanes: 1,
             untimed_passes: 0,
             trial: None,
             ceiling: None,
@@ -108,8 +114,30 @@ impl SendWorkers {
                 self.sample_cpu(now, cpu);
             }
             self.tune(now, players, slices, period_ms);
+            self.tune_flush(players);
         }
         self.stats.workers
+    }
+
+    pub(super) fn flush_lanes(&self) -> usize {
+        self.flush_lanes
+    }
+
+    fn tune_flush(&mut self, players: usize) {
+        if players <= 1 || self.untimed_passes >= TRIAL_PASSES {
+            self.flush_lanes = 1;
+            self.flush_duty = 0.0;
+            return;
+        }
+        // A serial socket flush can exhaust the whole send budget regardless
+        // of build parallelism. Widen only under sustained send pressure and
+        // leave headroom before giving lanes back to avoid oscillating.
+        if self.stats.cpu_fraction > GROWTH_CPU_LIMIT || self.flush_duty < 0.5 {
+            self.flush_lanes = self.flush_lanes.saturating_sub(1).max(1);
+        } else if self.flush_duty > 1.0 {
+            self.flush_lanes = (self.flush_lanes + 1).min(MAX_AUTO_FLUSH_LANES);
+        }
+        self.flush_lanes = self.flush_lanes.min(self.stats.workers);
     }
 
     fn sample_cpu(&mut self, now: Instant, cpu: Duration) {
@@ -208,7 +236,10 @@ impl SendWorkers {
         let build_ms = build_elapsed.as_secs_f64() * 1000.0;
         let flush_ms = flush_elapsed.as_secs_f64() * 1000.0;
         let busy_ms = build_ms + flush_ms;
-        let duty = busy_ms / self.budget_ms(period_ms);
+        let budget_ms = self.budget_ms(period_ms);
+        let duty = busy_ms / budget_ms;
+        // Bound the influence of a single scheduler stall on the moving average.
+        self.flush_duty = self.flush_duty * 0.9 + (flush_ms / budget_ms).min(2.0) * 0.1;
         smooth(&mut self.stats.duty, duty, 0.1);
         if pairs == 0 || build_jobs == 0 || busy_ms < 0.25 {
             self.untimed_passes = self.untimed_passes.saturating_add(1);
@@ -276,6 +307,64 @@ fn process_cpu_time() -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socket_pressure_scales_flush_independently_of_build_time() {
+        let mut controller = SendWorkers::with_capacity(8, 8, 4, 50);
+        let mut now = Instant::now();
+        let mut step = |passes: u32, build_ms, flush_ms| {
+            for _ in 0..passes {
+                controller.record_phases(
+                    40_000,
+                    4,
+                    controller.flush_lanes(),
+                    10,
+                    Duration::from_millis(build_ms),
+                    Duration::from_millis(flush_ms),
+                );
+            }
+            now += STEP;
+            controller.begin(now, 200, 1, 10);
+            controller.flush_lanes()
+        };
+        assert_eq!(step(40, 12, 1), 1); // Only the build is slow.
+        assert_eq!(step(1, 1, 1000), 1); // One long stall.
+        assert_eq!(step(40, 1, 9), 2);
+        assert_eq!(step(40, 1, 9), 3);
+        assert_eq!(step(40, 1, 9), 3);
+        assert_eq!(step(40, 1, 4), 3); // Hold inside the dead band.
+        assert_eq!(step(40, 1, 1), 2);
+        assert_eq!(step(40, 1, 1), 1);
+    }
+
+    #[test]
+    fn automatic_flush_respects_worker_cpu_and_idle_limits() {
+        let mut controller = SendWorkers::with_capacity(8, 2, 0, 0);
+        controller.flush_duty = 2.0;
+        controller.tune_flush(200);
+        controller.tune_flush(200);
+        assert_eq!(controller.flush_lanes(), 2);
+        controller.stats.cpu_fraction = 0.8;
+        controller.tune_flush(200);
+        assert_eq!(controller.flush_lanes(), 1);
+        controller.stats.cpu_fraction = 0.5;
+        controller.tune_flush(200);
+        assert_eq!(controller.flush_lanes(), 2);
+        for _ in 0..TRIAL_PASSES {
+            controller.record(0, 0, 10, Duration::ZERO);
+        }
+        controller.tune_flush(200);
+        assert_eq!(controller.flush_lanes(), 1);
+        assert_eq!(controller.flush_duty, 0.0);
+
+        controller.record(40_000, 2, 10, Duration::from_millis(4));
+        controller.flush_duty = 2.0;
+        controller.tune_flush(200);
+        assert_eq!(controller.flush_lanes(), 2);
+        controller.tune_flush(1);
+        assert_eq!(controller.flush_lanes(), 1);
+        assert_eq!(controller.flush_duty, 0.0);
+    }
 
     #[test]
     fn core_and_pool_limits_apply_to_auto_and_pinned_widths() {
