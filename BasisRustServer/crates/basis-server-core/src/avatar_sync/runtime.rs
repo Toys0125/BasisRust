@@ -10,7 +10,7 @@ use std::sync::Arc;
 pub(crate) const DEFAULT_RECEIVER_FLUSH_LANES: usize = if cfg!(windows) {
     6
 } else if cfg!(target_os = "linux") {
-    1
+    AvatarSyncConfig::AUTO_FLUSH_LANES
 } else {
     0
 };
@@ -39,7 +39,8 @@ pub struct AvatarSyncConfig {
     pub max_receiver_slices: usize,
     pub tick_budget_ms: f64,
     pub receiver_cycle_budget_ms: f64,
-    /// Zero allows all active build jobs to flush concurrently.
+    /// Zero allows all active build jobs to flush concurrently. A positive
+    /// limit caps them, or use [`Self::AUTO_FLUSH_LANES`] for adaptive batching.
     pub receiver_flush_lanes: usize,
     pub sendmmsg: bool,
     pub enable_compute_offload: bool,
@@ -50,6 +51,9 @@ pub struct AvatarSyncConfig {
 }
 
 impl AvatarSyncConfig {
+    /// Keep automatic selection distinct from the explicit 0..=8 settings.
+    pub const AUTO_FLUSH_LANES: usize = usize::MAX;
+
     pub fn apply_env_tuning(self) -> Self {
         self.apply_tuning(|name| std::env::var(name).ok())
     }
@@ -73,17 +77,19 @@ impl AvatarSyncConfig {
         self.receiver_cycle_budget_ms = env_f64("BASIS_AVATAR_RECEIVER_CYCLE_BUDGET_MS")
             .unwrap_or(self.receiver_cycle_budget_ms);
         self.sendmmsg = env_bool("BASIS_AVATAR_SENDMMSG").unwrap_or(self.sendmmsg);
-        self.receiver_flush_lanes = env_usize("BASIS_AVATAR_FLUSH_LANES")
-            .unwrap_or(self.receiver_flush_lanes)
-            .min(WORKERS_PER_SOCKET);
+        if let Some(lanes) = env_usize("BASIS_AVATAR_FLUSH_LANES") {
+            self.receiver_flush_lanes = lanes.min(WORKERS_PER_SOCKET);
+        }
         self.enable_bsr_profiling =
             env_bool("EnableBSRProfiling").unwrap_or(self.enable_bsr_profiling);
         self
     }
 
-    pub(super) fn flush_jobs(&self, jobs: usize) -> usize {
+    pub(super) fn flush_jobs(&self, jobs: usize, automatic: usize) -> usize {
         match self.receiver_flush_lanes {
             0 => jobs,
+            Self::AUTO_FLUSH_LANES if self.sendmmsg => jobs.min(automatic),
+            Self::AUTO_FLUSH_LANES => jobs.min(1),
             lanes => jobs.min(lanes).min(WORKERS_PER_SOCKET),
         }
     }
@@ -150,11 +156,41 @@ mod tests {
     use crate::avatar_sync::tests::receiver_build_test_config;
 
     #[test]
+    fn only_automatic_batched_flushes_follow_the_measured_lane_count() {
+        let mut config = receiver_build_test_config();
+        config.receiver_flush_lanes = AvatarSyncConfig::AUTO_FLUSH_LANES;
+        let auto = config.apply_tuning(|_| None);
+        assert_eq!(auto.flush_jobs(8, 3), 3);
+        assert_eq!(auto.flush_jobs(2, 3), 2);
+        assert_eq!(auto.flush_jobs(0, 3), 0);
+        let largest = auto.clone().apply_tuning(|key| {
+            (key == "BASIS_AVATAR_FLUSH_LANES").then(|| usize::MAX.to_string())
+        });
+        assert_eq!(largest.flush_jobs(12, 3), WORKERS_PER_SOCKET);
+        let scalar = auto
+            .clone()
+            .apply_tuning(|key| (key == "BASIS_AVATAR_SENDMMSG").then(|| "false".into()));
+        assert_eq!(scalar.flush_jobs(8, 3), 1);
+        for (setting, expected) in [("0", 12), ("1", 1), ("2", 2), ("999", 8)] {
+            let explicit = auto
+                .clone()
+                .apply_tuning(|key| (key == "BASIS_AVATAR_FLUSH_LANES").then(|| setting.into()));
+            assert_eq!(explicit.flush_jobs(12, 3), expected);
+        }
+    }
+
+    #[test]
     fn send_overrides_are_bounded_and_belong_to_the_tick_snapshot() {
         let defaults = receiver_build_test_config();
         let unchanged = defaults.clone().apply_tuning(|_| Some("invalid".into()));
         assert_eq!(unchanged.receiver_flush_lanes, DEFAULT_RECEIVER_FLUSH_LANES);
         assert!(unchanged.sendmmsg);
+        #[cfg(target_os = "linux")]
+        assert_eq!(unchanged.flush_jobs(8, 3), 3);
+        #[cfg(windows)]
+        assert_eq!(unchanged.flush_jobs(8, 3), 6);
+        #[cfg(not(any(windows, target_os = "linux")))]
+        assert_eq!(unchanged.flush_jobs(8, 3), 8);
 
         let tuned = defaults.clone().apply_tuning(|name| match name {
             "BASIS_AVATAR_SENDMMSG" => Some("Off".into()),
@@ -168,10 +204,10 @@ mod tests {
         );
         assert!(!tick.settings.sendmmsg);
         assert_eq!(tick.settings.receiver_flush_lanes, WORKERS_PER_SOCKET);
-        assert_eq!(tick.settings.flush_jobs(2), 2);
-        assert_eq!(tick.settings.flush_jobs(100), WORKERS_PER_SOCKET);
+        assert_eq!(tick.settings.flush_jobs(2, 1), 2);
+        assert_eq!(tick.settings.flush_jobs(100, 1), WORKERS_PER_SOCKET);
         assert!(runtime.settings.sendmmsg);
-        assert_eq!(runtime.settings.flush_jobs(100), 100);
+        assert_eq!(runtime.settings.flush_jobs(100, 1), 100);
         assert!(Arc::ptr_eq(&tick.workers, &runtime.workers));
         assert!(Arc::ptr_eq(&tick.advisor, &runtime.advisor));
     }

@@ -364,7 +364,7 @@ def run(argv=None):
                       'platform': platform.platform(), 'os_name': os.name, 'machine': platform.machine(), 'processor': platform.processor(),
                       'logical_cpus': os.cpu_count(), 'python': sys.version,
                       'allowed_cpus': sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else None,
-                      'platform_default_flush_lanes': 6 if os.name == 'nt' else 0,
+                      'platform_default_flush_lanes': 'adaptive (1-3)' if sys.platform == 'linux' else (6 if os.name == 'nt' else 0),
                       'platform_default_rayon': 'min(available parallelism,8)' if os.name == 'nt' else 'Rayon available parallelism',
                       'platform_default_tokio': 'available parallelism',
                       'workload': workload_metadata(args),

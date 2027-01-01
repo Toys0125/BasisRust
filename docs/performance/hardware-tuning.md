@@ -95,9 +95,11 @@ Omitting Rayon uses the server platform default: Linux Rayon available
 parallelism; Windows `min(available parallelism,8)`. `--rayon-threads 0`
 explicitly selects Rayon's automatic worker policy, including on Windows.
 Omitting server Tokio uses available parallelism; explicit values must be >=1.
-Client Tokio is explicitly fixed to 4 by default. Flush defaults without an
-override are Linux `0`, Windows `6`; sweeps **always** set their requested lanes
-explicitly. An affinity mask changes available parallelism, so retain it when
+Client Tokio is explicitly fixed to 4 by default. Linux starts with one flush
+lane and can use up to three with batching. Windows defaults to six. Sweeps
+**always** set their requested lanes explicitly. Neither `0` nor `1` enables
+automatic selection on Linux. Remove the override to restore it.
+An affinity mask changes available parallelism, so retain it when
 applying/reproducing a measured worker policy.
 
 `--server-cpus 0-7 --client-cpus 8-15` pins Linux processes with `taskset`; choose

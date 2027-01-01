@@ -120,15 +120,16 @@ impl Batch<'_> {
             let mut controls: [SendAncillaryBuffer<'_, '_, '_>; LIMIT] =
                 std::array::from_fn(|_| SendAncillaryBuffer::default());
             let count = self.entries.len();
-            for (i, (session, range)) in self.entries.iter().enumerate() {
+            let slices = &mut slices[..count];
+            for (slice, (session, range)) in slices.iter_mut().zip(&self.entries) {
                 self.addrs.push(session.state.addr.as_any());
-                slices[i] = IoSlice::new(&self.bytes[range.clone()]);
+                *slice = IoSlice::new(&self.bytes[range.clone()]);
             }
             let mut messages = Vec::with_capacity(count);
             for ((addr, slice), control) in self
                 .addrs
                 .iter()
-                .zip(slices[..count].chunks_exact_mut(1))
+                .zip(slices.chunks_exact_mut(1))
                 .zip(controls[..count].iter_mut())
             {
                 messages.push(MMsgHdr::new_with_addr(addr, slice, control));

@@ -125,17 +125,20 @@ async fn sendmmsg_matches_scalar_bytes_source_port_and_counters_across_sessions(
     let before = sender.stats_snapshot();
     // Reuse the last ID before the flush. No queued bytes can go to its old address.
     handle.peers.insert(2, test_peer_state(2));
+    // Fill one 64-datagram batch, then flush the last two entries on their own.
+    let sends_per_target = 33;
+    let total = sends_per_target * groups.len();
     let requests = groups
         .into_iter()
         .cycle()
-        .take(34)
+        .take(total)
         .chain([(&targets[2].1, &packets[..])]);
     let (sent, result) = sender
         .try_send_unreliable_groups_with_failures(requests, |_| panic!("unexpected send failure"));
     result.unwrap();
-    assert_eq!(sent, 34);
+    assert_eq!(sent, total);
     for (i, (socket, _)) in targets.iter().take(2).enumerate() {
-        for _ in 0..17 {
+        for _ in 0..sends_per_target {
             let mut bytes = [0; 1200];
             let (n, source) = time::timeout(Duration::from_secs(1), socket.recv_from(&mut bytes))
                 .await
@@ -146,10 +149,13 @@ async fn sendmmsg_matches_scalar_bytes_source_port_and_counters_across_sessions(
         }
     }
     let stats = sender.stats_snapshot();
-    assert_eq!(stats.raw_packets_sent - before.raw_packets_sent, 34);
+    assert_eq!(
+        stats.raw_packets_sent - before.raw_packets_sent,
+        total as u64
+    );
     assert_eq!(
         stats.raw_bytes_sent - before.raw_bytes_sent,
-        before.raw_bytes_sent * 17
+        before.raw_bytes_sent * sends_per_target as u64
     );
     assert!(targets[2].0.try_recv(&mut [0; 1200]).is_err());
 }

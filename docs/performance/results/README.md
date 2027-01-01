@@ -1,5 +1,11 @@
 # Performance results
 
+The [avatar delivery follow-up](../avatar-delivery.md) compares the original client, the updated decoder and the server scheduling changes in fresh 56- and 200-client rooms.
+
+The [avatar bundle decoder comparison](../avatar-bundle-transpose.md) covers
+wire compatibility, paired codec timings, loopback delivery and the rejected
+encoder experiment.
+
 The [2026-10-14 consolidated summary](../optimization-summary-20261014.md) covers every retained/rejected optimization, benchmark and profiling scope, and the full 1,000-player week simulation. New machine exports remain local under ignored `captures/`; readable reports and heatmaps are versioned.
 
 The [2026-10-13 payload ownership comparison](../optimization-20261013.md) covers all available benchmark families, native Linux perf captures, heatmaps and retained overload results.

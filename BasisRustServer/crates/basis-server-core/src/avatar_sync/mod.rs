@@ -410,12 +410,16 @@ impl AvatarSyncSystem {
         // same wire ID width together in compressed groups.
         peer_states.sort_unstable_by_key(|(id, _)| *id);
         let receiver_plan = self.advance_slice_state(&peer_states, config);
-        let workers = runtime_config.workers.lock().begin(
-            tick_start,
-            peer_states.len(),
-            receiver_plan.receiver_cycle,
-            receiver_plan.tick_period_ms,
-        );
+        let (workers, flush_lanes) = {
+            let mut controller = runtime_config.workers.lock();
+            let workers = controller.begin(
+                tick_start,
+                peer_states.len(),
+                receiver_plan.receiver_cycle,
+                receiver_plan.tick_period_ms,
+            );
+            (workers, controller.flush_lanes())
+        };
         let large_room = config.enable_bundle_compression
             && !self.profiler.enabled()
             && (128..=4096).contains(&peer_states.len());
@@ -512,7 +516,7 @@ impl AvatarSyncSystem {
         let build_micros = build_elapsed.as_micros() as u64;
         self.record_build(&receiver_groups, build_micros, collect_extended_metrics);
         let flush_start = Instant::now();
-        let flush_jobs = config.flush_jobs(jobs);
+        let flush_jobs = config.flush_jobs(jobs, flush_lanes);
         let flush_result = flush_receiver_groups_parallel(
             transport.clone(),
             receiver_groups,
